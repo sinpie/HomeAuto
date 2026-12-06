@@ -1,6 +1,7 @@
 package com.homepanel.tab
 
 import android.net.wifi.WifiManager
+import android.os.PowerManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -43,6 +44,14 @@ class MainActivity : ComponentActivity(), PanelHost {
         if (++ticks % 8 == 0 && !(controller.pickerOpen && map.searchOpen)) hideBars()   // the keyboard brings the bars back
         loop.postDelayed(this, 250)
     } }
+    // Started after boot the display may already be asleep, and setTurnScreenOn alone did not wake it (SM-T500):
+    // a short wake lock that turns the screen on; FLAG_KEEP_SCREEN_ON keeps it on from then.
+    @Suppress("DEPRECATION")
+    private fun wakeScreen() {
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        if (pm.isInteractive) return
+        pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "homepanel:wake").acquire(3000)
+    }
     private fun hideBars() = WindowInsetsControllerCompat(window, window.decorView).apply {
         hide(WindowInsetsCompat.Type.systemBars())
         systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -53,6 +62,7 @@ class MainActivity : ComponentActivity(), PanelHost {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setShowWhenLocked(true); setTurnScreenOn(true)
+        wakeScreen()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         hideBars()
         // LANcap's beacon is a UDP broadcast: WiFi drops those in power save without a multicast lock

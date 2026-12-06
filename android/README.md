@@ -27,7 +27,11 @@ adb shell am start -n com.homepanel.tab/.MainActivity
 - 탭에서: 설정 → 애플리케이션 → HomePanel → 다른 앱 위에 표시 → 허용
 - 또는 PC에서: `adb shell appops set com.homepanel.tab SYSTEM_ALERT_WINDOW allow`
 - 확인: `py -3 toolsndroid_panel.py cmd AUTOSTART` → `AUTOSTART|ready`
-- 화면 잠금(PIN 등)이 있으면 잠금을 풀어야 부팅 완료 알림이 오므로, 패널 전용 탭은 화면 잠금 "없음"을 권장.
+- 화면 잠금은 "없음"으로(PIN 등이 있으면 잠금을 풀어야 부팅 완료 알림이 옴). PIN이 없는 탭은 PC에서
+  `adb shell locksettings set-disabled true`(되돌리기 `false`).
+- 실측(SM-T500): 삼성은 부팅 완료 알림을 일반 앱에 늦게 줌 → `adb reboot` 뒤 약 1분 30초에 패널 화면이 뜸.
+  그 사이 화면이 꺼져 있으면 앱이 잠깐 깨우기 잠금(`ACQUIRE_CAUSES_WAKEUP`)으로 화면을 켬(`setTurnScreenOn`만으로는 안 켜졌음).
+- `adb shell appops set`으로 바꾼 권한은 바로 저장되지 않아 곧바로 재부팅하면 사라짐 → `adb shell appops write-settings`.
 
 ## 설정 넣기 (비공개 값은 APK에 없음)
 
