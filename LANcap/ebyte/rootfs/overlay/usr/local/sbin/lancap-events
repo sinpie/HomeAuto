@@ -4,7 +4,8 @@
 # Receive side: tcpdump on LAN_IF (the wallpad port), text mode, nothing stored. The bridge has no address and
 # LANcap never uses its own address on the wired ports. The ONLY frames it ever originates there are the optional
 # elevator STATUS polls and the pad's elevator CALLs (user approval 2026-12-06): see "Elevator status poll" below.
-# Everything else goes over Wi-Fi (wlan0) only.
+# Everything else goes over Wi-Fi (wlan0) only. Which port faces the wallpad is checked from the frames that arrive on
+# each port, and nothing is sent until that is confirmed; cables plugged the other way round are handled ("port roles").
 #
 # State broker (user request 2026-12-06, design: LANcap/ebyte/BROKER.md). LANcap keeps the last confirmed value of every
 # topic and serves the panels from that store, like an MQTT broker with retained messages:
@@ -15,7 +16,8 @@
 #   - a CALL while another call is on its way or waiting for the car is NOT sent again: the panel joins that call;
 #   - rules for other services are added when each service is confirmed.
 # Topics: elev = "<floor>,<dir>" (floor -2 = B2 ... ; dir -1/0/1), call = idle | wait,D | wait,U | arrived,
-#   wallpad = a.b.c.d, link = "<panels>,<poll mode: off|idle|slow|fast>". Unknown or stale values are "-".
+#   wallpad = a.b.c.d, link = "<panels>,<poll mode: off|idle|wait|slow|fast>" (wait = port roles not confirmed yet),
+#   wifi = LANcap's own Wi-Fi signal in dBm (stale after 93 s without a reading). Unknown or stale values are "-".
 #
 # Discovery (2026-12-06, the pad finds LANcap itself, no fixed pad address): LANcap broadcasts a UDP beacon
 # "LANCAP|1|<tcp port>" (no secret in it) to the wlan0 subnet, port BEACON_PORT (8892), every 3 s while no panel is
@@ -49,8 +51,10 @@
 #                              (by the wallpad or a panel; also the answer to a CALL that was accepted or joined),
 #                              2 = arrived at our floor after a call (clears the call). Sent on every confirmation.
 #   ELEVERR                    to the panel(s) whose CALL was refused or failed
-#   WALLPAD|<a.b.c.d>          the wallpad's IPv4 address (learned from frames arriving on LAN_IF); after each connect
-#                              and whenever it changes; never guessed
+#   WALLPAD|<a.b.c.d>          the wallpad's IPv4 address (from its own elevator request or the saved learned set; until
+#                              then the first address seen arriving on the confirmed wallpad port); after each connect
+#                              and whenever it changes
+#   WIFI|<dBm>                 LANcap's own Wi-Fi signal (-100..-1); after each connect and on a change of 3 dB or more
 #   Commands: CALL|D (down call), CALL|U (up call).
 #   v2 (a panel that sends SUB gets these instead of the v1 lines; PING stays):
 #   pad -> LANcap  SUB | SUB|<topic>,<topic>..   subscribe (all topics without a list); the current state follows at once
@@ -58,6 +62,16 @@
 #                  CALL|D / CALL|U               as v1;  PING  ignored (the panel may send it)
 #   LANcap -> pad  ST|<topic>|<value>|<s since change>|<s since confirmed>   ("-" = unknown or stale)
 #                  RES|CALL|OK|<D/U>   RES|CALL|JOIN|<D/U>   RES|CALL|DENY|<reason>
+#                  (reason: off kill notlearned filter toosoon timeout failed sides)
+#   Shared settings (v1 and v2; user rule 2026-12-07: a setting changed on any panel applies on all the others, except
+#   the device's own ones such as brightness):
+#   pad -> LANcap  SET|<key>|<value>   a setting changed on that panel. Checked against the allowlist (%setting_ok);
+#                                      the newest value per key is kept (SETTINGS_FILE, survives a reboot) and sent to
+#                                      every OTHER panel (never back to the sender). Same value again: nothing is sent.
+#   LANcap -> pad  SET|<key>|<value>   as above; and every stored value 1-2 s after a panel connects (after PING/WALLPAD),
+#                  except keys that panel sent itself in that time: a change it made while offline (sent at once on
+#                  connect) is newer than the stored one and must not be undone. A panel applies it, never sends it back.
+#   Keys: loc = <lat>|<lon>, decimal degrees (weather location; each panel looks the place name up itself).
 # Format of v1 agreed with the HomePanel session (2026-12-06).
 #
 # Local control (root only): unix socket /run/lancap-events.sock, used by lancap-ctl (status, get TOPIC). SIGUSR1 writes
@@ -74,7 +88,14 @@
 #       travel direction is NOT settled; sent as dir -1/1.
 #   call reply 13 bytes  00 00 00 00 0a 12 12 02 00 01 00 00 01
 # Our floor: HOME_FLOOR in /etc/lancap/panel.conf, else the third number of the wallpad's IPv4 address
-# (a GUESS from one apartment: its third number matched the floor; not confirmed as a rule).
+# (a GUESS from one apartment: its third number matched the floor; not confirmed as a rule). The guess is made only
+# from a PROVEN wallpad address (see "Wallpad address" below), never from an address merely seen on the port.
+# Wallpad address (fixed 2026-12-07: after a LANcap power cycle the panels showed another address ending in .1):
+#   proven = the source of the wallpad's own elevator status/call request (port ELEV_PORT), or the saved learned set
+#            (learned.conf, written from such a request). A new proven address replaces the old one.
+#   seen   = the sender of an ARP or IP frame arriving on the CONFIRMED wallpad port ("port roles"). Used only while
+#            nothing is proven, and never replaces an address already shown. Addresses the wallpad asks for (ARP
+#            who-has), the elevator server and frames from the learned next-hop MAC are never taken.
 # Payloads this script does not understand are logged (journal is in RAM only) for later analysis.
 use strict;
 use warnings;
@@ -103,6 +124,21 @@ for my $f ($ENV{LANCAP_CONF} || '/etc/lancap/lancap.conf', $ENV{LANCAP_LOCAL_CON
 		$cfg{$1} = $3;
 	}
 }
+# Port roles (user request 2026-12-07: the two cables may be plugged either way round). WAN_IF/LAN_IF above are what the
+# config expects; what is really on each port is found from the frames that ARRIVE on it (see "port roles" below). When
+# they are the other way round, the real roles are written to /run/lancap-sides (RAM, gone at reboot; lancap-bridge
+# reads it too), the reply filter is moved and this program starts again with the roles swapped. SIDES=fixed never
+# swaps: the roles must still be confirmed by the frames, and nothing is sent while they are not.
+my $sides_file = $ENV{LANCAP_SIDES} || '/run/lancap-sides';
+my $sides_auto = ($cfg{SIDES} // 'auto') ne 'fixed';
+my %sides_rec;   # the file: WAN_IF, LAN_IF, SWAPS (swaps in a row), AT (monotonic time of the last swap)
+my ($cfg_wan, $cfg_lan) = @cfg{qw(WAN_IF LAN_IF)};
+if ($sides_auto && open(my $fh, '<', $sides_file)) {
+	while (<$fh>) { $sides_rec{$1} = $2 if /^([A-Z_]+)=([\w.:-]+)\s*$/ }
+	my @f = map { $sides_rec{$_} // '' } qw(WAN_IF LAN_IF);
+	if (join(' ', sort @f) eq join(' ', sort ($cfg_wan, $cfg_lan))) { @cfg{qw(WAN_IF LAN_IF)} = @f }   # same two ports only
+	else { %sides_rec = () }
+}
 die "lancap-events: PANEL_KEY (64 hex chars) must be set in /etc/lancap/panel.conf\n"
 	unless ($cfg{PANEL_KEY} // '') =~ /^[0-9a-fA-F]{64}$/;
 my $key = pack('H*', $cfg{PANEL_KEY});
@@ -119,19 +155,29 @@ my $filter = "tcp port $port and (tcp[tcpflags] & tcp-push != 0)";
 my $tpid = open(my $cap, '-|', 'tcpdump', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{LAN_IF}, $filter)
 	or die "lancap-events: tcpdump: $!\n";
 logmsg("watching $cfg{LAN_IF} ($filter); pad link: tcp $cfg{PANEL_PORT}, beacon udp $cfg{BEACON_PORT} on $cfg{WLAN_IF}");
-# Wallpad address: only frames that ARRIVE on the wallpad port (-Q in) come from the wallpad side.
-my $lpid = open(my $learn, '-|', 'tcpdump', '-l', '-n', '-Q', 'in', '-B', '128', '-i', $cfg{LAN_IF}, 'arp or ip')
-	or die "lancap-events: tcpdump (address): $!\n";
+# Port roles and the wallpad address: what ARRIVES on each port (-Q in), with Ethernet addresses (-e).
+my %side_cap;   # fileno => { if, h, buf }
+my @kids = ($tpid);   # capture processes, stopped before this program starts itself again
+for my $if ($cfg{WAN_IF}, $cfg{LAN_IF}) {
+	my $pid = open(my $h, '-|', 'tcpdump', '-l', '-n', '-e', '-Q', 'in', '-B', '128', '-i', $if, 'arp or ip')
+		or die "lancap-events: tcpdump (arrivals on $if): $!\n";
+	push @kids, $pid;
+	$side_cap{fileno $h} = { if => $if, h => $h, buf => '' };
+}
 my $wallpad;
+my ($wallpad_src, $wallpad_mac) = ('', '');   # proven | seen; Ethernet source of the shown address ('' = unknown)
+my %not_wallpad;   # addresses the wallpad asked for (ARP who-has): its gateway, servers, ... never the wallpad itself
+my %seen_logged;   # "ip mac" pairs already logged as ignored (logged once each)
 
 # ---- counters (lancap-ctl status) ----
 my %stat = map { $_ => 0 } qw(auth_ok auth_fail dropped replaced polls poll_failed calls_sent calls_ok calls_joined
-	calls_denied gets subs);
+	calls_denied gets subs sets set_bad);
 
 # ---- state store ----
 my %store;   # topic => { v => value or undef, chg => when it last changed, chk => when it was last confirmed }
-my @topics = qw(elev call wallpad link);
+my @topics = qw(elev call wallpad link wifi);
 my %known = map { $_ => 1 } @topics;
+my %settings;   # shared settings (SET): key => value, the newest one any panel sent
 my $stale_fn;   # topic => seconds after which a value no longer counts as known (set below, needs the poll settings)
 
 # ---- panel link ----
@@ -297,7 +343,7 @@ sub conn_new {   # AUTH checked out: the pending connection becomes a panel
 		return;
 	}
 	my $c = { sock => $p->{sock}, fd => $p->{fd}, peer => $p->{peer}, seq => 0, rx => $p->{buf}, rxseq => 0, out => '',
-		v2 => 0, subs => undef, since => time, sent => 0,
+		v2 => 0, subs => undef, since => time, sent => 0, set_due => time + 2, have => {},
 		kenc => hmac_sha256('enc|' . $p->{nl} . $np, $key), kmac => hmac_sha256('mac|' . $p->{nl} . $np, $key) };
 	$conns{$c->{fd}} = $c;
 	logmsg("pad connected from $c->{peer} (authenticated, " . scalar(keys %conns) . " connected)");
@@ -307,7 +353,23 @@ sub conn_new {   # AUTH checked out: the pending connection becomes a panel
 	# right after AUTH was lost and the address stayed blank until the wallpad address changed (found 2026-12-06).
 	send_to($c, 'PING');
 	send_to($c, "WALLPAD|$wallpad") if defined $wallpad;
+	send_to($c, "WIFI|$store{wifi}{v}") if $store{wifi} && defined $store{wifi}{v};
 	conn_lines($c) if length $c->{rx};   # anything the pad sent right after AUTH
+}
+# LANcap's own Wi-Fi signal for the panels (request 2026-12-07, line agreed with the Android panel session): read every
+# 30 s from "iw dev wlan0 link" ("signal: -57 dBm"; /proc/net/wireless gives no dBm with the 88x2bu driver, seen on the
+# board). Sent after each connect and when it moved 3 dB or more from the value last sent: v1 "WIFI|<dBm>", v2 ST|wifi.
+my $wifi_next = 0;
+sub wifi_tick {
+	return if time < $wifi_next;
+	$wifi_next = time + 30;
+	my $o = `iw dev $cfg{WLAN_IF} link 2>/dev/null`;
+	return unless $o =~ /\bsignal:\s*(-\d+)\s*dBm/ && $1 >= -100 && $1 <= -1;   # not connected: the stored value goes stale
+	my $d = $1 + 0;
+	my $old = $store{wifi} ? $store{wifi}{v} : undef;
+	if (defined $old && abs($d - $old) < 3) { store_set('wifi', $old); return }   # confirmed, not worth a push
+	store_set('wifi', $d);
+	event("WIFI|$d");
 }
 sub pend_read {
 	my ($p) = @_;
@@ -337,30 +399,6 @@ sub beacon {
 	syswrite($u, "LANCAP|1|$cfg{PANEL_PORT}\n");
 	close($u);
 }
-sub learn_line {
-	my ($l) = @_;
-	my $ip;
-	if ($l =~ /\bARP, Reply (\d+\.\d+\.\d+\.\d+) is-at/ || $l =~ /\bARP, Request who-has \S+ tell (\d+\.\d+\.\d+\.\d+)/) {
-		$ip = $1;
-	} elsif ($l =~ /\bIP (\d+\.\d+\.\d+\.\d+)(?:\.\d+)? >/) {
-		$ip = $1;
-	}
-	set_wallpad($ip) if defined $ip;
-}
-sub set_wallpad {
-	my ($ip) = @_;
-	my @o = split /\./, $ip;
-	return if $o[0] == 0 || $o[0] >= 224 || ($o[0] == 169 && $o[1] == 254) || $o[0] == 127;
-	return if defined $wallpad && $wallpad eq $ip;
-	$wallpad = $ip;
-	store_set('wallpad', $ip);
-	event("WALLPAD|$ip");
-	if (!defined $home || $home_src ne 'config') {
-		$home = $o[2]; $home_src = 'third number of the wallpad address';
-		logmsg("home floor $home (guess: $home_src)");
-	}
-}
-
 # ---- elevator decoding ----
 # A call is "waiting" from the moment it was accepted by the server (or seen on the wire from the wallpad) until the
 # car stopped at our floor or CALL_WAIT s passed. While a call waits or is on its way, a new CALL is not sent: it joins.
@@ -373,6 +411,135 @@ my ($cur_smac, $cur_dmac) = ('', '');   # Ethernet addresses of the frame being 
 my ($wp_ip, $wp_mac, $srv_ip, $hop_mac, $status_req);
 my ($last_wp_conn, $got_status) = (NEVER, 0);
 my $last_odd;   # last status reply logged as "not a plain floor number"
+sub ip_ok {
+	my @o = split /\./, $_[0];
+	return !($o[0] == 0 || $o[0] >= 224 || ($o[0] == 169 && $o[1] == 254) || $o[0] == 127);
+}
+sub set_wallpad {   # how: proven (the wallpad's own elevator request or the saved set) | seen (a frame from its port)
+	my ($ip, $mac, $how) = @_;
+	return unless ip_ok($ip);
+	$mac //= '';
+	if ($how eq 'seen') {
+		my $why = $wallpad_src eq 'proven' ? ($wallpad eq $ip ? undef : 'a proven address is kept')
+			: $not_wallpad{$ip} ? 'the wallpad side asked for it (ARP)'
+			: defined $srv_ip && $ip eq $srv_ip ? 'it is the elevator server'
+			: defined $hop_mac && $mac eq $hop_mac ? 'it comes from the next-hop MAC'
+			: defined $wallpad && $wallpad ne $ip ? 'an address is already shown (only a proven one replaces it)'
+			: undef;
+		if (defined $why) {
+			logmsg("wallpad: address $ip from $mac seen on $cfg{LAN_IF}, not taken: $why") unless $seen_logged{"$ip $mac"}++ || keys(%seen_logged) > 32;
+			return;
+		}
+		return if defined $wallpad;   # the same address seen again
+		($wallpad, $wallpad_src, $wallpad_mac) = ($ip, 'seen', $mac);
+		logmsg("wallpad: address $ip (seen, not proven yet)");
+		store_set('wallpad', $ip);
+		event("WALLPAD|$ip");
+		return;
+	}
+	my $was = $wallpad;
+	($wallpad_src, $wallpad_mac) = ('proven', $mac);
+	if (!defined $was || $was ne $ip) {
+		$wallpad = $ip;
+		logmsg('wallpad: address ' . (defined $was ? "changed from $was to" : 'is') . " $ip (proven)");
+		store_set('wallpad', $ip);
+		event("WALLPAD|$ip");
+	}
+	if (!defined $home || ($home_src ne 'config' && $ip =~ /^\d+\.\d+\.(\d+)\.\d+$/ && $home != $1)) {
+		$home = (split /\./, $ip)[2]; $home_src = 'third number of the wallpad address';
+		logmsg("home floor $home (guess: $home_src)");
+	}
+}
+
+# ---- port roles: which port faces the wallpad (user request 2026-12-07) ----
+# Found on the board 2026-12-07: after a power cycle the cables went back the other way round; the bridge kept working
+# (it is symmetric) but the wallpad address was learned from the apartment side and the poll went out towards the
+# wallpad. Evidence, from frames ARRIVING on a port (they come from the device on that side):
+#   - the learned wallpad MAC (source of its own status request) -> that port faces the wallpad;
+#   - the learned next-hop MAC (the apartment gateway, destination of that request) -> that port faces the apartment;
+#   - nothing learned yet: ARP requests for 4 or more different addresses within 60 s -> the apartment side (the
+#     complex's gateway asks for every household; the wallpad only for its few peers).
+# Nothing is sent on the wired side until the roles are confirmed, and again after a link on either port went down or
+# up (the cables may have been moved). Roles the other way round: swap (SIDES=auto) or keep not sending (SIDES=fixed).
+my ($sides_ok, $sides_how, $sides_at, $sides_off) = (0, '', NEVER, undef);
+my ($sides_warned, $fixed_warned, %arp_t, %carrier) = (0, 0);   # "poll waits" logged / "SIDES=fixed, wrong cables" logged
+# Started again by a swap moments ago: the roles were just proven by the frames that caused it.
+if ($sides_auto && %sides_rec && ($sides_rec{AT} // '') =~ /^-?\d+$/ && time - $sides_rec{AT} < 15) {
+	($sides_ok, $sides_how, $sides_at) = (1, 'found just before this start', $sides_rec{AT} + 0);
+}
+sub other_if { $_[0] eq $cfg{WAN_IF} ? $cfg{LAN_IF} : $cfg{WAN_IF} }
+sub sides_ready { $sides_ok && !$sides_off }
+sub sides_swap {
+	my ($how) = @_;
+	my ($wan, $lan) = ($cfg{LAN_IF}, $cfg{WAN_IF});
+	my $n = (($sides_rec{AT} // '') =~ /^-?\d+$/ && time - $sides_rec{AT} < 600) ? ($sides_rec{SWAPS} // 0) + 1 : 1;
+	if ($n > 3) {   # the evidence keeps flipping: something is wrong with the wiring, a person has to look
+		$sides_off = "the port roles changed $n times within 10 minutes ($how)";
+		return logmsg("ports: $sides_off; nothing is sent until restart");
+	}
+	logmsg("ports: the cables are the other way round ($how): apartment $wan, wallpad $lan; moving the reply filter and starting again");
+	my $tmp = "$sides_file.tmp";
+	if (open(my $f, '>', $tmp)) {
+		print $f "WAN_IF=$wan\nLAN_IF=$lan\nSWAPS=$n\nAT=" . time . "\n";
+		close($f);
+		rename($tmp, $sides_file) or return logmsg("ports: could not write $sides_file ($!); nothing is sent");
+	} else { $sides_off = "could not write $sides_file ($!)"; return logmsg("ports: $sides_off; nothing is sent") }
+	(my $dir = $0) =~ s{/[^/]*$}{};
+	$dir = '.' if $dir eq $0;
+	system('sh', "$dir/lancap-bridge", 'filter') == 0 or logmsg('ports: lancap-bridge filter failed (the poll stays off until the filter is seen)');
+	kill 'TERM', grep { $_ } @kids;
+	exec($^X, $0, @ARGV) or die "lancap-events: could not start again: $!\n";   # systemd starts it again if exec fails
+}
+sub side_vote {   # $role ('wallpad' or 'apartment') was seen on port $if
+	my ($if, $role, $how) = @_;
+	my $wall = $role eq 'wallpad' ? $if : other_if($if);
+	if ($wall eq $cfg{LAN_IF}) {
+		logmsg("ports confirmed: apartment $cfg{WAN_IF}, wallpad $cfg{LAN_IF} ($how)") unless $sides_ok;
+		($sides_ok, $sides_how, $sides_at, $sides_warned, $fixed_warned) = (1, $how, time, 0, 0);
+		return;
+	}
+	$sides_ok = 0;
+	return sides_swap($how) if $sides_auto && !$sides_off;
+	logmsg("ports: the cables look the other way round ($how) but SIDES=fixed: nothing is sent on the wired side") unless $fixed_warned++;
+}
+sub side_line {   # one line of "tcpdump -e -Q in" on port $if
+	my ($if, $l) = @_;
+	return unless $l =~ /^\S+ ([0-9a-f]{2}(?::[0-9a-f]{2}){5}) > \S+ ethertype (\w+) \(0x[0-9a-f]+\), length \d+: (.*)$/;
+	my ($smac, $et, $rest) = ($1, $2, $3);
+	if (defined $wp_mac && $smac eq $wp_mac) {
+		side_vote($if, 'wallpad', "the wallpad MAC arrives on $if");
+	} elsif (defined $hop_mac && $smac eq $hop_mac) {
+		side_vote($if, 'apartment', "the gateway MAC arrives on $if");
+	} elsif (!defined $wp_mac && $et eq 'ARP' && $rest =~ /^Request who-has (\d+\.\d+\.\d+\.\d+)/) {
+		my $t = $arp_t{$if} //= {};
+		$t->{$1} = time;
+		delete $t->{$_} for grep { $t->{$_} < time - 60 } keys %$t;
+		if (keys(%$t) >= 4) { my $n = keys %$t; %arp_t = (); side_vote($if, 'apartment', "ARP requests for $n addresses arrive on $if") }
+	}
+	# The wallpad's address: only from frames arriving on the confirmed wallpad port.
+	return unless sides_ready() && $if eq $cfg{LAN_IF};
+	my $ip;
+	if ($et eq 'ARP' && $rest =~ /^Reply (\d+\.\d+\.\d+\.\d+) is-at/) { $ip = $1 }
+	elsif ($et eq 'ARP' && $rest =~ /^Request who-has (\d+\.\d+\.\d+\.\d+) tell (\d+\.\d+\.\d+\.\d+)/) {
+		$not_wallpad{$1} = 1 if $1 ne $2;   # an address the wallpad side asks for is someone else (not a gratuitous ARP)
+		$ip = $2;
+	}
+	elsif ($et eq 'IPv4' && $rest =~ /^(\d+\.\d+\.\d+\.\d+)(?:\.\d+)? >/) { $ip = $1 }
+	set_wallpad($ip, $smac, 'seen') if defined $ip;
+}
+sub carrier_tick {   # a link went down or up: the cables may have been moved, confirm the roles again
+	for my $if ($cfg{WAN_IF}, $cfg{LAN_IF}) {
+		open(my $f, '<', "/sys/class/net/$if/carrier_changes") or next;
+		my $v = <$f> // ''; chomp $v;
+		my $old = $carrier{$if};
+		$carrier{$if} = $v;
+		next if !defined $old || $old eq $v;
+		%arp_t = ();
+		next unless $sides_ok;
+		$sides_ok = 0;
+		logmsg("ports: the link on $if went down or up; nothing is sent until the roles are confirmed again");
+	}
+}
 my $poll_on = ($cfg{ELEV_POLL} // 0) eq '1';
 my $poll_sec = cfg_int('ELEV_POLL_SEC', 30, 5);
 my $pbase = ($cfg{POLL_PORT_BASE} // 40000) + 0;
@@ -391,7 +558,7 @@ sub poll_interval {
 }
 # The elevator value counts as known for 3 poll intervals (+3 s for the loop) after its last confirmation; the
 # other topics do not go stale (wallpad: learned once; call/link: kept up to date here).
-$stale_fn = sub { $_[0] eq 'elev' ? 3 * poll_interval() + 3 : 0 };
+$stale_fn = sub { $_[0] eq 'elev' ? 3 * poll_interval() + 3 : $_[0] eq 'wifi' ? 93 : 0 };
 sub mac_str { join(':', unpack('(H2)6', $_[0])) }
 sub call_set_wait {   # a call was accepted or seen: every panel learns it
 	my ($d) = @_;
@@ -427,30 +594,72 @@ sub load_learned {
 	return logmsg("poll: ignoring $learn_file (not valid)") unless learned_valid(@s, $req);
 	($wp_ip, $wp_mac, $srv_ip, $hop_mac, $status_req) = (@s, $req);
 	logmsg("poll: loaded the learned status request from $learn_file");
-	set_wallpad($wp_ip);   # the wallpad's own address from its own request: known at once after a restart (and our floor guess)
+	set_wallpad($wp_ip, $wp_mac, 'proven');   # the wallpad's own address from its own request: known at once after a restart (and our floor guess)
 }
-sub save_learned {
-	my $body = sprintf("WP_IP=%s\nWP_MAC=%s\nSRV_IP=%s\nHOP_MAC=%s\nREQ=%s\n", $wp_ip, $wp_mac, $srv_ip, $hop_mac, unpack('H*', $status_req));
+sub save_file {   # whole file, atomically (tmp + rename), 0600; through a short rw window when the partition is read-only
+	my ($path, $body, $what) = @_;
 	my $try = sub {
-		(my $dir = $learn_file) =~ s{/[^/]*$}{};
+		(my $dir = $path) =~ s{/[^/]*$}{};
 		-d $dir or mkdir($dir, 0700) or return 0;
-		my $tmp = "$learn_file.tmp";
+		my $tmp = "$path.tmp";
 		open(my $f, '>', $tmp) or return 0;
 		print $f $body;
 		close($f) or return 0;
 		chmod 0600, $tmp;
-		return rename($tmp, $learn_file) ? 1 : 0;
+		return rename($tmp, $path) ? 1 : 0;
 	};
-	if ($try->()) { logmsg("learned values saved to $learn_file"); return }
-	return logmsg("could not save the learned values to $learn_file") unless ($cfg{LEARN_REMOUNT} // 1) eq '1';
+	if ($try->()) { logmsg("$what saved to $path"); return }
+	return logmsg("could not save the $what to $path") unless ($cfg{LEARN_REMOUNT} // 1) eq '1';
 	# The config partition (mounted read-only at /var/lib/lancap) gets the rw window; older layouts have none: use the root.
-	(my $dir = $learn_file) =~ s{/[^/]*$}{};
+	(my $dir = $path) =~ s{/[^/]*$}{};
 	my $mnt = (system('mountpoint', '-q', $dir) == 0) ? $dir : '/';
-	system('mount', '-o', 'remount,rw', $mnt) == 0 or return logmsg("could not save the learned values (remount rw of $mnt failed)");
+	system('mount', '-o', 'remount,rw', $mnt) == 0 or return logmsg("could not save the $what (remount rw of $mnt failed)");
 	my $ok = $try->();
 	system('sync');
 	system('mount', '-o', 'remount,ro', $mnt) == 0 or logmsg("WARNING: remount ro of $mnt failed, it may stay writable");
-	logmsg($ok ? "learned values saved to $learn_file" : "could not save the learned values to $learn_file");
+	logmsg($ok ? "$what saved to $path" : "could not save the $what to $path");
+}
+sub save_learned {
+	save_file($learn_file, sprintf("WP_IP=%s\nWP_MAC=%s\nSRV_IP=%s\nHOP_MAC=%s\nREQ=%s\n", $wp_ip, $wp_mac, $srv_ip, $hop_mac,
+		unpack('H*', $status_req)), 'learned values');
+}
+
+# ---- shared settings (SET, see the top comment) ----
+# Not secret, but a home location: root only like learned.conf, never committed. Written only when a value changed.
+my $settings_file = $cfg{SETTINGS_FILE} // '/var/lib/lancap/settings.conf';
+my $num = qr/-?\d{1,3}(?:\.\d{1,8})?/;
+my %setting_ok = (
+	loc => sub { $_[0] =~ /^($num)\|($num)$/ && abs($1) <= 90 && abs($2) <= 180 },
+);
+sub settings_tick {   # stored values to panels that connected 1-2 s ago (see the top comment)
+	for my $c (grep { defined $_->{set_due} && $_->{set_due} <= time } values %conns) {
+		delete $c->{set_due};
+		for my $k (sort keys %settings) {
+			next if exists $c->{have}{$k};   # it sent its own value or got a newer one in the meantime
+			$c->{have}{$k} = $settings{$k};
+			send_to($c, "SET|$k|$settings{$k}");
+		}
+	}
+}
+sub load_settings {
+	open(my $f, '<', $settings_file) or return;
+	while (<$f>) {
+		next unless /^([a-z]{1,16})=(\S{1,48})\s*$/;
+		if ($setting_ok{$1} && $setting_ok{$1}->($2)) { $settings{$1} = $2 } else { logmsg("settings: ignoring a bad line for '$1' in $settings_file") }
+	}
+	logmsg('settings loaded: ' . join(',', sort keys %settings)) if %settings;
+}
+sub setting_from {   # SET|key|value from panel $c: keep the newest value, pass it to the other panels
+	my ($c, $k, $v) = @_;
+	unless ($setting_ok{$k} && $setting_ok{$k}->($v)) { $stat{set_bad}++; return logmsg("SET from $c->{peer}: '$k' not allowed or bad value (ignored)") }
+	$stat{sets}++;
+	$c->{have}{$k} = $v;   # what this panel has: its own value is not sent back
+	return if ($settings{$k} // '') eq $v;   # nothing new: nothing to send or save
+	$settings{$k} = $v;
+	my $n = 0;
+	for my $o (values %conns) { next if $o == $c; $o->{have}{$k} = $v; $n++ if send_to($o, "SET|$k|$v") }
+	logmsg("setting $k changed by $c->{peer} -> $n other panel(s)");
+	save_file($settings_file, join('', map { "$_=$settings{$_}\n" } sort keys %settings), 'settings');
 }
 sub learn_update {   # the wallpad sent a status request: refresh the learned set, save only when it changed
 	my @new = @_;
@@ -469,14 +678,10 @@ sub payload {
 	my $hex = join(' ', map { sprintf '%02x', $_ } @b);
 	if ($dport == $port && @b == 13 && $b[0] == 0x2f) {   # wallpad -> server
 		$last_wp_conn = time;
-		set_wallpad($src);   # the request itself proves the wallpad's address (STATUS.md: also learned from the elevator query)
+		set_wallpad($src, $cur_smac, 'proven');   # the request itself proves the wallpad's address (STATUS.md: also learned from the elevator query)
 		if ($poll_on && !$poll_off && $sport >= $pbase && $sport < $pbase + 64) {
 			$poll_off = "the wallpad itself uses source port $sport inside the poll range $pbase-" . ($pbase + 63);
 			logmsg("poll switched off: $poll_off");
-		}
-		if (!defined $home && $src =~ /^\d+\.\d+\.(\d+)\.\d+$/) {
-			$home = $1; $home_src = "third number of the wallpad address";
-			logmsg("home floor $home (guess: $home_src)");
 		}
 		my $k = $b[12];
 		if ($k == 0x01 || $k == 0x02) {   # a call made on the wallpad: it counts as waiting, a panel's CALL joins it
@@ -700,6 +905,7 @@ sub poll_mode {
 	return 'off' unless $poll_on;
 	return 'off' if $poll_off || -e '/run/lancap-poll-off';
 	return 'idle' unless %conns;
+	return 'wait' unless sides_ready();   # port roles not confirmed: nothing is sent
 	return poll_interval() < $poll_sec ? 'fast' : 'slow';
 }
 sub poll_tick {
@@ -719,6 +925,9 @@ sub poll_tick {
 			call_reply('JOIN', $call_dir, @w);
 			return;
 		}
+		if (!sides_ready()) {   # the port roles are being confirmed (usually seconds): wait within the call's time limit
+			return time > $call_wait_until ? call_deny('the port roles are not confirmed (nothing is sent on the wired side)', 'sides') : undef;
+		}
 		return call_deny('the server connection could not be opened in time', 'timeout') if time > $call_wait_until;
 		return call_deny('kill switch', 'kill') if -e '/run/lancap-poll-off';
 		return call_deny('reply filter missing', 'filter') unless poll_filter_ok();
@@ -733,6 +942,10 @@ sub poll_tick {
 	return if time < $poll_next || -e '/run/lancap-poll-off' || !%conns;
 	return unless defined $status_req && defined $wp_ip && $wp_mac =~ /:/ && $hop_mac =~ /:/;   # nothing learned yet
 	return if time - $last_wp_conn < 5;   # the wallpad's own connection may be open
+	unless (sides_ready()) {
+		logmsg('poll: waiting until the port roles are confirmed, nothing is sent') unless $sides_warned++;
+		return;
+	}
 	unless (poll_filter_ok()) {
 		logmsg('poll: reply filter missing on the wallpad port, nothing is sent') unless $filter_warned++;
 		$poll_next = time + 30;
@@ -801,6 +1014,7 @@ sub call_request {
 	return call_deny('ELEV_CALL is off (needs ELEV_POLL=1 as well)', 'off', $c) unless $call_on;
 	return call_deny("poll is off: $poll_off", 'off', $c) if $poll_off;
 	return call_deny('kill switch', 'kill', $c) if -e '/run/lancap-poll-off';
+	return call_deny("port roles: $sides_off", 'sides', $c) if $sides_off;
 	return call_deny('the wallpad addresses and request are not learned yet (open its elevator screen once)', 'notlearned', $c)
 		unless defined $status_req && defined $wp_ip && ($wp_mac // '') =~ /:/ && ($hop_mac // '') =~ /:/;
 	return call_deny('reply filter missing', 'filter', $c) unless poll_filter_ok();
@@ -822,6 +1036,7 @@ sub pad_command {
 		send_to($c, st_line($_)) for @want;   # the current state at once, from the store
 	}
 	elsif ($pt =~ /^GET\|([a-z]{1,16})$/) { $stat{gets}++; send_to($c, st_line($1)) }   # from the store: never a server query
+	elsif ($pt =~ /^SET\|([a-z]{1,16})\|(.{1,48})$/) { setting_from($c, $1, $2) }
 	elsif ($pt eq 'PING') { }
 	else { logmsg("unknown command from $c->{peer} (ignored)") }
 }
@@ -871,6 +1086,9 @@ sub status_text {
 	my $up = time - $started;
 	push @o, sprintf('lancap-events up %d s; panels %d/%d connected, %d authenticating; beacon every %d s',
 		$up, scalar(keys %conns), $panel_max, scalar(keys %pend), %conns ? 5 : 3);
+	push @o, sprintf('ports: apartment %s, wallpad %s%s; %s', $cfg{WAN_IF}, $cfg{LAN_IF},
+		$cfg{WAN_IF} ne $cfg_wan ? " (swapped from lancap.conf: the cables are the other way round)" : '',
+		$sides_off ? "NOT USED: $sides_off" : $sides_ok ? "confirmed ($sides_how, " . age($sides_at) . ')' : 'not confirmed yet, nothing is sent on the wired side');
 	my $mode = poll_mode();
 	push @o, "poll: $mode" . ($poll_off ? " ($poll_off)" : '') . ($poll_on ? sprintf(', interval %d s (slow %d, fast %d for %d s after a change), next in %s, last change %s',
 		poll_interval(), $poll_sec, $poll_fast, $poll_hold, $poll_next > time ? ($poll_next - time) . ' s' : 'due', age($last_change)) : '');
@@ -883,10 +1101,13 @@ sub status_text {
 		my $l = st_line($t); my (undef, undef, $v, $ac, $ak) = split /\|/, $l;
 		push @o, sprintf('topic %-8s %-14s changed %s s ago, confirmed %s s ago', $t, $v, $ac, $ak);
 	}
+	push @o, 'wallpad address: ' . (defined $wallpad ? "$wallpad ($wallpad_src" . ($wallpad_mac ne '' ? ", $wallpad_mac" : '') . ')' : 'not known');
 	for my $c (sort { $a->{since} <=> $b->{since} } values %conns) {
 		push @o, sprintf('panel %-15s %s, connected %d s, %d lines sent, %d B queued', $c->{peer},
 			$c->{v2} ? 'v2 (' . ($c->{subs} ? join(',', sort keys %{$c->{subs}}) : 'all') . ')' : 'v1', time - $c->{since}, $c->{sent}, length $c->{out});
 	}
+	push @o, sprintf('settings: %s; %d SET received, %d refused', %settings ? join(', ', map { "$_=$settings{$_}" } sort keys %settings) : 'none',
+		@stat{qw(sets set_bad)});
 	push @o, sprintf('links: %d authenticated, %d refused, %d dropped, %d replaced', @stat{qw(auth_ok auth_fail dropped replaced)});
 	my @blocked = grep { $fail{$_}[1] > time } keys %fail;
 	push @o, 'blocked for a while after failed AUTH: ' . join(', ', @blocked) if @blocked;
@@ -907,21 +1128,25 @@ my $dump = 0;
 $SIG{USR1} = sub { $dump = 1 };
 
 load_learned() if $poll_on;
+load_settings();
 my $wps = make_stream(\&on_wallpad_pkt);
 my ($pcap, $pps);
 if ($poll_on) {
 	my $pf = "tcp src port $port and dst portrange $pbase-" . ($pbase + 63);
-	open($pcap, '-|', 'tcpdump', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{WAN_IF}, $pf) or die "lancap-events: tcpdump (poll): $!\n";
+	push @kids, open($pcap, '-|', 'tcpdump', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{WAN_IF}, $pf) || die "lancap-events: tcpdump (poll): $!\n";
 	$pps = make_stream(\&on_poll_pkt);
 	logmsg("elevator poll ON: every ${poll_sec}s (${poll_fast}s for ${poll_hold}s after a change), source ports $pbase-" . ($pbase + 63) . ", replies read on $cfg{WAN_IF}");
 }
 logmsg("up to $panel_max panels; elevator calls " . ($call_on ? 'ON' : 'off'));
 store_set('call', 'idle');
 
-my $sel = IO::Select->new($cap, $learn, ($pcap ? $pcap : ()));
-my ($lbuf) = ('');
+logmsg("ports: apartment $cfg{WAN_IF}, wallpad $cfg{LAN_IF}" . ($cfg{WAN_IF} ne $cfg_wan ? " (from $sides_file: the cables are the other way round)" : '') .
+	'; confirming from the frames that arrive' . ($sides_auto ? '' : ' (SIDES=fixed: never swapped)'));
+my $sel = IO::Select->new($cap, (map { $_->{h} } values %side_cap), ($pcap ? $pcap : ()));
 while (1) {
 	beacon();
+	carrier_tick();
+	wifi_tick();
 	# every 10 s whatever else was sent (older pad firmware refreshed its link timer only on PING; with an event every 5 s
 	# a PING that waits for an idle link never came and the pad showed LANcap as missing, found 2026-12-06)
 	if (time - $last_ping >= 10) { $last_ping = time; send_to($_, 'PING') for values %conns }
@@ -929,6 +1154,7 @@ while (1) {
 	call_tick();
 	poll_tick();
 	v1_refresh();
+	settings_tick();
 	store_set('link', scalar(keys %conns) . ',' . poll_mode());
 	if ($dump) { $dump = 0; logmsg($_) for split /\n/, status_text() }
 	delete $fail{$_} for grep { $fail{$_}[1] < time - 600 } keys %fail;   # forget old failures
@@ -942,9 +1168,12 @@ while (1) {
 	ctl_serve() if $ctl && $ready{fileno $ctl};
 	for my $fd (keys %pend) { pend_read($pend{$fd}) if $ready{$fd} && $pend{$fd} }
 	for my $fd (keys %conns) { conn_read($conns{$fd}) if $ready{$fd} && $conns{$fd} }
-	if ($ready{fileno $learn}) {
-		sysread($learn, $lbuf, 65536, length $lbuf) or die "lancap-events: tcpdump (address) ended\n";
-		learn_line($1) while $lbuf =~ s/^([^\n]*)\n//;
+	for my $fd (keys %side_cap) {
+		next unless $ready{$fd};
+		my $s = $side_cap{$fd};
+		sysread($s->{h}, $s->{buf}, 65536, length $s->{buf}) or die "lancap-events: tcpdump (arrivals on $s->{if}) ended\n";
+		side_line($s->{if}, $1) while $s->{buf} =~ s/^([^\n]*)\n//;
+		$s->{buf} = '' if length $s->{buf} > 4096;
 	}
 	if ($pcap && $ready{fileno $pcap}) {
 		my $n = sysread($pcap, my $d, 65536);
@@ -956,6 +1185,8 @@ while (1) {
 		my $n = sysread($cap, my $d, 65536);
 		die "lancap-events: tcpdump ended\n" unless $n;
 		stream_feed($wps, $d);
-		stream_flush($wps) if $wps->{buf} eq '' && !$sel->can_read(0.05);
+		# flush when THIS capture is idle (the other captures are often busy while polling fast, which held the last
+		# frame back until the next one on the wallpad port)
+		stream_flush($wps) if $wps->{buf} eq '' && !IO::Select->new($cap)->can_read(0.05);
 	}
 }

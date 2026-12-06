@@ -81,6 +81,7 @@ String incoming;
 // ---------- state helpers ----------
 bool lancapLive = false; uint32_t lastLancap = 0;   // LANcap pings every 10 s
 char wallpadAddr[16] = "";                           // the wallpad's IP on the apartment network (from LANcap)
+int lancapRssi = 0;                                   // LANcap's own Wi-Fi signal in dBm (WIFI|..), 0 = not known
 bool usbBridge() { return bridge && millis()-lastBridge < 8000; }   // the only source that can send calls
 bool online() { return usbBridge() || (lancapLive && millis()-lastLancap < 30000); }
 uint64_t nowMs() { return uint64_t(esp_timer_get_time() / 1000); }
@@ -1725,7 +1726,7 @@ void drawSettings() {
   text(290, 421 - FONT_BODY.height / 2, "월패드", TEXT);
   // Three columns, right-aligned as a group: RS485 (EW11), LANcap, the wallpad itself (-.-.-.- = not known yet).
   // Under each link's address, in small type: its signal and packet count (modulo 10000 so it stays short).
-  // LANcap does not report its own Wi-Fi signal, so that shows "-dBm"; its count is the lines received.
+  // LANcap's signal is its own Wi-Fi (its WIFI|<dBm> line; "-dBm" until one arrives); its count is the lines received.
   const LancapStatus lc = lancapStatus();
   const Font& small = FONT_SMALL.count ? FONT_SMALL : FONT_CAPTION;
   char top[3][32], bottom[3][40];
@@ -1739,7 +1740,9 @@ void drawSettings() {
   ink[0] = wallpadLive() ? ACCENT : MUTED;
   if(lc.connected) {
     snprintf(top[1], sizeof(top[1]), "LANcap %s", IPAddress(lc.peer).toString().c_str());
-    snprintf(bottom[1], sizeof(bottom[1]), "WiFi -dBm · 패킷 %lu", (unsigned long)(lc.lines % 10000));
+    char sig[8] = "-";
+    if(lancapRssi) snprintf(sig, sizeof(sig), "%d", lancapRssi);
+    snprintf(bottom[1], sizeof(bottom[1]), "WiFi %sdBm · 패킷 %lu", sig, (unsigned long)(lc.lines % 10000));
   } else {
     snprintf(top[1], sizeof(top[1]), "LANcap -.-.-.-");
     snprintf(bottom[1], sizeof(bottom[1]), "%s", lc.enabled ? "연결 대기" : "꺼짐");
@@ -1975,6 +1978,9 @@ void bridgeLine(const char* l, bool fromLancap) {
     char addr[16]; snprintf(addr, sizeof(addr), "%d.%d.%d.%d", a, b, c, d);
     if(strcmp(addr, wallpadAddr)) { memcpy(wallpadAddr, addr, sizeof(addr)); dirty = true; }
     return;
+  } else if(fromLancap && sscanf(l, "WIFI|%d%c", &a, &extra)==1 && a>=-100 && a<=-1) {   // LANcap's Wi-Fi signal
+    if(a != lancapRssi) { lancapRssi = a; if(page == SETTINGS) dirty = true; }
+    return;
   } else if(!fromLancap && usbBridge() &&
             sscanf(l, "ELEV|%d|%d|%d%c", &a, &b, &c, &extra)==3 && a>=-9 && a<=199 && b>=-1 && b<=1 && c>=0 && c<=2) {
     elev.snapshot = false;
@@ -2077,7 +2083,7 @@ void loop() {
     const LancapStatus lcs = lancapStatus();
     const uint32_t lcSig = lcs.connected ? lcs.peer | 1u : 0;
     if(lcSig != lancapShown) {           // new or lost connection: an address from an earlier link no longer holds
-      lancapShown = lcSig; wallpadAddr[0] = 0;
+      lancapShown = lcSig; wallpadAddr[0] = 0; lancapRssi = 0;
       if(page == SETTINGS) dirty = true;
     }
     // The link to LANcap is gone: everything that came from it shows "-" at once (floor, call state, wallpad address),
@@ -2085,7 +2091,7 @@ void loop() {
     // Lines still queued from a link that is gone are dropped too (they would mark LANcap live again).
     { char l[64]; for(int k = 0; k < 8 && lancapPop(l, sizeof(l)); ++k) if(lcs.connected) bridgeLine(l, true); }
     if(!demo && !lcs.connected && lancapLive) {
-      lancapLive = false; wallpadAddr[0] = 0;
+      lancapLive = false; wallpadAddr[0] = 0; lancapRssi = 0;
       if(!usbBridge()) {
         const bool callLost = elev.pending; const int dir = elev.callDir;
         clearLiveState();

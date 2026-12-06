@@ -117,18 +117,22 @@ interval     조건별 조회 주기 (§4)
 
 | 항목 | 구현 |
 |---|---|
-| 토픽 | `elev` = `층,방향`(모르거나 오래되면 `-`), `call` = `idle` / `wait,D` / `wait,U` / `arrived`, `wallpad` = 월패드 주소, `link` = `패널 수,조회 모드`(`off`/`idle`/`slow`/`fast`) |
+| 토픽 | `elev` = `층,방향`(모르거나 오래되면 `-`), `call` = `idle` / `wait,D` / `wait,U` / `arrived`, `wallpad` = 월패드 주소, `link` = `패널 수,조회 모드`(`off`/`idle`/`wait`/`slow`/`fast`), `wifi` = LANcap Wi-Fi 신호(dBm) |
 | 오래됨 | `elev`는 마지막 확인 뒤 `3 × 현재 조회 간격 + 3 s`가 지나면 `-` |
 | 패널 연결 | 최대 `PANEL_MAX`(8). 인증 대기 연결은 최대 4개, 인증 실패 백오프는 **IP별**(최대 300 s) |
 | 송신 | 연결마다 non-blocking 송신 큐, 큐가 8 KiB를 넘으면 그 연결만 끊음. TCP keepalive 20/5/3, `TCP_USER_TIMEOUT` 30 s, `TCP_NODELAY` |
 | v1 / v2 | 연결은 `SUB`를 보내기 전까지 v1(지금 패드와 같은 `ELEV`·`WALLPAD`·`ELEVERR` 줄). `SUB` 뒤에는 `ST`·`RES`만 받음 |
 | 요청 | `GET\|토픽` → `ST\|토픽\|값\|변경 후 초\|확인 후 초`, 모르는 토픽은 `ST\|토픽\|-\|-\|-`. 서버 조회를 만들지 않음 |
-| 호출 결과 (v2) | `RES\|CALL\|OK\|D`, `RES\|CALL\|JOIN\|D`, `RES\|CALL\|DENY\|이유`(이유: `off`, `kill`, `notlearned`, `filter`, `toosoon`, `timeout`, `failed`) |
+| 호출 결과 (v2) | `RES\|CALL\|OK\|D`, `RES\|CALL\|JOIN\|D`, `RES\|CALL\|DENY\|이유`(이유: `off`, `kill`, `notlearned`, `filter`, `toosoon`, `timeout`, `failed`, `sides`) |
 | 조회 | 패널이 **한 대라도 연결되어 있을 때만**(§4 열린 질문의 답: 없으면 조회 0). 주기는 §4 그대로 |
 | v1 갱신 | 지금 패드는 30 s 동안 새 값이 없으면 흐리게 표시하므로, 값이 오래되지 않은 동안 마지막 `ELEV`를 20 s마다 v1 패널에 다시 보냄(Wi-Fi 안에서만, 서버 트래픽 없음) |
 | 비콘 | 패널이 없으면 3 s, 있으면 5 s마다 |
 | 시계 | 모든 타이머는 monotonic(보드 시각이 바뀌어도 영향 없음) |
 | 관리 | `lancap-ctl`(상태·`get 토픽`·`watch`), unix 소켓 `CTL_SOCKET`. `kill -USR1`은 상태를 journal에 씀 |
+| 설정 공유 (v1·v2) | 패널 → `SET\|키\|값`. 허용 목록(`loc` = `위도\|경도`)과 값 형식을 검사하고, 키마다 최신 값만 `SETTINGS_FILE`(`/var/lib/lancap/settings.conf`, 재부팅 후에도 유지, 바뀔 때만 씀)에 둠. 보낸 패널을 뺀 **모든 패널**에 같은 줄을 보냄(메아리 없음). 새로 연결된 패널에는 1~2 s 뒤 저장된 값을 보냄 — 그 사이 그 패널이 같은 키를 보냈으면(연결이 없을 때 바꾼 값) 옛 값으로 덮지 않음. 같은 값이 다시 오면 아무것도 보내지 않음 |
+| LANcap Wi-Fi 신호 | `iw dev wlan0 link`를 30 s마다 읽음. v1 `WIFI\|<dBm>`(연결 직후, 마지막으로 보낸 값에서 3 dB 이상 바뀌면), v2 토픽 `wifi`(93 s 동안 못 읽으면 `-`) |
+| 포트 방향 | 아파트 쪽·월패드 쪽을 들어오는 프레임으로 확인(월패드 MAC·게이트웨이 MAC, 학습 전에는 게이트웨이의 ARP 모양). 확인 전·링크가 끊겼다 붙은 뒤에는 유선으로 아무것도 보내지 않음(`link` 토픽의 조회 모드 `wait`, 호출 거절 이유 `sides`). 반대로 꽂혔으면 스스로 바꾸고 응답 차단 필터도 옮김(`SIDES=fixed`면 바꾸지 않고 보내지 않음) |
+| 월패드 주소 | **확정**: 월패드 자신의 엘리베이터 요청(또는 저장된 학습값)의 출발 주소. **보임**: 확인된 월패드 포트로 들어온 프레임의 주소 — 확정 주소가 없을 때만 쓰고, 이미 보이는 주소를 바꾸지 않음. 내 층 추측은 확정 주소로만 |
 
 ### 설계와 달라진 점
 
@@ -142,6 +146,11 @@ interval     조건별 조회 주기 (§4)
 
 - `scripts/test-broker-netns.sh` 26개 항목 통과: 패널 3대 동시 수신, `GET` 50번에 서버 연결 0, 오래된 값 `-`, 호출 3번 → 서버 호출 프레임 1개,
   상태 `01` 연속 도착, 읽지 않는 패널이 다른 패널을 막지 않음, 같은 IP 교체, `PANEL_MAX` 초과 거절, 패널 없으면 조회 0, Perl 경고 없음.
+- `scripts/test-settings-netns.sh`: `SET` 전달(보낸 패널 제외)·나쁜 키/값 무시·같은 값 재전송 없음·늦게 연결된 패널이 저장 값 받음·
+  연결하자마자 자기 값을 보낸 패널은 옛 값을 받지 않음·재시작 뒤 유지·`lancap-ctl status` 표시.
+- `scripts/test-sides-netns.sh` 27개 항목: 반대로 꽂힘을 ARP 모양·게이트웨이 MAC으로 찾아 바꿈, 확인 전 무송신, 링크 끊김 뒤 재확인,
+  바르게 꽂힘은 바꾸지 않음, `SIDES=fixed`는 무송신.
+- `scripts/test-wallpad-addr-netns.sh`: 확정/보임 주소 규칙, 재시작 뒤 저장 주소 유지, 월패드 포트로 박스가 보내는 프레임 없음.
 - 기존 시험도 통과: `test-elev-poll-netns.sh` 19, `test-elev-call-netns.sh` 17, `test-elev-fast-netns.sh` 4.
 - 실제 보드(2026-12-06 밤 배포): 패드(v1) 재접속, PC의 가짜 v2 패널이 `ST`·`GET`·30 s push를 받음, v1 `ELEV` 간격 20 s 이하, 재시작 직후 내 층·주소 알고 있음.
 
