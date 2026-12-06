@@ -4,6 +4,8 @@
 #include <WiFi.h>
 #include <NetworkClient.h>
 #include <initializer_list>
+#include <NetworkServer.h>
+#include <freertos/queue.h>
 
 // Samsung SDS wallpad packets (as observed on this home's bus, 9600 8E1):
 //   a packet starts with a byte >= 0x80; the last byte is the XOR of the
@@ -435,6 +437,107 @@ void linkTask(void*) {
 }
 }
 
+// ---- LANcap event receiver ------------------------------------------------------------
+namespace {
+constexpr int LANCAP_LINE = 64;
+constexpr uint32_t LANCAP_HELLO_MS = 5000;    // a client must say HELLO within this
+constexpr uint32_t LANCAP_SILENT_MS = 30000;  // LANcap pings every 10 s: drop after 30 s of nothing
+uint16_t lancapPort = 0;
+const char* lancapToken = "";
+QueueHandle_t lancapQueue = nullptr;
+LancapStatus lancap = {};
+struct LancapLine { char text[LANCAP_LINE]; };
+
+bool lancapEvent(const char* s) {
+  return !strcmp(s, "PING") || !strcmp(s, "ELEVERR") || !strcmp(s, "OFFICEERR") ||
+         !strncmp(s, "ELEV|", 5) || !strncmp(s, "RING|", 5) || !strncmp(s, "OFFICE|", 7) ||
+         !strncmp(s, "WALLPAD|", 8);
+}
+void lancapSet(bool connected, uint32_t peer) {
+  portENTER_CRITICAL(&lock);
+  lancap.connected = connected; lancap.peer = peer;
+  portEXIT_CRITICAL(&lock);
+}
+void lancapCount(bool accepted) {
+  portENTER_CRITICAL(&lock);
+  if(accepted) { ++lancap.lines; lancap.lastAt = millis(); } else ++lancap.rejected;
+  portEXIT_CRITICAL(&lock);
+}
+
+void lancapTask(void*) {
+  NetworkServer server(lancapPort);
+  NetworkClient client;
+  bool listening = false, authed = false;
+  char buf[LANCAP_LINE]; int len = 0;
+  uint32_t since = 0;
+  auto drop = [&]() { client.stop(); authed = false; len = 0; lancapSet(false, 0); };
+  for(;;) {
+    if(!linkUp() || localIp() == IPAddress(0,0,0,0)) {
+      if(client) drop();
+      if(listening) { server.end(); listening = false; }
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+    if(!listening) { server.begin(); server.setNoDelay(true); listening = true; }
+    NetworkClient incoming = server.accept();
+    if(incoming) {                       // newest connection wins (LANcap reconnects after a drop)
+      if(client) drop();
+      client = incoming; since = millis();
+    }
+    if(!client) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+    if(!client.connected()) { drop(); continue; }
+    bool got = false;
+    while(client.available() > 0) {
+      const int c = client.read();
+      if(c < 0) break;
+      got = true;
+      if(c == '\r') continue;
+      if(c != '\n') {
+        if(len < LANCAP_LINE - 1) { buf[len++] = char(c); continue; }
+        lancapCount(false); drop(); break;          // overlong line: not LANcap
+      }
+      buf[len] = 0; len = 0;
+      if(!authed) {
+        char hello[LANCAP_LINE];
+        snprintf(hello, sizeof(hello), "HELLO|LANcap|%s", lancapToken);
+        if(strcmp(buf, hello)) { lancapCount(false); drop(); break; }
+        authed = true; since = millis();
+        lancapSet(true, uint32_t(client.remoteIP()));
+        continue;
+      }
+      since = millis();
+      if(!lancapEvent(buf)) { lancapCount(false); continue; }
+      LancapLine item; memcpy(item.text, buf, sizeof(item.text));
+      lancapCount(xQueueSend(lancapQueue, &item, 0) == pdTRUE);
+    }
+    if(!client) continue;
+    if(millis() - since > (authed ? LANCAP_SILENT_MS : LANCAP_HELLO_MS)) { drop(); continue; }
+    if(!got) vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+}  // namespace
+
+void lancapBegin(uint16_t port, const char* token) {
+  if(!token || !*token || port == 0 || lancapQueue) return;
+  lancapPort = port; lancapToken = token;
+  lancapQueue = xQueueCreate(16, sizeof(LancapLine));
+  if(!lancapQueue) return;
+  lancap.enabled = true;
+  xTaskCreatePinnedToCore(lancapTask, "lancap", 4096, nullptr, 1, nullptr, 0);   // core 0, with the network
+}
+bool lancapPop(char* line, size_t n) {
+  LancapLine item;
+  if(!lancapQueue || n == 0 || xQueueReceive(lancapQueue, &item, 0) != pdTRUE) return false;
+  snprintf(line, n, "%s", item.text);
+  return true;
+}
+LancapStatus lancapStatus() {
+  portENTER_CRITICAL(&lock);
+  const LancapStatus copy = lancap;
+  portEXIT_CRITICAL(&lock);
+  return copy;
+}
+
 void wallpadBegin(const char* host, uint16_t port, const char* ssid, const char* password) {
   targetHost = host;
   targetPort = port;
@@ -470,6 +573,10 @@ void wallpadBegin(const char* host, uint16_t port, const char* ssid, const char*
 void wallpadDiagnose(Print& out, const char* targetSsid, bool scan) {
   const WallpadSnapshot s = wallpadSnapshot();
   out.printf("NET|mode|%s\n", useWifi ? "wifi" : "ethernet");
+  const LancapStatus lc = lancapStatus();
+  out.printf("NET|lancap|enabled|%d|port|%u|connected|%d|peer|%s|lines|%lu|rejected|%lu|ago_ms|%lu\n",
+             lc.enabled, lancapPort, lc.connected, IPAddress(lc.peer).toString().c_str(), (unsigned long)lc.lines,
+             (unsigned long)lc.rejected, lc.lastAt ? (unsigned long)(millis() - lc.lastAt) : 0UL);
   out.printf("NET|state|%d|packets|%lu|bad|%lu\n", s.state, (unsigned long)s.packets, (unsigned long)s.badBytes);
   if(!useWifi) {
     out.printf("NET|eth|link|%d|ip|%s\n", ETH.linkUp(), ETH.localIP().toString().c_str());

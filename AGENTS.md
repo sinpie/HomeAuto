@@ -45,7 +45,7 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 |---|---|
 | `SHOT` | 화면 원시 RGB565 (도구: `tools/screenshot.py`) |
 | `TAP|x|y` | 터치 흉내 |
-| `NET` / `NET SCAN` | 연결 방식·상태·패킷 수·WiFi 끊김 이유 / + 주변 WiFi 개수 |
+| `NET` / `NET SCAN` | 연결 방식·상태·패킷 수·WiFi 끊김 이유·LANcap 수신(연결·상대·줄 수) / + 주변 WiFi 개수 |
 | `DEV` | 장치별 수신 상태, 마지막 명령 상태 |
 | `ASSETS` | 자원 로드 결과 |
 | `PERF` | 그리기 시간(구간별)·루프 멈춤·메모리·작업별 스택·지도 타일 통계 (최댓값 초기화) |

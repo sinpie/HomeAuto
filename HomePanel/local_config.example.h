@@ -13,3 +13,8 @@
 #define WEATHER_PLACE "서울 중구"
 #define WEATHER_LAT 37.56f
 #define WEATHER_LON 126.99f
+
+// LANcap event receiver (optional). The same token goes into LANcap's own private config;
+// leave it empty to keep the receiver off. LANcap connects to this panel's IP on LANCAP_PORT.
+#define LANCAP_TOKEN ""
+#define LANCAP_PORT 8891

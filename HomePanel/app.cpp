@@ -32,7 +32,10 @@ const char* doorNames[] = {"현관", "1층 현관", "지하주차장 문"};
 const IconId doorIcons[] = {ICON_DOOR, ICON_BUILDING, ICON_PARKING};
 const char* WEEKDAYS[7] = {"일", "월", "화", "수", "목", "금", "토"};
 
-struct Elevator { int floor=0, dir=0; bool calling=false, pending=false; uint32_t requestedAt=0, arrivedAt=0, failedAt=0, busCallAt=0; } elev;
+struct Elevator { int floor=0, dir=0; bool calling=false, pending=false; uint32_t requestedAt=0, arrivedAt=0, failedAt=0, busCallAt=0;
+                  bool snapshot=false; uint32_t floorAt=0; } elev;   // snapshot: floor seen by LANcap at floorAt
+constexpr uint32_t SNAPSHOT_FRESH_MS = 30000;
+bool elevStale() { return elev.snapshot && millis() - elev.floorAt > SNAPSHOT_FRESH_MS; }
 // Heating rooms = wallpad heating groups 1..ROOM_COUNT (confirmed on this home's bus:
 // group 1 living room by a set-temperature sweep; groups 2-4 named by the owner).
 constexpr int ROOM_COUNT = 4;
@@ -75,7 +78,10 @@ int flashX, flashY, flashW, flashH, flashR; uint32_t flashUntil = 0;
 String incoming;
 
 // ---------- state helpers ----------
-bool online() { return bridge && millis()-lastBridge < 8000; }
+bool lancapLive = false; uint32_t lastLancap = 0;   // LANcap pings every 10 s
+char wallpadAddr[16] = "";                           // the wallpad's IP on the apartment network (from LANcap)
+bool usbBridge() { return bridge && millis()-lastBridge < 8000; }   // the only source that can send calls
+bool online() { return usbBridge() || (lancapLive && millis()-lastLancap < 30000); }
 uint64_t nowMs() { return uint64_t(esp_timer_get_time() / 1000); }
 bool recent(uint32_t at, uint32_t span) { return at && millis()-at < span; }
 bool recentCall(uint64_t at, uint64_t span) { return at && nowMs()-at < span; }
@@ -109,8 +115,9 @@ void setDemo(bool on) {
     memcpy(rings, savedRings, sizeof(rings)); ringCount = savedCount; memcpy(lastRingAt, savedLast, sizeof(lastRingAt));
     totalRings = savedTotal; seenRings = savedSeen; activeRing = -1;
   }
-  demo = on; bridge = false; clearLiveState();
+  demo = on; bridge = lancapLive = false; clearLiveState();
   if(demo) elev.floor = 1;
+  elev.snapshot = false;
   refreshRooms();
   Serial.println("SYNC");
   dirty = true;
@@ -136,7 +143,8 @@ void callElevator() {
     if(elev.floor==DEMO_HOME_FLOOR) elev.arrivedAt = millis();
     else elev.calling = true;
   } else {
-    if(!online() || elev.floor==0 || elev.calling || elev.pending) return;
+    if(!usbBridge()) { if(online()) notice("엘리베이터 호출은 USB 브리지로만 보냅니다 · LANcap은 수신만 함"); return; }
+    if(elev.floor==0 || elev.calling || elev.pending) return;
     Serial.println("CMD|E|call");
     elev.pending = true; elev.requestedAt = millis();
   }
@@ -145,7 +153,8 @@ void callElevator() {
 void callOffice() {
   if(demo) { office.calling = true; office.startedAt = millis(); }
   else {
-    if(!online() || office.calling || office.pending) return;
+    if(!usbBridge()) { if(online()) notice("관리실 호출은 USB 브리지로만 보냅니다 · LANcap은 수신만 함"); return; }
+    if(office.calling || office.pending) return;
     Serial.println("CMD|O|call");
     office.pending = true; office.requestedAt = millis();
   }
@@ -194,9 +203,16 @@ void drawElevator() {
   glass(600, 14, 400, 94, 26);
   circle(646, 61, 26, WHITE, 26);
   iconCenter(ICON_ELEVATOR, S32, 646, 61, TEXT);
-  text(686, 22, "엘리베이터", MUTED, FONT_CAPTION);
+  char cap[40] = "엘리베이터";
+  if(!demo && elev.snapshot && elev.floor) {
+    const uint32_t age = (millis() - elev.floorAt) / 60000;
+    if(age == 0) snprintf(cap, sizeof(cap), "엘리베이터 · 방금");
+    else if(age < 60) snprintf(cap, sizeof(cap), "엘리베이터 · %lu분 전", (unsigned long)age);
+    else snprintf(cap, sizeof(cap), "엘리베이터 · 1시간 넘음");
+  }
+  text(686, 22, cap, MUTED, FONT_CAPTION);
   char f[12]; formatFloor(f, sizeof(f), elev.floor);
-  text(686, 48, f, elev.floor ? TEXT : FAINT, FONT_DISPLAY);
+  text(686, 48, f, elev.floor && !(!demo && elevStale()) ? TEXT : FAINT, FONT_DISPLAY);
   int x = 686 + textWidth(f, FONT_DISPLAY) + 4;
   text(x, 66, "층", MUTED);
   x += textWidth("층", FONT_BODY) + 6;
@@ -206,9 +222,11 @@ void drawElevator() {
   const char* label = "호출"; uint16_t fill = ACCENT, ink = ON_ACCENT; unsigned a = 256;
   if(recent(elev.failedAt, NOTICE_MS)) { label = "실패"; fill = DANGER; ink = DANGER; a = 48; }
   else if(elev.pending) { label = "요청 중"; fill = WHITE; ink = WARN; a = 30; }
-  else if(elev.calling) { label = "호출됨"; fill = WARN; ink = ON_WARN; }
+  else if(elev.calling) { label = elev.busCallAt ? "호출됨" : "요청 중"; fill = WARN; ink = ON_WARN; }
   else if(recent(elev.arrivedAt, 5000)) { label = "도착"; fill = ACCENT; ink = ON_ACCENT; }
-  else if(!demo && (!online() || elev.floor==0)) { label = "미연결"; fill = WHITE; ink = FAINT; a = 26; }
+  else if(!demo && !online()) { label = "미연결"; fill = WHITE; ink = FAINT; a = 26; }
+  else if(!demo && !usbBridge()) { label = "수신 전용"; fill = WHITE; ink = FAINT; a = 26; }   // LANcap only listens
+  else if(!demo && elev.floor==0) { label = "미연결"; fill = WHITE; ink = FAINT; a = 26; }
   button(868, 28, 118, 66, label, fill, a, ink);
 }
 
@@ -1680,6 +1698,15 @@ void drawSettings() {
   divider(256, 454, 712);
   button(256, 470, 256, 56, demo ? "체험 종료" : "체험 시작", demo ? WARN : WHITE, demo ? 256 : 34, demo ? ON_WARN : TEXT);
   if(demo) button(528, 470, 256, 56, "방문 호출 시험", WHITE, 34, TEXT, ICON_BELL);
+  const LancapStatus lc = lancapStatus();
+  if(lc.enabled) {
+    char l1[40], l2[40];
+    if(lc.connected) snprintf(l1, sizeof(l1), "LANcap %s", IPAddress(lc.peer).toString().c_str());
+    else snprintf(l1, sizeof(l1), "LANcap 연결 대기");
+    if(*wallpadAddr) snprintf(l2, sizeof(l2), "월패드 %s", wallpadAddr); else snprintf(l2, sizeof(l2), "월패드 주소 모름");
+    rightText(968, 474, l1, lc.connected ? ACCENT : MUTED, FONT_CAPTION);
+    rightText(968, 500, l2, *wallpadAddr ? TEXT : FAINT, FONT_CAPTION);
+  }
   text(224, 554, "체험 모드는 화면에서만 동작하며 실제 기기를 제어하지 않습니다", FAINT, FONT_CAPTION);
 }
 
@@ -1808,6 +1835,7 @@ void sendScreenshot() {
   Serial.flush();
 }
 
+void bridgeLine(const char* l, bool fromLancap);
 void serialLine(const String& line) {
   const char* l = line.c_str();
   int a, b, c; char extra;
@@ -1853,15 +1881,43 @@ void serialLine(const String& line) {
   if(sscanf(l, "PAN|%d|%d%c", &a, &b, &extra)==2 && picker.open) {   // debug: move the map like a drag, one frame
     picker.cx -= a; picker.cy -= b; pickerNormalize(); picker.moved = true; render(); perfLoopAt = millis(); return;
   }
+  bridgeLine(l, false);
+}
+
+// Event lines from the USB bridge (tools/ha_bridge.py) or from LANcap over the LAN.
+void bridgeLine(const char* l, bool fromLancap) {
+  const String line(l);
+  int a, b, c, d; char extra;
   if(demo) return;
-  if(line=="PING") { lastBridge = millis(); if(!bridge) dirty = true; bridge = true; return; }
+  if(line=="PING") {
+    if(fromLancap) { lastLancap = millis(); if(!lancapLive) dirty = true; lancapLive = true; }
+    else { lastBridge = millis(); if(!bridge) dirty = true; bridge = true; }
+    return;
+  }
   if(!online()) return;
   const Elevator elevBefore = elev; const Office officeBefore = office;
-  if(sscanf(l, "ELEV|%d|%d|%d%c", &a, &b, &c, &extra)==3 && a>=-9 && a<=199 && b>=-1 && b<=1 && (c==0||c==1)) {
-    if(elev.calling && !c && a==elev.floor) elev.arrivedAt = millis();
-    elev.floor = a; elev.dir = b; elev.calling = c;
+  if(sscanf(l, "ELEV|%d|%d|%d%c", &a, &b, &c, &extra)==3 && a>=-9 && a<=199 && b>=-1 && b<=1 && c>=0 && c<=2 && fromLancap) {
+    if(usbBridge() && (elev.pending || (elev.calling && !elev.busCallAt))) return;
+    // LANcap sees the floor only while the wallpad's elevator screen is open, and a call the
+    // moment it is made (floor 0 = unknown). 2 = stopped at our floor after a call, seen only
+    // while that screen is open: otherwise the call expires (checkTimeouts).
+    if(a) { elev.floor = a; elev.dir = b; elev.floorAt = millis(); elev.snapshot = true; }
+    if(c == 1 && !elev.calling) { elev.calling = true; elev.pending = false; elev.busCallAt = millis(); }
+    if(c == 2) { elev.dir = 0; if(elev.calling) elev.arrivedAt = millis(); elev.calling = false; elev.busCallAt = 0; }
+  } else if(fromLancap && sscanf(l, "WALLPAD|%d.%d.%d.%d%c", &a, &b, &c, &d, &extra)==4 &&
+            a>=0 && a<=255 && b>=0 && b<=255 && c>=0 && c<=255 && d>=0 && d<=255) {
+    char addr[16]; snprintf(addr, sizeof(addr), "%d.%d.%d.%d", a, b, c, d);
+    if(strcmp(addr, wallpadAddr)) { memcpy(wallpadAddr, addr, sizeof(addr)); dirty = true; }
+    return;
+  } else if(!fromLancap && usbBridge() &&
+            sscanf(l, "ELEV|%d|%d|%d%c", &a, &b, &c, &extra)==3 && a>=-9 && a<=199 && b>=-1 && b<=1 && c>=0 && c<=2) {
+    elev.snapshot = false;
+    if(c==2 && a) elev.arrivedAt = millis();
+    elev.floor = a; elev.dir = b; elev.calling = c==1; elev.busCallAt = 0;
     if(c) elev.pending = false;
-  } else if(line=="ELEVERR") { elev.pending = false; elev.failedAt = millis(); }
+  } else if(!fromLancap && usbBridge() && line=="ELEVERR") {
+    elev.pending = false; elev.calling = false; elev.busCallAt = 0; elev.failedAt = millis();
+  }
   else if(sscanf(l, "OFFICE|%d%c", &a, &extra)==1 && (a==0||a==1)) {
     if(a && !office.calling) office.startedAt = millis();
     office.calling = a; if(a) office.pending = false;
@@ -1893,12 +1949,19 @@ void checkTimeouts() {
   if(elev.arrivedAt && now-elev.arrivedAt > 5000) { elev.arrivedAt = 0; dirty = true; }
   if(elev.busCallAt && now - elev.busCallAt > 180000) {   // no arrival seen on the bus
     elev.busCallAt = 0;
-    if(!demo && !online() && elev.calling) { elev.calling = false; dirty = true; }
+    if(!demo && !usbBridge() && elev.calling) { elev.calling = false; dirty = true; }   // only the USB bridge reports arrivals
   }
+  static bool staleShown = false; static uint32_t ageShown = 0;    // snapshot age label and dimming
+  const uint32_t ageMin = elev.snapshot ? (now - elev.floorAt) / 60000 : 0;
+  if(elevStale() != staleShown || ageMin != ageShown) { staleShown = elevStale(); ageShown = ageMin; dirty = true; }
   if(activeRing>=0 && nowMs()-activeRingAt > RING_SHOW_MS) dismissRing();
   if(flashUntil && int32_t(now - flashUntil) >= 0) { flashUntil = 0; dirty = true; }
   if(noticeAt && now - noticeAt > 3000) { noticeAt = 0; dirty = true; }
-  if(bridge && !online()) { bridge = false; clearLiveState(); dirty = true; }
+  if((bridge || lancapLive) && !online()) { bridge = lancapLive = false; clearLiveState(); dirty = true; }
+  else {
+    if(bridge && millis()-lastBridge >= 8000) { bridge = false; dirty = true; }        // the other source still live
+    if(lancapLive && millis()-lastLancap >= 30000) { lancapLive = false; dirty = true; }
+  }
   if(minuteStamp() != shownMinute) dirty = true;  // clock, uptime and "N분 전" labels
 }
 }
@@ -1916,6 +1979,7 @@ void setup() {
   frame = panelBackBuffer();
   touchOk = touchBegin();
   wallpadBegin(WALLPAD_HOST, WALLPAD_PORT, WIFI_SSID, WIFI_PASSWORD);
+  lancapBegin(LANCAP_PORT, LANCAP_TOKEN);
   weatherBegin(WEATHER_LAT, WEATHER_LON, WEATHER_PLACE, WEATHER_UTC_OFFSET);
   mapBegin();   // tile cache and worker ready before the location picker opens
   { Preferences p; if(p.begin("panel", true)) { brightness = std::min(100, std::max(10, int(p.getUChar("bright", 80)))); p.end(); } }
@@ -1939,6 +2003,11 @@ void loop() {
   if(millis()-lastWallpadPoll > 250) {
     lastWallpadPoll = millis();
     wallpad = wallpadSnapshot();
+    { char l[64]; for(int k = 0; k < 8 && lancapPop(l, sizeof(l)); ++k) bridgeLine(l, true); }
+    static uint32_t lancapShown = 0;
+    const LancapStatus lcs = lancapStatus();
+    const uint32_t lcSig = lcs.connected ? lcs.peer | 1u : 0;
+    if(lcSig != lancapShown) { lancapShown = lcSig; if(page == SETTINGS) dirty = true; }
     static bool graceShown = false;   // requested() stops showing a done command after 10 s: redraw then
     const bool grace = wallpad.command.state == CMD_DONE && millis() - wallpad.command.at < 10000;
     if(grace != graceShown) { graceShown = grace; dirty = true; }

@@ -39,6 +39,15 @@ constexpr bool TOUCH_MIRROR_Y = false;
 #define WEATHER_LAT 0.0f
 #define WEATHER_LON 0.0f
 #endif
+// LANcap (Ethernet tap between the wallpad and the apartment network) sends events here over
+// the LAN: the panel listens on LANCAP_PORT and accepts a client only after "HELLO|LANcap|<token>".
+// Empty token: the receiver is off.
+#ifndef LANCAP_TOKEN
+#define LANCAP_TOKEN ""
+#endif
+#ifndef LANCAP_PORT
+#define LANCAP_PORT 8891
+#endif
 #ifndef WEATHER_UTC_OFFSET
 #define WEATHER_UTC_OFFSET (9 * 3600)  // Korea
 #endif

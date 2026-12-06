@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 // Link to the wallpad RS485 bus through an EW11 (RS485 -> TCP server), over WiFi
 // (ESP32-C6 coprocessor) when an SSID is configured, otherwise over the board's
@@ -121,3 +122,19 @@ bool wallpadVent(uint8_t code);                           // C2 4F ZZ 00 00: 06 
 // SSID is among them (other names are never printed). The scan blocks for seconds.
 class Print;
 void wallpadDiagnose(Print& out, const char* wifiSsid, bool scan);
+
+// LANcap event receiver: a TCP server on the panel's network (WiFi or Ethernet). One client at
+// a time (a new connection replaces the old one). The first line must be "HELLO|LANcap|<token>";
+// after it only event lines (PING, ELEV|.., ELEVERR, RING|.., OFFICE|.., OFFICEERR, WALLPAD|..) are passed
+// on, everything else is counted and dropped. Receive only: nothing is ever sent back.
+struct LancapStatus {
+  bool enabled;          // a token is configured
+  bool connected;        // an authenticated client is connected
+  uint32_t peer;         // its IPv4 address (IPAddress order), 0 when none
+  uint32_t lines;        // event lines passed on
+  uint32_t rejected;     // bad HELLO, unknown or overlong lines
+  uint32_t lastAt;       // millis() of the last accepted line
+};
+void lancapBegin(uint16_t port, const char* token);
+bool lancapPop(char* line, size_t n);   // next event line for the UI (non-blocking)
+LancapStatus lancapStatus();
