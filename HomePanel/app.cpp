@@ -84,6 +84,35 @@ char wallpadAddr[16] = "";                           // the wallpad's IP on the 
 int lancapRssi = 0;                                   // LANcap's own Wi-Fi signal in dBm (WIFI|..), 0 = not known
 bool usbBridge() { return bridge && millis()-lastBridge < 8000; }   // the only source that can send calls
 bool online() { return usbBridge() || (lancapLive && millis()-lastLancap < 30000); }
+
+// ---------- shared settings (LANcap SET lines; protocol: lancap-events top comment) ----------
+// Settings that are not this panel's own (brightness is) are shared by all panels through LANcap: a change made here
+// goes out as SET|key|value, LANcap keeps the newest one and passes it to the other panels (and to a panel when it
+// connects). A value received is applied here and never sent back. Shared now: the weather location (loc: lat|lon;
+// each panel looks the place name up itself). A change made without a LANcap link is kept and sent when it comes up
+// (LANcap does not undo it with its older stored value: it skips keys a panel sends in its first 2 s).
+char pendingShare[64] = "";   // not sent yet (no LANcap link)
+void shareSetting(const char* key, const char* value) {
+  char line[64];
+  snprintf(line, sizeof(line), "SET|%s|%s", key, value);
+  if(lancapSend(line)) pendingShare[0] = 0;
+  else snprintf(pendingShare, sizeof(pendingShare), "%s", line);
+}
+void shareLocation(float la, float lo) {
+  char v[40];
+  snprintf(v, sizeof(v), "%.5f|%.5f", la, lo);
+  shareSetting("loc", v);
+}
+void applySetting(const char* l) {
+  double la, lo; char extra;
+  if(sscanf(l, "SET|loc|%lf|%lf%c", &la, &lo, &extra) != 2 || !(la >= -90 && la <= 90 && lo >= -180 && lo <= 180)) return;
+  float cla, clo; char name[8];
+  weatherLocation(cla, clo, name, sizeof(name));
+  if(fabs(cla - la) < 1e-4 && fabs(clo - lo) < 1e-4) return;   // already here: nothing to do (weather is not fetched again)
+  if(!strncmp(pendingShare, "SET|loc|", 8)) pendingShare[0] = 0;   // a newer value came from another panel
+  weatherSetLocation(float(la), float(lo));   // saved like a pick, but not shared again
+  dirty = true;
+}
 uint64_t nowMs() { return uint64_t(esp_timer_get_time() / 1000); }
 bool recent(uint32_t at, uint32_t span) { return at && millis()-at < span; }
 bool recentCall(uint64_t at, uint64_t span) { return at && nowMs()-at < span; }
@@ -1340,6 +1369,7 @@ void pickerTap(int x, int y) {
     mapLatLon(picker.cx, picker.cy, picker.zoom, lat, lon);
     lon = fmod(fmod(lon + 180, 360) + 360, 360) - 180;
     weatherSetLocation(float(lat), float(lon));
+    shareLocation(float(lat), float(lon));
     picker.open = false;
     return;
   }
@@ -1901,7 +1931,12 @@ void serialLine(const String& line) {
   const char* l = line.c_str();
   int a, b, c; char extra;
   if(line=="SHOT") { sendScreenshot(); perfLoopAt = millis(); return; }
-  if(line=="NET") { wallpadDiagnose(Serial, WIFI_SSID, false); return; }
+  if(line=="NET") {
+    float la, lo; char place[48];
+    weatherLocation(la, lo, place, sizeof(place));
+    Serial.printf("NET|loc|%.5f|%.5f|place|%s|share_pending|%s\n", la, lo, place, *pendingShare ? pendingShare : "-");
+    wallpadDiagnose(Serial, WIFI_SSID, false); return;
+  }
   if(line=="NET SCAN") { wallpadDiagnose(Serial, WIFI_SSID, true); return; }
   if(line=="DEV") {
     const WallpadSnapshot w = wallpadSnapshot();
@@ -1949,6 +1984,11 @@ void serialLine(const String& line) {
 void bridgeLine(const char* l, bool fromLancap) {
   auto is = [l](const char* w) { return strcmp(l, w) == 0; };   // no String: this runs for every line
   int a, b, c, d; char extra;
+  if(fromLancap && !strncmp(l, "SET|", 4)) {   // shared settings apply in demo too (they are not live state)
+    applySetting(l);
+    if(!demo) { lastLancap = millis(); if(!lancapLive) dirty = true; lancapLive = true; }
+    return;
+  }
   if(demo) return;
   // Liveness: every LANcap line counts (each one is authenticated; LANcap may send events instead of PING), while
   // the USB bridge is live only on its PING.
@@ -2089,6 +2129,7 @@ void loop() {
     // The link to LANcap is gone: everything that came from it shows "-" at once (floor, call state, wallpad address),
     // not after the 30 s silence timeout.
     // Lines still queued from a link that is gone are dropped too (they would mark LANcap live again).
+    if(lcs.connected && *pendingShare && lancapSend(pendingShare)) pendingShare[0] = 0;   // a change made offline
     { char l[64]; for(int k = 0; k < 8 && lancapPop(l, sizeof(l)); ++k) if(lcs.connected) bridgeLine(l, true); }
     if(!demo && !lcs.connected && lancapLive) {
       lancapLive = false; wallpadAddr[0] = 0; lancapRssi = 0;

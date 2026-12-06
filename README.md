@@ -320,7 +320,8 @@ python tools\ha_bridge.py --config bridge.json
 
 LANcap(월패드와 아파트 망 사이의 이더넷 탭, `LANcap/`)이 본 엘리베이터·방문 호출을 패널이 집 안 망으로 받습니다.
 LANcap은 아파트 망에 프레임을 만들지 않습니다. 패널이 LANcap에 보내는 것은 인증 줄(`AUTH`)과 엘리베이터 호출 명령
-(`CALL|D`/`CALL|U`, 같은 키로 암호화·인증한 `C|<순번>|<암호문>|<태그>`)뿐입니다.
+(`CALL|D`/`CALL|U`), 공유 설정(`SET|loc|위도|경도`: 패널에서 위치를 고르면 보내고, 연결이 없으면 보관했다가 연결되면 보냄)뿐이며,
+모두 같은 키로 암호화·인증한 `C|<순번>|<암호문>|<태그>`입니다. 위치는 집 안 망의 LANcap과 다른 패널에만 갑니다.
 정본 설명은 `LANcap/ebyte/rootfs/overlay/usr/local/sbin/lancap-events` 맨 위 주석입니다.
 
 - 설정: `HomePanel/local_config.h`(git 제외)에 `LANCAP_KEY`(64자리 16진수 = 32바이트, LANcap의 `PANEL_KEY`와 같은 값)와
@@ -332,7 +333,8 @@ LANcap은 아파트 망에 프레임을 만들지 않습니다. 패널이 LANcap
 - 인증(키는 보내지 않음): LANcap `HELLO|LANcap|<nL>` → 패널 `AUTH|<nP>|<MAC>` → LANcap `OK|<MAC>`, 패널이 검증.
   MAC은 HMAC-SHA256(키, ...) 앞 16바이트. 틀린 키면 어느 쪽이든 끊습니다. 실패·끊김 뒤 5초는 다시 접속하지 않습니다.
 - 그 뒤 모든 줄은 `E|<순번>|<암호문>|<태그>`: 태그(HMAC)를 먼저 확인하고 복호화, 순번은 1부터 하나씩(건너뜀·반복은 끊기).
-  풀린 줄 중 `PING`(10초마다), `ELEV|층|방향|호출`, `RING|문`, `OFFICE|호출`, `WALLPAD|a.b.c.d`, `WIFI|dBm`(LANcap 자신의 Wi-Fi 신호, 설정 화면 LANcap 칸)만 쓰고 나머지
+  풀린 줄 중 `PING`(10초마다), `ELEV|층|방향|호출`, `RING|문`, `OFFICE|호출`, `WALLPAD|a.b.c.d`, `WIFI|dBm`(LANcap 자신의 Wi-Fi 신호, 설정 화면 LANcap 칸),
+  `SET|loc|위도|경도`(다른 패널에서 고른 위치, 적용만 하고 다시 보내지 않음)만 쓰고 나머지
   (`TAP`, `SHOT` 같은 디버그 명령 포함)는 버립니다. 30초 동안 줄이 없으면 끊고 비콘을 다시 기다립니다.
   화면의 LANcap 연결 표시는 인증된 줄이면 무엇이든(PING이 아니어도) 받을 때마다 갱신합니다(LANcap은 이벤트가 있어도 10초마다 PING).
 - 엘리베이터 층은 LANcap이 아파트 서버에 직접 묻습니다(읽기 전용 상태 조회: 평소 30초, 층·상태가 바뀌거나 호출한 뒤

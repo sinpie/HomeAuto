@@ -448,7 +448,8 @@ void linkTask(void*) {
 //   HMAC(kenc, seq block) blocks. kenc/kmac = HMAC(key, "enc|"/"mac|" nL nP). MACs are HMAC-SHA256 cut to
 //   16 bytes; nonces 8 random bytes; hex lowercase. After AUTH the panel sends only commands (lancapSend):
 //   C|<seq>|<ciphertext hex>|<tag hex>, seq 1,2,3.. per connection, tag = HMAC(kmac, "P2L|" seq ciphertext),
-//   keystream block = HMAC(kenc, "P" seq block) (9-byte input). Commands: CALL|D / CALL|U (elevator down / up).
+//   keystream block = HMAC(kenc, "P" seq block) (9-byte input). Commands: CALL|D / CALL|U (elevator down / up),
+//   SET|key|value (a shared setting; LANcap also sends SET lines, applied by app.cpp).
 //   A command is sent only on a live, authenticated link and dropped at once if the link breaks: never later.
 namespace {
 constexpr int LANCAP_LINE = 64;               // plaintext event line, NUL included (<= 63 bytes)
@@ -469,7 +470,8 @@ struct LancapLine { char text[LANCAP_LINE]; };
 bool lancapEvent(const char* s) {
   return !strcmp(s, "PING") || !strcmp(s, "ELEVERR") || !strcmp(s, "OFFICEERR") ||
          !strncmp(s, "ELEV|", 5) || !strncmp(s, "RING|", 5) || !strncmp(s, "OFFICE|", 7) ||
-         !strncmp(s, "WALLPAD|", 8) || !strncmp(s, "WIFI|", 5);   // WIFI|<dBm>: LANcap's own Wi-Fi signal
+         !strncmp(s, "WALLPAD|", 8) || !strncmp(s, "SET|", 4) ||
+         !strncmp(s, "WIFI|", 5);   // WIFI|<dBm>: LANcap's own Wi-Fi signal
 }
 void lancapSet(bool connected, uint32_t peer) {
   portENTER_CRITICAL(&lock);
