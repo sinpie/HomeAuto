@@ -1,0 +1,38 @@
+#!/bin/sh
+# (shell first: perl would warn about a locale an SSH client passes in, before any Perl code runs)
+LC_ALL=C exec perl -x "$0" "$@"
+#!perl
+# lancap-ctl: ask the running lancap-events about its state (root only; reads nothing from the network).
+#   lancap-ctl            status: panels, poll mode and counters, call state, every topic with its age
+#   lancap-ctl get TOPIC  one topic as the panels get it: ST|topic|value|s since change|s since confirmed
+#   lancap-ctl watch [N]  status every N s (default 2) until Ctrl-C
+# Topics: elev, call, wallpad, link. Talks to the unix socket /run/lancap-events.sock (CTL_SOCKET in lancap.conf).
+use strict;
+use warnings;
+use IO::Socket::UNIX;
+use Socket qw(SOCK_STREAM);
+
+my $path = $ENV{LANCAP_CTL_SOCKET} || '/run/lancap-events.sock';
+sub ask {
+	my ($cmd) = @_;
+	my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $path)
+		or die "lancap-ctl: cannot reach lancap-events at $path ($!): is it running (systemctl status lancap-events)?\n";
+	print $s "$cmd\n";
+	local $/;
+	my $out = <$s> // '';
+	close $s;
+	return $out;
+}
+my $cmd = shift // 'status';
+if ($cmd eq 'get') {
+	my $t = shift or die "usage: lancap-ctl get TOPIC (elev, call, wallpad, link)\n";
+	print ask("get $t");
+} elsif ($cmd eq 'watch') {
+	my $n = shift // 2;
+	$n = 2 unless $n =~ /^\d+$/ && $n >= 1;
+	while (1) { print "\e[H\e[2J", scalar(localtime), "\n", ask('status'); sleep $n }
+} elsif ($cmd eq 'status') {
+	print ask('status');
+} else {
+	die "usage: lancap-ctl [status | get TOPIC | watch [seconds]]\n";
+}

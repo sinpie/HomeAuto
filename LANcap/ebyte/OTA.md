@@ -63,4 +63,6 @@
 바뀌었으면 `ota/lancap_deploy.py --host <주소>`가 바뀐 파일만 ssh로 보드에 복사(루트는 복사하는 동안만 쓰기 가능으로 바꾸고
 실패해도 읽기 전용으로 되돌림), 해시로 확인한 뒤 재부팅합니다(`--no-reboot`: 재부팅 없이, `--dry-run`: 차이만 표시).
 커널·드라이버·`lancap-ota` 같은 바이너리·새 패키지는 여전히 `lancap_ota.py update`가 필요합니다.
+`lancap-events`만 바뀌었으면 재부팅 대신 `--no-reboot` 뒤 `systemctl restart lancap-events`로 충분하고(브리지는 그대로),
+`lancap-ctl`로 다시 떴는지 확인합니다.
 `rootfs/overlay`가 유일한 원본이라 다음 OTA 이미지에도 같은 파일이 들어갑니다. 설정 파티션(`/var/lib/lancap`)의 파일은 건드리지 않습니다.

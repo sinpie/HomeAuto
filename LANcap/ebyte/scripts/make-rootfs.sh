@@ -178,7 +178,7 @@ if [ -n "${PANEL_KEY:-}" ]; then
 	[[ "$PANEL_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "PANEL_KEY must be 64 hex characters (32 bytes)" >&2; exit 1; }
 	[ "$PANEL_KEY" != "$(printf '0%.0s' $(seq 64))" ] || { echo "PANEL_KEY is still the example value" >&2; exit 1; }
 	(umask 077; printf 'PANEL_PORT=%s\nPANEL_KEY=%s\n' "${PANEL_PORT:-8891}" "$PANEL_KEY" > "$ROOT/etc/lancap/panel.conf")
-	chmod 755 "$ROOT/usr/local/sbin/lancap-events"
+	chmod 755 "$ROOT/usr/local/sbin/lancap-events" "$ROOT/usr/local/sbin/lancap-ctl"
 	chroot "$ROOT" systemctl enable lancap-events.service
 	echo "lancap-events enabled (tcp ${PANEL_PORT:-8891}, key from local.env)"
 else

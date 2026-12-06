@@ -1,12 +1,16 @@
 """Reference pad-side implementation of the lancap-events link (protocol: header of rootfs/overlay/usr/local/sbin/lancap-events).
 Fake HomePanel (client) for lancap-events: listens for the UDP beacon, connects, authenticates with a TEST key,
 decrypts frames. Test key only (never the real PANEL_KEY). Also runs negative tests with --bad.
-Usage: fakepad.py [--bad wrongkey|noauth|replay] [--connect HOST] [--send TEXT@SEC[@badtag|@badseq]]...
+Usage: fakepad.py [--bad wrongkey|noauth|replay] [--connect HOST] [--bind ADDR] [--stall] [--send TEXT@SEC[@badtag|@badseq]]...
+--bind: local source address (several fake panels on 127.0.0.x); --stall: stop reading after authentication.
 --send: after authentication send the command TEXT (e.g. CALL|D) SEC seconds later (pad -> LANcap frame);
 @badtag sends it with a wrong tag, @badseq with a sequence gap (LANcap must drop the link)."""
 import hashlib, hmac, os, socket, struct, sys, threading, time
 
 KEY = bytes.fromhex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+if "--keyfile" in sys.argv:   # PANEL_KEY=... from a private file (e.g. local.env) for a check against the real board; never printed
+    for l in open(sys.argv[sys.argv.index("--keyfile") + 1]):
+        if l.strip().startswith("PANEL_KEY="): KEY = bytes.fromhex(l.split("=", 1)[1].strip().strip('"'))
 mode = sys.argv[2] if len(sys.argv) > 2 and sys.argv[1] == "--bad" else "good"
 H = lambda k, d: hmac.new(k, d, hashlib.sha256).digest()
 ts = lambda: time.strftime("%H:%M:%S")
@@ -21,7 +25,8 @@ else:
         if d.startswith(b"LANCAP|1|"):
             port = int(d.split(b"|")[2]); break
 print(f"{ts()} beacon from {a[0]}: {d!r}", flush=True)
-c = socket.create_connection((a[0], port), timeout=10)
+src = (sys.argv[sys.argv.index("--bind") + 1], 0) if "--bind" in sys.argv else None
+c = socket.create_connection((a[0], port), timeout=10, source_address=src)
 f = c.makefile("rb")
 hello = f.readline().decode().strip()
 print(f"{ts()} {hello}", flush=True)
@@ -61,6 +66,10 @@ for i, a in enumerate(sys.argv):
         items.append((float(parts[1]), parts[0], parts[2] if len(parts) > 2 else None))
 if items: threading.Thread(target=sender, args=(sorted(items, key=lambda x: x[0]),), daemon=True).start()
 last, pings = 0, 0
+if "--stall" in sys.argv:   # authenticated, then never read again (LANcap must not be held up by this panel)
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    print(f"{ts()} stalling (not reading)", flush=True)
+    time.sleep(3600); sys.exit()
 c.settimeout(40)
 for raw in f:
     line = raw.decode().strip()

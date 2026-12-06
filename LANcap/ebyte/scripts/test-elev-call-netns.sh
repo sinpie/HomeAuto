@@ -8,7 +8,8 @@
 # Checks (user request 2026-12-06: the pad calls the elevator down/up):
 #   1. CALL|D / CALL|U reach the server as the learned request with last byte 01 / 02, from the wallpad MAC, and the
 #      pad gets ELEV|0|-1|1 / ELEV|0|1|1;
-#   2. a second call within 10 s is refused (ELEVERR) and sends nothing;
+#   2. a second call within 10 s is refused (ELEVERR) and sends nothing (HOME_FLOOR=12: the first call ends at once
+#      with the arrival, otherwise the second one would join the waiting call: test-broker-netns.sh);
 #   3. frames with a wrong tag or a sequence gap drop the link and send nothing;
 #   4. ELEV_CALL=0, the kill switch and a missing reply filter each refuse (ELEVERR) and send nothing;
 #   5. the wallpad never sees a server answer to a poll port.
@@ -48,6 +49,7 @@ LAN_IF=lan0
 ELEV_POLL=1
 ELEV_CALL=$1
 ELEV_POLL_SEC=300
+HOME_FLOOR=12
 LEARN_FILE=$T/learned.conf
 LEARN_REMOUNT=0
 EOF

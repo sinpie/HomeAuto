@@ -4,7 +4,7 @@ EBYTE ECB41-PGE1N2-N(RK3506G2)에 **LANcap에 필요한 것만 든 Ubuntu**를 �
 (투명 브리지, 이벤트 전달, 엘리베이터 상태 조회·호출, 감시)입니다. 보드에 설치되어 동작 중입니다.
 
 문서: [작업 기록(STATUS.md)](STATUS.md) · [빌드(BUILD.md)](BUILD.md) · [무선 업데이트·배포(OTA.md)](OTA.md) ·
-[엘리베이터 프로토콜](ELEVATOR_PROTOCOL.md) · [상태 브로커 설계](BROKER.md) · [Wi-Fi 드라이버](../drivers/README.md) · [케이스](../case/README.md)
+[엘리베이터 프로토콜](ELEVATOR_PROTOCOL.md) · [상태 브로커](BROKER.md) · [Wi-Fi 드라이버](../drivers/README.md) · [케이스](../case/README.md)
 
 ## 무엇을 쓰고 무엇을 쓰지 않나
 
@@ -27,7 +27,7 @@ EBYTE ECB41-PGE1N2-N(RK3506G2)에 **LANcap에 필요한 것만 든 Ubuntu**를 �
 | 1 | **투명 브리지 + 전체 패킷 모니터링**으로 프로토콜 분석 | 보드에서 동작 확인 |
 | 2 | 패킷에서 정보를 모아 Wi-Fi로 HomePanel에 전달(`lancap-events`): 월패드 주소, 엘리베이터 층·방향·호출 | 보드·패드에서 동작 확인 |
 | 2a | 엘리베이터 상태 조회(읽기 전용, 30초 / 변화·호출 뒤 60초 동안 1초)와 패드의 호출 송신 | 보드에서 동작. 실제 서버에서 호출 끝까지는 미확인 |
-| 2b | 상태 브로커: 여러 패널, 캐시 응답, 동시 push, 호출 합치기([BROKER.md](BROKER.md)) | 구현 중 |
+| 2b | 상태 브로커: 여러 패널, 캐시 응답, 동시 push, 호출 합치기([BROKER.md](BROKER.md)), 확인은 `lancap-ctl` | 동작 중(패드는 v1 줄) |
 | 감시 | `lancap-watch`(모든 프레임, 새 종류, 차량 번호 검색), `lancap-elev-watch`(엘리베이터 바이트), RAM 로그 | 부팅 때 자동 시작(`WATCH=1`) |
 
 **월패드 MAC 사용 방식.** 월패드가 보낸 프레임을 바꾸지 않고 그대로 넘기므로 아파트 서버는 원래 월패드 MAC만 봅니다.

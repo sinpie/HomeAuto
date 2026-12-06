@@ -6,7 +6,7 @@
 ```
 아파트 서버 ── [eth0] LANcap [eth1] ── 기존 월패드
                        │ Wi-Fi (USB 동글: Archer T3U Plus / TX20U)
-                       └── HomePanel (여러 대 가능, 설계: ebyte/BROKER.md)
+                       └── HomePanel (최대 8대, ebyte/BROKER.md)
 ```
 
 ## 폴더
@@ -26,7 +26,7 @@
 | [ebyte/BUILD.md](ebyte/BUILD.md) | 이미지 빌드 절차 |
 | [ebyte/OTA.md](ebyte/OTA.md) | 무선 업데이트(이미지 전체)와 스크립트만 바꾸는 배포(`lancap_deploy.py`) |
 | [ebyte/ELEVATOR_PROTOCOL.md](ebyte/ELEVATOR_PROTOCOL.md) | 엘리베이터 프로토콜(TCP 7020), 상태 조회·호출 송신 규칙, 감시 도구 |
-| [ebyte/BROKER.md](ebyte/BROKER.md) | 상태 브로커 설계: 여러 패널, 캐시 응답, 동시 push, 호출 합치기 |
+| [ebyte/BROKER.md](ebyte/BROKER.md) | 상태 브로커(구현됨): 여러 패널, 캐시 응답, 동시 push, 호출 합치기, `lancap-ctl` |
 | [ebyte/STATUS.md](ebyte/STATUS.md) | 작업 기록: 확인한 사실, 결정, 해결한 문제, 남은 일 |
 
 ## 지켜야 할 것
