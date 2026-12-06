@@ -33,9 +33,11 @@ char errorText[64] = "";
 // HTTPS without certificate checks: the data is public weather, never credentials.
 // (A spoofing server could only show wrong weather.)
 bool httpGet(const char* url, String& body) {
-  HTTPClient http;
+  // The clients first: locals die in reverse order, and ~HTTPClient() calls stop() on the client it kept
+  // (end() keeps it for reuse), which must still exist then.
   NetworkClientSecure tls;
   NetworkClient plain;
+  HTTPClient http;
   http.setTimeout(10000);
   http.setUserAgent("HomePanel/1.0 (ESP32-P4 wall panel)");
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -277,7 +279,8 @@ void urlEncode(const char* in, char* out, size_t n) {
 }
 // Nominatim jsonv2: [{"lat":"37.2","lon":"127.0",...,"display_name":"..."}, ...]
 void runSearch() {
-  char q[192], enc[600], url[720];
+  // static: only the weather task calls this, and ~1.5 KB of buffers would sit on its stack under the TLS handshake
+  static char q[192], enc[600], url[720];
   xSemaphoreTake(mutex, portMAX_DELAY);
   snprintf(q, sizeof(q), "%s", searchQuery);
   const uint32_t seq = searchSeq;
@@ -285,7 +288,7 @@ void runSearch() {
   urlEncode(q, enc, sizeof(enc));
   snprintf(url, sizeof(url), "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=4&accept-language=ko&q=%s", enc);
   String body;
-  PlaceResult found[4];
+  static PlaceResult found[4];   // static: see above
   int n = 0;
   const bool ok = httpGet(url, body);
   if(ok) {
@@ -354,8 +357,12 @@ void task(void*) {
         // the next one, new after each set. Also on a new location, or 10 min after a failure.
         const time_t at = body ? now : noon;
         const bool stale = body ? now > published.set : published.from != noon;
-        const bool due = moved || (published.valid ? stale : (now - published.from > 600 || !published.from));
+        // A failed pass (e.g. polar night) is retried 10 min after the last ATTEMPT: its own `from` is noon for the
+        // sun, which would make every loop after 12:10 retry.
+        static time_t triedAt[2] = {0, 0};
+        const bool due = moved || (published.valid ? stale : (!triedAt[body] || now - triedAt[body] > 600));
         if(!due) continue;
+        triedAt[body] = now;
         computePass(body == 1, at, lat, lon, passWork);
         xSemaphoreTake(mutex, portMAX_DELAY);
         published = passWork; passLat = lat; passLon = lon;
@@ -483,8 +490,9 @@ SearchState weatherSearchResults(PlaceResult* out, int max, int& count) {
   xSemaphoreTake(mutex, portMAX_DELAY);
   count = std::min(max, searchCount);
   memcpy(out, searchResults, count * sizeof(PlaceResult));
+  const SearchState s = searchState;   // with the results, not after: a newer DONE must not label older results
   xSemaphoreGive(mutex);
-  return searchState;
+  return s;
 }
 bool computePass(bool moon, time_t t, float la, float lo, SkyPass& out) {
   out = {};

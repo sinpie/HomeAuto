@@ -626,6 +626,7 @@ void lancapTask(void*) {
     if(udp.parsePacket() <= 0) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
     char beacon[32];
     const int got = udp.read(beacon, sizeof(beacon) - 1);
+    udp.flush();   // drop the rest of a long packet: parsePacket() returns 0 while any of it is unread (core 3.3.7)
     beacon[got > 0 ? got : 0] = 0;
     const IPAddress from = udp.remoteIP();
     unsigned port = 0; char extra = 0;
@@ -638,11 +639,13 @@ void lancapTask(void*) {
     c.setNoDelay(true);
     uint8_t kenc[32], kmac[32];
     if(!handshake(c, kenc, kmac)) { c.stop(); lancapCount(false); lastTry = millis(); continue; }
-    lancapSet(true, uint32_t(from));
+    // Empty the command queue before "connected" is published: nothing queued earlier may go out in this
+    // session, and a lancapSend() accepted from now on is not wiped.
     lancapRedialFlag = false;
-    if(lancapCmdQueue) xQueueReset(lancapCmdQueue);   // nothing queued before this session may be sent in it
+    xQueueReset(lancapCmdQueue);
     LancapTx tx = {&c, 0, kenc, kmac};
     lancapTx = &tx;
+    lancapSet(true, uint32_t(from));
     uint32_t seq = 1;
     char line[LANCAP_FRAME], text[LANCAP_LINE];
     while(linkUp() && !lancapRedialFlag && readLine(c, line, sizeof(line), LANCAP_SILENT_MS)) {   // redial is noticed at the next line (PING every 10 s)
@@ -652,11 +655,11 @@ void lancapTask(void*) {
       LancapLine item; memcpy(item.text, text, sizeof(item.text));
       lancapCount(xQueueSend(lancapQueue, &item, 0) == pdTRUE);
     }
+    lancapSet(false, 0);       // first: lancapSend() refuses from here on
     lancapTx = nullptr;
-    if(lancapCmdQueue) xQueueReset(lancapCmdQueue);   // a command that never got out is dropped, not sent later
+    xQueueReset(lancapCmdQueue);   // a command that never got out is dropped, not sent later
     c.stop();
     memset(kenc, 0, sizeof(kenc)); memset(kmac, 0, sizeof(kmac));
-    lancapSet(false, 0);
     lastTry = millis();
   }
 }
@@ -666,9 +669,13 @@ void lancapBegin(uint16_t port, const char* keyHex) {
   if(!keyHex || strlen(keyHex) != 64 || port == 0 || lancapQueue) return;
   if(!fromHex(keyHex, 64, lancapKey)) return;
   beaconPort = port;
-  lancapQueue = xQueueCreate(16, sizeof(LancapLine));
-  lancapCmdQueue = xQueueCreate(2, LANCAP_LINE);
-  if(!lancapQueue || !lancapCmdQueue) return;
+  QueueHandle_t events = xQueueCreate(16, sizeof(LancapLine)), commands = xQueueCreate(2, LANCAP_LINE);
+  if(!events || !commands) {   // out of memory: stay off, keep nothing half made
+    if(events) vQueueDelete(events);
+    if(commands) vQueueDelete(commands);
+    return;
+  }
+  lancapQueue = events; lancapCmdQueue = commands;
   lancap.enabled = true;
   xTaskCreatePinnedToCore(lancapTask, "lancap", 6144, nullptr, 1, nullptr, 0);   // core 0, with the network
 }

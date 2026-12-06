@@ -34,7 +34,7 @@ const char* WEEKDAYS[7] = {"일", "월", "화", "수", "목", "금", "토"};
 
 struct Elevator { int floor=0, dir=0, callDir=0; bool calling=false, pending=false;   // callDir: direction of the call pressed (1 up, -1 down)
                   uint32_t requestedAt=0, arrivedAt=0, failedAt=0, busCallAt=0;
-                  bool snapshot=false; uint32_t floorAt=0; } elev;   // snapshot: floor seen by LANcap at floorAt
+                  bool snapshot=false; uint32_t floorAt=0; uint64_t changedAt=0; } elev;   // snapshot: floor seen by LANcap at floorAt; changedAt: when floor/direction last changed
 constexpr uint32_t SNAPSHOT_FRESH_MS = 30000;
 bool elevStale() { return elev.snapshot && millis() - elev.floorAt > SNAPSHOT_FRESH_MS; }
 // Heating rooms = wallpad heating groups 1..ROOM_COUNT (confirmed on this home's bus:
@@ -224,10 +224,12 @@ void drawElevator() {
   // it ends before the down button (x 828).
   char cap[40] = "엘리베이터";
   if(!demo && elev.snapshot && elev.floor) {
-    const uint32_t age = (millis() - elev.floorAt) / 60000;
-    if(age == 0) snprintf(cap, sizeof(cap), "방금 본 층");
-    else if(age < 60) snprintf(cap, sizeof(cap), "%lu분 전 본 층", (unsigned long)age);
-    else snprintf(cap, sizeof(cap), "한참 전 본 층");
+    // How long the elevator has been at the shown floor/direction: 방금 / N분 전 / N시간 전 / N일 전
+    const uint64_t s = (nowMs() - elev.changedAt) / 1000;
+    if(s < 60) snprintf(cap, sizeof(cap), "방금");
+    else if(s < 3600) snprintf(cap, sizeof(cap), "%lu분 전", (unsigned long)(s / 60));
+    else if(s < 86400) snprintf(cap, sizeof(cap), "%lu시간 전", (unsigned long)(s / 3600));
+    else snprintf(cap, sizeof(cap), "%lu일 전", (unsigned long)(s / 86400));
   }
   // The state of the call shows in the caption (the two buttons only carry arrows).
   if(recent(elev.failedAt, NOTICE_MS)) snprintf(cap, sizeof(cap), "호출 실패");
@@ -1942,12 +1944,14 @@ void serialLine(const String& line) {
 
 // Event lines from the USB bridge (tools/ha_bridge.py) or from LANcap over the LAN.
 void bridgeLine(const char* l, bool fromLancap) {
-  const String line(l);
+  auto is = [l](const char* w) { return strcmp(l, w) == 0; };   // no String: this runs for every line
   int a, b, c, d; char extra;
   if(demo) return;
-  if(line=="PING") {
-    if(fromLancap) { lastLancap = millis(); if(!lancapLive) dirty = true; lancapLive = true; }
-    else { lastBridge = millis(); if(!bridge) dirty = true; bridge = true; }
+  // Liveness: every LANcap line counts (each one is authenticated; LANcap may send events instead of PING), while
+  // the USB bridge is live only on its PING.
+  if(fromLancap) { lastLancap = millis(); if(!lancapLive) dirty = true; lancapLive = true; }
+  if(is("PING")) {
+    if(!fromLancap) { lastBridge = millis(); if(!bridge) dirty = true; bridge = true; }
     return;
   }
   if(!online()) return;
@@ -1957,7 +1961,10 @@ void bridgeLine(const char* l, bool fromLancap) {
     // LANcap sees the floor only while the wallpad's elevator screen is open, and a call the
     // moment it is made (floor 0 = unknown). 2 = stopped at our floor after a call, seen only
     // while that screen is open: otherwise the call expires (checkTimeouts).
-    if(a) { elev.floor = a; elev.dir = b; elev.floorAt = millis(); elev.snapshot = true; }
+    if(a) {
+      if(!elev.snapshot || elev.floor != a || elev.dir != b) elev.changedAt = nowMs();   // the caption ages from the last change, not the last report
+      elev.floor = a; elev.dir = b; elev.floorAt = millis(); elev.snapshot = true;
+    }
     if(c == 1 && !elev.calling) {
       if(!elev.pending) elev.callDir = 0;   // a call made elsewhere (wallpad): direction unknown, light neither button
       elev.calling = true; elev.pending = false; elev.busCallAt = millis();
@@ -1974,16 +1981,16 @@ void bridgeLine(const char* l, bool fromLancap) {
     if(c==2 && a) elev.arrivedAt = millis();
     elev.floor = a; elev.dir = b; elev.calling = c==1; elev.busCallAt = 0;
     if(c) elev.pending = false;
-  } else if(!fromLancap && usbBridge() && line=="ELEVERR") {
+  } else if(!fromLancap && usbBridge() && is("ELEVERR")) {
     elev.pending = false; elev.calling = false; elev.busCallAt = 0; elev.failedAt = millis();
-  } else if(fromLancap && line=="ELEVERR") {   // LANcap refused or lost our call; a call already made stays as it is
+  } else if(fromLancap && is("ELEVERR")) {   // LANcap refused or lost our call; a call already made stays as it is
     if(elev.pending) { elev.pending = false; elev.failedAt = millis(); }
     else return;
   }
   else if(sscanf(l, "OFFICE|%d%c", &a, &extra)==1 && (a==0||a==1)) {
     if(a && !office.calling) office.startedAt = millis();
     office.calling = a; if(a) office.pending = false;
-  } else if(line=="OFFICEERR") { office.pending = false; office.failedAt = millis(); }
+  } else if(is("OFFICEERR")) { office.pending = false; office.failedAt = millis(); }
   else if(sscanf(l, "RING|%d%c", &a, &extra)==1 && a>=0 && a<3) { addRing(a); return; }
   else return;
   if(memcmp(&elevBefore, &elev, sizeof(elev)) || memcmp(&officeBefore, &office, sizeof(office))) dirty = true;
@@ -2015,7 +2022,7 @@ void checkTimeouts() {
     if(!demo && !usbBridge() && elev.calling) { elev.calling = false; dirty = true; }   // only the USB bridge reports arrivals
   }
   static bool staleShown = false; static uint32_t ageShown = 0;    // snapshot age label and dimming
-  const uint32_t ageMin = elev.snapshot ? (now - elev.floorAt) / 60000 : 0;
+  const uint32_t ageMin = elev.snapshot ? uint32_t((nowMs() - elev.changedAt) / 60000) : 0;
   if(elevStale() != staleShown || ageMin != ageShown) { staleShown = elevStale(); ageShown = ageMin; dirty = true; }
   if(activeRing>=0 && nowMs()-activeRingAt > RING_SHOW_MS) dismissRing();
   if(flashUntil && int32_t(now - flashUntil) >= 0) { flashUntil = 0; dirty = true; }
@@ -2073,7 +2080,19 @@ void loop() {
       lancapShown = lcSig; wallpadAddr[0] = 0;
       if(page == SETTINGS) dirty = true;
     }
-    { char l[64]; for(int k = 0; k < 8 && lancapPop(l, sizeof(l)); ++k) bridgeLine(l, true); }
+    // The link to LANcap is gone: everything that came from it shows "-" at once (floor, call state, wallpad address),
+    // not after the 30 s silence timeout.
+    // Lines still queued from a link that is gone are dropped too (they would mark LANcap live again).
+    { char l[64]; for(int k = 0; k < 8 && lancapPop(l, sizeof(l)); ++k) if(lcs.connected) bridgeLine(l, true); }
+    if(!demo && !lcs.connected && lancapLive) {
+      lancapLive = false; wallpadAddr[0] = 0;
+      if(!usbBridge()) {
+        const bool callLost = elev.pending; const int dir = elev.callDir;
+        clearLiveState();
+        if(callLost) { elev.callDir = dir; elev.failedAt = millis(); }   // the answer can't come now: show the failure
+      }
+      dirty = true;
+    }
     // No wallpad address while LANcap is connected: ask again by reconnecting, every 60 s until it arrives
     // (LANcap sends it right after connecting, once it has seen the wallpad's traffic). Never during an elevator
     // call: the reconnect would drop LANcap's answer to it.

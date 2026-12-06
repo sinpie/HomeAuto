@@ -36,12 +36,19 @@ uint32_t statDownloadMs = 0, statDownloads = 0, statBytes = 0, statJpegUs = 0, s
 
 bool same(const Slot& s, int z, int x, int y) { return s.state != FREE && s.z == z && s.x == x && s.y == y; }
 
+// Kept between calls (map task only): with reuse the same TLS session serves the next tile from the same host
+// instead of a new ~1 s handshake. Closed after IDLE_CLOSE_MS without work (closeIdle), so its mbedTLS buffers
+// (internal RAM) are not held while the map is not in use. tls before http: ~HTTPClient() touches the client.
+NetworkClientSecure tls;
+HTTPClient http;
+constexpr uint32_t IDLE_CLOSE_MS = 5000;
+uint8_t failStreak = 0;   // tiles failed in a row (written by the task under the lock): retries back off
+
+uint32_t retryMs() { return std::min<uint32_t>(RETRY_MS << std::min<int>(failStreak / 4, 5), 300000); }   // 10 s .. 5 min
+void closeIdle() { http.end(); tls.stop(); }
+
 // HTTPS GET of one tile image into buf. Returns the size, 0 on failure.
 size_t download(const char* url, uint8_t* buf, size_t cap) {
-  // Kept between calls (map task only): with reuse the same TLS session serves the next
-  // tile from the same host instead of a new ~1 s handshake.
-  static NetworkClientSecure tls;
-  static HTTPClient http;
   static bool setUp = false;
   if(!setUp) {
     setUp = true;
@@ -61,6 +68,11 @@ size_t download(const char* url, uint8_t* buf, size_t cap) {
     code = http.GET();
   }
   lastCode = code;
+  if(code == HTTP_CODE_NOT_FOUND) {   // normal for label tiles (no labels there): keep the connection
+    if(http.getSize() >= 0 && http.getSize() <= 4096) { http.getString(); http.end(); }
+    else { http.end(); tls.stop(); }
+    return 0;
+  }
   if(code != HTTP_CODE_OK) { setError("지도 서버 오류 (%d)", code); http.end(); tls.stop(); return 0; }
   NetworkClient* stream = http.getStreamPtr();
   if(!stream) { http.end(); tls.stop(); setError("지도 받기 중단"); return 0; }
@@ -120,13 +132,15 @@ bool decodePng(const uint8_t* png, size_t n, uint8_t* zbuf, size_t zcap, uint8_t
       else memcpy(o, palette[r[x]], 4);
     }
     prev = r;
+    if((y & 63) == 63) vTaskDelay(1);   // tens of ms in all: let the other core-0 tasks run
   }
   return true;
 }
 // Blend a label tile onto an imagery tile. Labels exist up to level 14 in Korea: deeper
 // tiles use the level-14 parent, enlarged (scale 2^(z-14)), cut to this tile's part.
 void blendLabels(uint16_t* out, const uint8_t* rgba, int shift, int subX, int subY) {
-  for(int y = 0; y < TILE; ++y)
+  for(int y = 0; y < TILE; ++y) {
+    if((y & 63) == 63) vTaskDelay(1);   // yield now and then (project rule for long loops)
     for(int x = 0; x < TILE; ++x) {
       const int sx = (subX * TILE + x) >> shift, sy = (subY * TILE + y) >> shift;
       const uint8_t* p = rgba + (sy * TILE + sx) * 4;
@@ -138,6 +152,7 @@ void blendLabels(uint16_t* out, const uint8_t* rgba, int shift, int subX, int su
       const unsigned b = ((p[2] >> 3) * a + (d & 31) * ia) >> 8;
       d = uint16_t((r << 11) | (g << 5) | b);
     }
+  }
 }
 constexpr int LABEL_MAX_ZOOM = 14;
 const char* const LABEL_LAYERS[] = {"Reference/World_Transportation", "Reference/World_Boundaries_and_Places"};
@@ -208,9 +223,13 @@ void task(void*) {
   if(!work.file || !work.z || !work.raw || !work.rgba[0]) work.rgba[1] = nullptr;   // no labels, map still works
   if(jpeg_new_decoder_engine(&ecfg, &dec) != ESP_OK || !in) {
     setError("JPEG 디코더 시작 실패");
+    for(uint8_t* p : {work.file, work.z, work.raw, work.rgba[0], work.rgba[1]}) heap_caps_free(p);   // free(nullptr) is fine
+    heap_caps_free(in);
+    if(dec) jpeg_del_decoder_engine(dec);
     worker = nullptr;
     vTaskDelete(nullptr);
   }
+  uint32_t lastJobAt = millis(); bool connOpen = false;
   for(;;) {
     // most recently wanted tile first (the one on screen now)
     int pick = -1;
@@ -220,11 +239,17 @@ void task(void*) {
     Slot job = {};
     if(pick >= 0) { slots[pick].state = LOADING; job = slots[pick]; }
     xSemaphoreGive(lock);
-    if(pick < 0) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500)); continue; }
+    if(pick < 0) {
+      if(connOpen && millis() - lastJobAt > IDLE_CLOSE_MS) { closeIdle(); connOpen = false; }
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+      continue;
+    }
     const bool ok = fetchTile(dec, in, inSize, work, job.z, job.x, job.y, job.pix);
+    lastJobAt = millis(); connOpen = true;
     xSemaphoreTake(lock, portMAX_DELAY);
     slots[pick].state = ok ? READY : FAILED;
     slots[pick].failedAt = millis();
+    failStreak = ok ? 0 : uint8_t(std::min(failStreak + 1, 255));
     xSemaphoreGive(lock);
     if(ok) setError("%s", "");
     ++generation;
@@ -256,7 +281,7 @@ Slot* request(int z, int x, int y) {
     if(!s.pix) continue;
     if(same(s, z, x, y)) {
       s.used = ++useClock;
-      if(s.state == FAILED && millis() - s.failedAt > RETRY_MS) s.state = WANTED;
+      if(s.state == FAILED && millis() - s.failedAt > retryMs()) s.state = WANTED;   // longer while tiles keep failing
       return &s;
     }
     if(s.state == LOADING) continue;
