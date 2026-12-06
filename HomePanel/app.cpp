@@ -1703,7 +1703,7 @@ void drawSettings() {
     char l1[40], l2[40];
     if(lc.connected) snprintf(l1, sizeof(l1), "LANcap %s", IPAddress(lc.peer).toString().c_str());
     else snprintf(l1, sizeof(l1), "LANcap 연결 대기");
-    if(*wallpadAddr) snprintf(l2, sizeof(l2), "월패드 %s", wallpadAddr); else snprintf(l2, sizeof(l2), "월패드 주소 모름");
+    if(*wallpadAddr) snprintf(l2, sizeof(l2), "월패드 %s", wallpadAddr); else snprintf(l2, sizeof(l2), "월패드 -.-.-.-");   // not seen yet
     rightText(968, 474, l1, lc.connected ? ACCENT : MUTED, FONT_CAPTION);
     rightText(968, 500, l2, *wallpadAddr ? TEXT : FAINT, FONT_CAPTION);
   }
