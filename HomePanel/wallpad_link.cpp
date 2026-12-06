@@ -4,7 +4,9 @@
 #include <WiFi.h>
 #include <NetworkClient.h>
 #include <initializer_list>
-#include <NetworkServer.h>
+#include <NetworkUdp.h>
+#include <esp_random.h>
+#include <mbedtls/md.h>
 #include <freertos/queue.h>
 
 // Samsung SDS wallpad packets (as observed on this home's bus, 9600 8E1):
@@ -437,13 +439,22 @@ void linkTask(void*) {
 }
 }
 
-// ---- LANcap event receiver ------------------------------------------------------------
+// ---- LANcap event link ---------------------------------------------------------------
+// Protocol (canonical: LANcap/ebyte/rootfs/overlay/usr/local/sbin/lancap-events, top comment):
+//   LANcap broadcasts "LANCAP|1|<tcp port>" on UDP <beacon port> while no pad is connected; the panel
+//   connects to the sender. LANcap: HELLO|LANcap|<nL>; panel: AUTH|<nP>|<mac("P|" nL nP)>; LANcap:
+//   OK|<mac("L|" nP nL)>, checked here. Then every line is E|<seq>|<ciphertext hex>|<tag hex>: seq 1,2,3..,
+//   tag = HMAC(kmac, "L2P|" seq ciphertext) checked before anything else, plaintext = ciphertext XOR
+//   HMAC(kenc, seq block) blocks. kenc/kmac = HMAC(key, "enc|"/"mac|" nL nP). MACs are HMAC-SHA256 cut to
+//   16 bytes; nonces 8 random bytes; hex lowercase. The panel sends nothing after AUTH.
 namespace {
-constexpr int LANCAP_LINE = 64;
-constexpr uint32_t LANCAP_HELLO_MS = 5000;    // a client must say HELLO within this
-constexpr uint32_t LANCAP_SILENT_MS = 30000;  // LANcap pings every 10 s: drop after 30 s of nothing
-uint16_t lancapPort = 0;
-const char* lancapToken = "";
+constexpr int LANCAP_LINE = 64;               // plaintext event line, NUL included (<= 63 bytes)
+constexpr int LANCAP_FRAME = 128;             // framed line, NUL included (<= 127 bytes)
+constexpr uint32_t LANCAP_STEP_MS = 5000;     // HELLO and OK must each arrive within this
+constexpr uint32_t LANCAP_SILENT_MS = 30000;  // LANcap pings every 10 s: drop after 30 s without a frame
+constexpr uint32_t LANCAP_RETRY_MS = 5000;    // after a failed or dropped connection
+uint16_t beaconPort = 0;
+uint8_t lancapKey[32];
 QueueHandle_t lancapQueue = nullptr;
 LancapStatus lancap = {};
 struct LancapLine { char text[LANCAP_LINE]; };
@@ -464,66 +475,161 @@ void lancapCount(bool accepted) {
   portEXIT_CRITICAL(&lock);
 }
 
+void hmac256(const uint8_t* key, size_t keyLen, const uint8_t* data, size_t n, uint8_t out[32]) {
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, keyLen, data, n, out);
+}
+int hexDigit(char c) {
+  if(c >= '0' && c <= '9') return c - '0';
+  if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+bool fromHex(const char* s, size_t hexLen, uint8_t* out) {
+  if(hexLen % 2) return false;
+  for(size_t i = 0; i < hexLen / 2; ++i) {
+    const int hi = hexDigit(s[2*i]), lo = hexDigit(s[2*i+1]);
+    if(hi < 0 || lo < 0) return false;
+    out[i] = uint8_t(hi << 4 | lo);
+  }
+  return true;
+}
+void toHex(const uint8_t* b, size_t n, char* out) {
+  static const char digits[] = "0123456789abcdef";
+  for(size_t i = 0; i < n; ++i) { out[2*i] = digits[b[i] >> 4]; out[2*i+1] = digits[b[i] & 15]; }
+  out[2*n] = 0;
+}
+bool sameBytes(const uint8_t* a, const uint8_t* b, size_t n) {   // constant time
+  uint8_t d = 0;
+  for(size_t i = 0; i < n; ++i) d |= a[i] ^ b[i];
+  return d == 0;
+}
+void putBE(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+
+// One line (without \r\n) within timeoutMs. false: timeout, closed, or longer than cap-1.
+bool readLine(NetworkClient& c, char* buf, int cap, uint32_t timeoutMs) {
+  int len = 0;
+  const uint32_t start = millis();
+  while(millis() - start < timeoutMs) {
+    const int ch = c.read();
+    if(ch < 0) {
+      if(!c.connected()) return false;
+      vTaskDelay(pdMS_TO_TICKS(10));
+      continue;
+    }
+    if(ch == '\r') continue;
+    if(ch == '\n') { buf[len] = 0; return true; }
+    if(len >= cap - 1) return false;
+    buf[len++] = char(ch);
+  }
+  return false;
+}
+
+// HELLO -> AUTH -> OK. On success the session keys are in kenc/kmac.
+bool handshake(NetworkClient& c, uint8_t kenc[32], uint8_t kmac[32]) {
+  char line[LANCAP_FRAME];
+  if(!readLine(c, line, sizeof(line), LANCAP_STEP_MS)) return false;
+  if(strncmp(line, "HELLO|LANcap|", 13) || strlen(line + 13) != 16) return false;
+  uint8_t nl[8], np[8], msg[4 + 16], mac[32];
+  if(!fromHex(line + 13, 16, nl)) return false;
+  esp_fill_random(np, sizeof(np));
+  memcpy(msg, "P|", 2); memcpy(msg + 2, nl, 8); memcpy(msg + 10, np, 8);
+  hmac256(lancapKey, 32, msg, 18, mac);
+  char hexNp[17], hexMac[33], out[64];
+  toHex(np, 8, hexNp); toHex(mac, 16, hexMac);
+  const int n = snprintf(out, sizeof(out), "AUTH|%s|%s\n", hexNp, hexMac);
+  if(c.write(reinterpret_cast<const uint8_t*>(out), n) != size_t(n)) return false;
+  if(!readLine(c, line, sizeof(line), LANCAP_STEP_MS)) return false;
+  uint8_t got[16];
+  if(strncmp(line, "OK|", 3) || strlen(line + 3) != 32 || !fromHex(line + 3, 32, got)) return false;
+  memcpy(msg, "L|", 2); memcpy(msg + 2, np, 8); memcpy(msg + 10, nl, 8);
+  hmac256(lancapKey, 32, msg, 18, mac);
+  if(!sameBytes(mac, got, 16)) return false;                  // not the LANcap that holds our key
+  memcpy(msg, "enc|", 4); memcpy(msg + 4, nl, 8); memcpy(msg + 12, np, 8);
+  hmac256(lancapKey, 32, msg, 20, kenc);
+  memcpy(msg, "mac|", 4);
+  hmac256(lancapKey, 32, msg, 20, kmac);
+  return true;
+}
+
+// E|<seq>|<ct>|<tag> -> plaintext in out. false: wrong seq, bad tag, malformed or not printable.
+bool openFrame(const char* line, uint32_t seq, const uint8_t kenc[32], const uint8_t kmac[32], char* out, size_t cap) {
+  if(strncmp(line, "E|", 2)) return false;
+  char* end = nullptr;
+  const unsigned long s = strtoul(line + 2, &end, 10);
+  if(end == line + 2 || *end != '|' || s != seq) return false;
+  const char* ct = end + 1;
+  const char* bar = strchr(ct, '|');
+  if(!bar || strlen(bar + 1) != 32) return false;
+  const size_t n = size_t(bar - ct) / 2;
+  if(size_t(bar - ct) % 2 || n == 0 || n >= cap) return false;
+  uint8_t msg[8 + LANCAP_LINE], tag[16], mac[32];
+  if(!fromHex(ct, n * 2, msg + 8) || !fromHex(bar + 1, 32, tag)) return false;
+  memcpy(msg, "L2P|", 4); putBE(msg + 4, seq);
+  hmac256(kmac, 32, msg, 8 + n, mac);
+  if(!sameBytes(mac, tag, 16)) return false;                  // checked before decrypting
+  for(size_t b = 0; b * 32 < n; ++b) {
+    uint8_t in[8], ks[32];
+    putBE(in, seq); putBE(in + 4, uint32_t(b));
+    hmac256(kenc, 32, in, 8, ks);
+    for(size_t i = b * 32; i < n && i < b * 32 + 32; ++i) out[i] = char(msg[8 + i] ^ ks[i - b * 32]);
+  }
+  out[n] = 0;
+  for(size_t i = 0; i < n; ++i) if(out[i] < 0x20 || out[i] > 0x7e) return false;
+  return true;
+}
+
 void lancapTask(void*) {
-  NetworkServer server(lancapPort);
-  NetworkClient client;
-  bool listening = false, authed = false;
-  char buf[LANCAP_LINE]; int len = 0;
-  uint32_t since = 0;
-  auto drop = [&]() { client.stop(); authed = false; len = 0; lancapSet(false, 0); };
+  NetworkUDP udp;
+  bool udpOn = false;
+  uint32_t lastTry = 0; bool tried = false;
   for(;;) {
     if(!linkUp() || localIp() == IPAddress(0,0,0,0)) {
-      if(client) drop();
-      if(listening) { server.end(); listening = false; }
+      if(udpOn) { udp.stop(); udpOn = false; }
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
-    if(!listening) { server.begin(); server.setNoDelay(true); listening = true; }
-    NetworkClient incoming = server.accept();
-    if(incoming) {                       // newest connection wins (LANcap reconnects after a drop)
-      if(client) drop();
-      client = incoming; since = millis();
-    }
-    if(!client) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
-    if(!client.connected()) { drop(); continue; }
-    bool got = false;
-    while(client.available() > 0) {
-      const int c = client.read();
-      if(c < 0) break;
-      got = true;
-      if(c == '\r') continue;
-      if(c != '\n') {
-        if(len < LANCAP_LINE - 1) { buf[len++] = char(c); continue; }
-        lancapCount(false); drop(); break;          // overlong line: not LANcap
-      }
-      buf[len] = 0; len = 0;
-      if(!authed) {
-        char hello[LANCAP_LINE];
-        snprintf(hello, sizeof(hello), "HELLO|LANcap|%s", lancapToken);
-        if(strcmp(buf, hello)) { lancapCount(false); drop(); break; }
-        authed = true; since = millis();
-        lancapSet(true, uint32_t(client.remoteIP()));
-        continue;
-      }
-      since = millis();
-      if(!lancapEvent(buf)) { lancapCount(false); continue; }
-      LancapLine item; memcpy(item.text, buf, sizeof(item.text));
+    if(!udpOn && !(udpOn = udp.begin(beaconPort))) { vTaskDelay(pdMS_TO_TICKS(1000)); continue; }
+    if(udp.parsePacket() <= 0) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+    char beacon[32];
+    const int got = udp.read(beacon, sizeof(beacon) - 1);
+    beacon[got > 0 ? got : 0] = 0;
+    const IPAddress from = udp.remoteIP();
+    unsigned port = 0; char extra = 0;
+    const int fields = sscanf(beacon, "LANCAP|1|%u%c", &port, &extra);
+    if(!((fields == 1 || (fields == 2 && (extra == '\n' || extra == '\r'))) && port >= 1 && port <= 65535)) continue;
+    if(tried && millis() - lastTry < LANCAP_RETRY_MS) continue;      // slow down after a failure or drop
+    tried = true; lastTry = millis();
+    NetworkClient c;
+    if(!c.connect(from, uint16_t(port), 3000)) continue;
+    c.setNoDelay(true);
+    uint8_t kenc[32], kmac[32];
+    if(!handshake(c, kenc, kmac)) { c.stop(); lancapCount(false); lastTry = millis(); continue; }
+    lancapSet(true, uint32_t(from));
+    uint32_t seq = 1;
+    char line[LANCAP_FRAME], text[LANCAP_LINE];
+    while(linkUp() && readLine(c, line, sizeof(line), LANCAP_SILENT_MS)) {
+      if(!openFrame(line, seq, kenc, kmac, text, sizeof(text))) { lancapCount(false); break; }   // gap, replay, forgery
+      ++seq;
+      if(!lancapEvent(text)) { lancapCount(false); continue; }
+      LancapLine item; memcpy(item.text, text, sizeof(item.text));
       lancapCount(xQueueSend(lancapQueue, &item, 0) == pdTRUE);
     }
-    if(!client) continue;
-    if(millis() - since > (authed ? LANCAP_SILENT_MS : LANCAP_HELLO_MS)) { drop(); continue; }
-    if(!got) vTaskDelay(pdMS_TO_TICKS(20));
+    c.stop();
+    memset(kenc, 0, sizeof(kenc)); memset(kmac, 0, sizeof(kmac));
+    lancapSet(false, 0);
+    lastTry = millis();
   }
 }
 }  // namespace
 
-void lancapBegin(uint16_t port, const char* token) {
-  if(!token || !*token || port == 0 || lancapQueue) return;
-  lancapPort = port; lancapToken = token;
+void lancapBegin(uint16_t port, const char* keyHex) {
+  if(!keyHex || strlen(keyHex) != 64 || port == 0 || lancapQueue) return;
+  if(!fromHex(keyHex, 64, lancapKey)) return;
+  beaconPort = port;
   lancapQueue = xQueueCreate(16, sizeof(LancapLine));
   if(!lancapQueue) return;
   lancap.enabled = true;
-  xTaskCreatePinnedToCore(lancapTask, "lancap", 4096, nullptr, 1, nullptr, 0);   // core 0, with the network
+  xTaskCreatePinnedToCore(lancapTask, "lancap", 6144, nullptr, 1, nullptr, 0);   // core 0, with the network
 }
 bool lancapPop(char* line, size_t n) {
   LancapLine item;
@@ -574,8 +680,8 @@ void wallpadDiagnose(Print& out, const char* targetSsid, bool scan) {
   const WallpadSnapshot s = wallpadSnapshot();
   out.printf("NET|mode|%s\n", useWifi ? "wifi" : "ethernet");
   const LancapStatus lc = lancapStatus();
-  out.printf("NET|lancap|enabled|%d|port|%u|connected|%d|peer|%s|lines|%lu|rejected|%lu|ago_ms|%lu\n",
-             lc.enabled, lancapPort, lc.connected, IPAddress(lc.peer).toString().c_str(), (unsigned long)lc.lines,
+  out.printf("NET|lancap|enabled|%d|beacon|%u|connected|%d|peer|%s|lines|%lu|rejected|%lu|ago_ms|%lu\n",
+             lc.enabled, beaconPort, lc.connected, IPAddress(lc.peer).toString().c_str(), (unsigned long)lc.lines,
              (unsigned long)lc.rejected, lc.lastAt ? (unsigned long)(millis() - lc.lastAt) : 0UL);
   out.printf("NET|state|%d|packets|%lu|bad|%lu\n", s.state, (unsigned long)s.packets, (unsigned long)s.badBytes);
   if(!useWifi) {

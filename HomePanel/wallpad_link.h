@@ -123,18 +123,19 @@ bool wallpadVent(uint8_t code);                           // C2 4F ZZ 00 00: 06 
 class Print;
 void wallpadDiagnose(Print& out, const char* wifiSsid, bool scan);
 
-// LANcap event receiver: a TCP server on the panel's network (WiFi or Ethernet). One client at
-// a time (a new connection replaces the old one). The first line must be "HELLO|LANcap|<token>";
-// after it only event lines (PING, ELEV|.., ELEVERR, RING|.., OFFICE|.., OFFICEERR, WALLPAD|..) are passed
-// on, everything else is counted and dropped. Receive only: nothing is ever sent back.
+// LANcap event link: the panel listens for LANcap's UDP beacon, connects to it over TCP, proves it holds
+// the shared 32-byte key and checks that LANcap does too (HMAC-SHA256 handshake; the key is never sent),
+// then receives authenticated, encrypted event lines. Only event lines (PING, ELEV|.., ELEVERR, RING|..,
+// OFFICE|.., OFFICEERR, WALLPAD|..) are passed on; a bad tag or sequence drops the link. After the AUTH
+// line the panel sends nothing.
 struct LancapStatus {
-  bool enabled;          // a token is configured
-  bool connected;        // an authenticated client is connected
+  bool enabled;          // a valid key is configured
+  bool connected;        // connected to LANcap and both sides authenticated
   uint32_t peer;         // its IPv4 address (IPAddress order), 0 when none
   uint32_t lines;        // event lines passed on
-  uint32_t rejected;     // bad HELLO, unknown or overlong lines
+  uint32_t rejected;     // failed handshakes, bad frames, unknown lines
   uint32_t lastAt;       // millis() of the last accepted line
 };
-void lancapBegin(uint16_t port, const char* token);
+void lancapBegin(uint16_t beaconPort, const char* keyHex);   // keyHex: 64 hex characters, else off
 bool lancapPop(char* line, size_t n);   // next event line for the UI (non-blocking)
 LancapStatus lancapStatus();

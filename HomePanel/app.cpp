@@ -1979,7 +1979,7 @@ void setup() {
   frame = panelBackBuffer();
   touchOk = touchBegin();
   wallpadBegin(WALLPAD_HOST, WALLPAD_PORT, WIFI_SSID, WIFI_PASSWORD);
-  lancapBegin(LANCAP_PORT, LANCAP_TOKEN);
+  lancapBegin(LANCAP_BEACON_PORT, LANCAP_KEY);
   weatherBegin(WEATHER_LAT, WEATHER_LON, WEATHER_PLACE, WEATHER_UTC_OFFSET);
   mapBegin();   // tile cache and worker ready before the location picker opens
   { Preferences p; if(p.begin("panel", true)) { brightness = std::min(100, std::max(10, int(p.getUChar("bright", 80)))); p.end(); } }
@@ -2003,11 +2003,14 @@ void loop() {
   if(millis()-lastWallpadPoll > 250) {
     lastWallpadPoll = millis();
     wallpad = wallpadSnapshot();
-    { char l[64]; for(int k = 0; k < 8 && lancapPop(l, sizeof(l)); ++k) bridgeLine(l, true); }
     static uint32_t lancapShown = 0;
     const LancapStatus lcs = lancapStatus();
     const uint32_t lcSig = lcs.connected ? lcs.peer | 1u : 0;
-    if(lcSig != lancapShown) { lancapShown = lcSig; if(page == SETTINGS) dirty = true; }
+    if(lcSig != lancapShown) {           // new or lost connection: an address from an earlier link no longer holds
+      lancapShown = lcSig; wallpadAddr[0] = 0;
+      if(page == SETTINGS) dirty = true;
+    }
+    { char l[64]; for(int k = 0; k < 8 && lancapPop(l, sizeof(l)); ++k) bridgeLine(l, true); }
     static bool graceShown = false;   // requested() stops showing a done command after 10 s: redraw then
     const bool grace = wallpad.command.state == CMD_DONE && millis() - wallpad.command.at < 10000;
     if(grace != graceShown) { graceShown = grace; dirty = true; }
