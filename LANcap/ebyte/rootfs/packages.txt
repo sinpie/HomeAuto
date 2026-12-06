@@ -1,0 +1,24 @@
+# Packages installed on top of official Ubuntu Base 24.04 armhf (apt, no recommends/suggests).
+# Names checked on packages.ubuntu.com (noble/armhf) 2026-11-17. systemd-networkd is inside "systemd" in noble.
+systemd
+systemd-sysv
+udev
+kmod
+iproute2
+ethtool
+wpasupplicant
+iw
+# Found missing on the board (2026-12-05): clock stayed wrong (pcap timestamps need real time),
+# "cfg80211: failed to load regulatory.db" (Wi-Fi channel/power rules).
+systemd-timesyncd
+wireless-regdb
+# Realtek "ZeroCD" dongles (Archer TX20U v1) first appear as a driver CD (USB 0bda:1a2b) and must be told to
+# switch to Wi-Fi mode: 81-lancap-zerocd.rules runs usb_modeswitch.
+usb-modeswitch
+# Deliberately NOT installed (minimal image, 97 MB RAM): dbus (timedatectl/networkctl need it; read /sys,
+# journalctl, date instead), usbutils (read /sys/bus/usb/devices/*/idVendor,idProduct instead).
+# Stage 1 = protocol analysis: every frame streamed live to the PC (lancap-stream over SSH, nothing stored)
+tcpdump
+# lancap-events (HMAC-SHA256 for the pad link): the base image has only perl-base, which lacks Digest::SHA.
+# Ubuntu noble armhf (packages.ubuntu.com, checked 2026-12-06): libdigest-sha-perl 6.04-1build3, universe, 40 kB.
+libdigest-sha-perl

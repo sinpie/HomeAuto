@@ -1,0 +1,28 @@
+LANcap: allow building in WSL2 (real Linux kernel, SDK on the distro's ext4 file system).
+The SDK refuses any kernel whose version string contains "Microsoft". Only WSL1 (no Linux kernel)
+is still refused here. Building from /mnt/<drive> (NTFS, case-insensitive) is refused instead.
+
+--- a/device/rockchip/common/scripts/check-sdk.sh	2026-12-05 02:09:19.467659939 +0900
++++ b/device/rockchip/common/scripts/check-sdk.sh	2026-12-05 02:09:19.503509781 +0900
+@@ -28,13 +28,19 @@
+ 		;;
+ esac
+ 
+-if grep -iwq Microsoft /proc/version; then
++if grep -iwq Microsoft /proc/version && ! grep -q WSL2 /proc/version; then
+ 	echo -e "\e[35m"
+-	echo "WSL is not supported!"
++	echo "WSL1 is not supported (use WSL2)!"
+ 	echo -e "\e[0m"
+ 	exit 1
+ fi
+ 
++case "$(pwd -P)" in
++	/mnt/[a-z]/*)
++		echo "Build inside the WSL file system, not on a Windows drive ($(pwd -P))"
++		exit 1 ;;
++esac
++
+ if ! which python3 >/dev/null 2>&1; then
+ 	echo -e "\e[35m"
+ 	echo "Your python3 is missing"

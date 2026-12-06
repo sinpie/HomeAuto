@@ -1,0 +1,121 @@
+menu "LANcap bridge (7-inch board)"
+
+    menu "Port A: onboard RJ45 (internal EMAC + IP101)"
+        config LANCAP_PORT_A_NAME
+            string "Port A label (shown in logs / Wireshark interface name)"
+            default "A-onboard"
+        config LANCAP_EMAC_MDC_GPIO
+            int "SMI MDC GPIO"
+            default 31
+        config LANCAP_EMAC_MDIO_GPIO
+            int "SMI MDIO GPIO"
+            default 52
+        config LANCAP_EMAC_PHY_RST_GPIO
+            int "PHY reset GPIO (-1 = none)"
+            default 51
+        config LANCAP_EMAC_PHY_ADDR
+            int "PHY address"
+            default 1
+        config LANCAP_EMAC_RMII_CLK_GPIO
+            int "RMII reference clock input GPIO"
+            default 50
+            help
+                Board schematic: RMII_CLK -> GPIO50 (clock input to the P4).
+        comment "RMII data pins (board schematic values; IO_MUX-fixed choices on P4)"
+        config LANCAP_EMAC_TXEN_GPIO
+            int "TX_EN GPIO"
+            default 49
+        config LANCAP_EMAC_TXD0_GPIO
+            int "TXD0 GPIO"
+            default 34
+        config LANCAP_EMAC_TXD1_GPIO
+            int "TXD1 GPIO"
+            default 35
+        config LANCAP_EMAC_CRSDV_GPIO
+            int "CRS_DV GPIO"
+            default 28
+        config LANCAP_EMAC_RXD0_GPIO
+            int "RXD0 GPIO"
+            default 29
+        config LANCAP_EMAC_RXD1_GPIO
+            int "RXD1 GPIO"
+            default 30
+    endmenu
+
+    menu "Port B: W5500 SPI module"
+        config LANCAP_PORT_B_NAME
+            string "Port B label"
+            default "B-w5500"
+        config LANCAP_W5500_SCLK_GPIO
+            int "SCLK GPIO"
+            default 20
+        config LANCAP_W5500_MOSI_GPIO
+            int "MOSI GPIO"
+            default 32
+        config LANCAP_W5500_MISO_GPIO
+            int "MISO GPIO"
+            default 33
+        config LANCAP_W5500_CS_GPIO
+            int "CS GPIO"
+            default 46
+        config LANCAP_W5500_INT_GPIO
+            int "INT GPIO"
+            default 47
+        config LANCAP_W5500_RST_GPIO
+            int "RST GPIO (-1 = not connected)"
+            default 45
+        config LANCAP_W5500_SPI_MHZ
+            int "SPI clock (MHz)"
+            range 1 80
+            default 20
+            help
+                Start low (20 MHz) with jumper wires; raise only after it is stable.
+        config LANCAP_W5500_PHY_ADDR
+            int "W5500 PHY address (driver value)"
+            default 1
+    endmenu
+
+    menu "MAC address"
+        config LANCAP_SET_PORT_MAC
+            bool "Set this device's own port MAC (not needed for pure bridging)"
+            default n
+            help
+                The bridge forwards frames unchanged and never sends frames of its own,
+                so the port MAC normally does not matter. Enable only if the device
+                itself must present a specific MAC (e.g. the existing wallpad's).
+        config LANCAP_PORT_MAC
+            string "MAC to set on both ports (aa:bb:cc:dd:ee:ff)"
+            depends on LANCAP_SET_PORT_MAC
+            default ""
+    endmenu
+
+    menu "Monitor"
+        choice LANCAP_OUT
+            prompt "Monitor stream output"
+            default LANCAP_OUT_USB_SERIAL_JTAG
+            config LANCAP_OUT_USB_SERIAL_JTAG
+                bool "USB-Serial-JTAG (chip internal USB)"
+            config LANCAP_OUT_UART0
+                bool "UART0 (GPIO37 TX / GPIO38 RX)"
+        endchoice
+        config LANCAP_UART_BAUD
+            int "UART0 baud"
+            depends on LANCAP_OUT_UART0
+            default 2000000
+        config LANCAP_SNAPLEN
+            int "Bytes captured per frame"
+            range 64 1522
+            default 1522
+        config LANCAP_RINGBUF_KB
+            int "Monitor ring buffer (KB)"
+            range 8 1024
+            default 128
+        config LANCAP_SUMMARY_PER_PACKET
+            bool "Print one-line summary per packet"
+            default y
+        config LANCAP_STATS_PERIOD_S
+            int "Counter summary period (s, 0 = off)"
+            default 10
+    endmenu
+
+endmenu

@@ -1,0 +1,196 @@
+#!/usr/bin/perl
+# lancap-watch - READ-ONLY, long-running watcher of ALL IP traffic on the wallpad's network port (eth0).
+# Sends nothing. Writes only to RAM (tmpfs /run/lancap-watch/), never to the SD card. Run it on the board:
+#     lancap-watch.service starts it at boot (WATCH=1 in lancap.conf; set WATCH=0 to start it by hand only)
+#     perl lancap-watch --stdin < capture.pcap                       (test on a saved capture)
+# Plates (private, never in this repo or image): /var/lib/lancap/plates.conf on the config partition, else /tmp/plates.conf.
+# Options: --if eth0   --dir /run/lancap-watch   --plate "12가 3456" (may repeat)   --plates-file FILE (one per line)
+#
+# Why: apartment servers push events (visitor, parcel, vehicle arrival...) to the wallpad over the same link; their
+# format is not documented here. This tool looks for the vehicle plates in every common text encoding and, for
+# discovery, lists every NEW kind of packet the first time it is seen (a vehicle-arrival alert is rare, so it stands out).
+#
+# Output files (RAM):
+#   hits.log   plate matches (STRONG = hangul+digits in cp949/UTF-8/UTF-16, MEDIUM = prefix+hangul or digits only,
+#              WEAK = the 4-digit number alone, rate-limited) with flow, time, and a hex/ASCII dump
+#   new.log    first example of every new packet signature (proto, service port, direction, length, first 2 bytes; counters further in do not make a new kind)
+#   census.txt counts per signature, rewritten every 10 minutes
+# Each log is capped (rotated at ~1.5 MB, one old copy kept) so days of running stay inside a few MB of RAM.
+use strict; use warnings;
+use POSIX qw(strftime);
+$| = 1;
+my ($if, $dir, $stdin, $pfile) = ('eth0', '/run/lancap-watch', 0, undef);
+my @plates;
+while (@ARGV) {
+    my $a = shift;
+    if ($a eq '--stdin') { $stdin = 1 }
+    elsif ($a eq '--if') { $if = shift }
+    elsif ($a eq '--dir') { $dir = shift }
+    elsif ($a eq '--plate') { push @plates, shift }
+    elsif ($a eq '--plates-file') { $pfile = shift }
+    else { die "unknown option $a\n" }
+}
+# Plates are personal data: they are NOT in this file. One plate per line (UTF-8, e.g. 12가 3456), # comments allowed.
+# Default files: /var/lib/lancap/plates.conf (config partition), then /tmp/plates.conf.
+for my $f (defined $pfile ? ($pfile) : ('/var/lib/lancap/plates.conf', '/tmp/plates.conf')) {
+    open(my $pf, '<', $f) or next;
+    while (<$pf>) { s/#.*//; s/^\s+|\s+$//g; push @plates, $_ if length }
+    last;
+}
+warn "lancap-watch: no plates (give --plate or a plates file): only new packet kinds are logged
+" unless @plates;
+
+# ---- hangul in each encoding (so no Encode module is needed) ----
+my %hg = (
+    "\xEC\x98\xA4" => { u8 => "\xEC\x98\xA4", cp => "\xBF\xC0", le => "\x24\xC6", be => "\xC6\x24" },   # 오
+    "\xEA\xB1\xB0" => { u8 => "\xEA\xB1\xB0", cp => "\xB0\xC5", le => "\x70\xAC", be => "\xAC\x70" },   # 거
+);
+sub w16 { my ($s, $e) = @_; join('', map { $e eq 'le' ? $_ . "\0" : "\0" . $_ } split //, $s) }
+my (@strong, @medium, @weak);       # [label, regex-safe bytes]
+for my $p (@plates) {
+    my ($pre, $hg, $num) = $p =~ /^(\d+)(\xEC\x98\xA4|\xEA\xB1\xB0|\S*?)\s*(\d{4})$/ or do { warn "plate not understood: $p\n"; next };
+    my $t = $hg{$hg} // { u8 => $hg, cp => $hg, le => $hg, be => $hg };
+    for my $sep ('', ' ') {
+        push @strong, [ "$pre$hg$sep$num cp949", $pre . $t->{cp} . $sep . $num ];
+        push @strong, [ "$pre$hg$sep$num utf8", $pre . $t->{u8} . $sep . $num ];
+        for my $e (qw(le be)) {
+            push @strong, [ "$pre$hg$sep$num utf16$e", w16($pre, $e) . $t->{$e} . w16($sep . $num, $e) ];
+        }
+    }
+    for my $e ('cp', 'u8') { push @medium, [ "$pre$hg prefix $e", $pre . $t->{$e} ] }
+    push @medium, [ "$pre$hg prefix utf16le", w16($pre, 'le') . $t->{le} ], [ "$pre$hg prefix utf16be", w16($pre, 'be') . $t->{be} ];
+    push @medium, [ "digits $pre$num ascii", "$pre$num" ], [ "digits $pre $num ascii", "$pre $num" ],
+                  [ "digits $pre$num utf16le", w16("$pre$num", 'le') ], [ "digits $pre$num utf16be", w16("$pre$num", 'be') ];
+    push @weak, [ "number $num ascii", $num ], [ "number $num utf16le", w16($num, 'le') ], [ "number $num utf16be", w16($num, 'be') ];
+}
+my %pat; $pat{$_->[0]} = [ 'STRONG', $_->[1] ] for @strong;
+$pat{$_->[0]} = [ 'MEDIUM', $_->[1] ] for @medium;
+$pat{$_->[0]} = [ 'WEAK', $_->[1] ] for @weak;
+
+# ---- output with caps ----
+mkdir $dir, 0700 unless -d $dir;
+my %size;
+sub out {
+    my ($file, $text) = @_;
+    my $path = "$dir/$file";
+    if (($size{$file} //= (-s $path) // 0) > 1_500_000) { rename $path, "$path.1"; $size{$file} = 0 }
+    open(my $fh, '>>', $path) or return;
+    print $fh $text; close $fh;
+    $size{$file} += length $text;
+    print $text if $file eq 'hits.log';
+}
+sub ts { strftime('%Y-%m-%d %H:%M:%S', localtime(shift // time)) }
+sub dump_bytes {
+    my ($b, $from, $n) = @_;
+    $from = 0 if $from < 0;
+    my $s = substr($b, $from, $n); my $o = '';
+    for (my $i = 0; $i < length $s; $i += 16) {
+        my $c = substr($s, $i, 16);
+        $o .= sprintf("    %04x  %-47s  %s\n", $from + $i, join(' ', map { sprintf '%02x', ord($_) } split //, $c), join('', map { ord($_) >= 32 && ord($_) < 127 ? $_ : '.' } split //, $c));
+    }
+    $o;
+}
+
+# ---- pcap stream ----
+my $fh;
+if ($stdin) { $fh = \*STDIN }
+else {
+    open($fh, '-|', 'tcpdump', '-U', '-n', '-s', '0', '-i', $if, '-w', '-') or die "tcpdump: $!";
+}
+binmode $fh;
+sub rd { my $n = shift; my $b = ''; while (length $b < $n) { my $r = read($fh, $b, $n - length $b, length $b); return undef unless $r } $b }
+my $gh = rd(24); defined $gh or die "no pcap header\n";
+my $magic = unpack('V', $gh);
+my $be = ($magic == 0xa1b2c3d4 || $magic == 0xa1b23c4d) ? 0 : 1;   # classic pcap, usec or nsec
+my $nano = ($magic == 0xa1b23c4d || $magic == 0x4d3cb2a1);
+my $linktype = unpack($be ? 'N' : 'V', substr($gh, 20, 4));
+my $cnt = 0;
+
+my (%sig, %flowtail, %weak_count, $weak_hour, $next_census);
+my $started = time; $next_census = $started + 600;
+out('new.log', ts() . " watching $if (" . scalar(keys %pat) . " patterns)\n");
+
+while (1) {
+    my $rh = rd(16) // last;
+    my ($sec, $frac, $caplen, $len) = unpack($be ? 'NNNN' : 'VVVV', $rh);
+    my $pkt = rd($caplen) // last;
+    $cnt++;
+    if (time >= $next_census) { census(); $next_census = time + 600 }
+    my $o = $linktype == 1 ? 14 : $linktype == 113 ? 16 : $linktype == 0xe4 ? 0 : 14;   # ethernet / cooked / raw
+    my $type = $linktype == 1 ? unpack('n', substr($pkt, 12, 2)) : 0x0800;
+    if ($type == 0x8100) { $type = unpack('n', substr($pkt, 16, 2)); $o = 18 }
+    my ($src, $dst, $sp, $dp, $payload, $kind) = ('', '', 0, 0, '', '');
+    my $t = $sec;
+    my ($svc, $dir_) = (0, '-');
+    if ($type == 0x0800 && length $pkt >= $o + 20) {
+        my $ihl = (ord(substr($pkt, $o, 1)) & 15) * 4;
+        my $proto = ord(substr($pkt, $o + 9, 1));
+        $src = join('.', unpack('C4', substr($pkt, $o + 12, 4)));
+        $dst = join('.', unpack('C4', substr($pkt, $o + 16, 4)));
+        my $tl = $o + $ihl;
+        if ($proto == 6 && length $pkt >= $tl + 20) {
+            $kind = 'tcp';
+            ($sp, $dp) = unpack('nn', substr($pkt, $tl, 4));
+            my $doff = (ord(substr($pkt, $tl + 12, 1)) >> 4) * 4;
+            my $iplen = unpack('n', substr($pkt, $o + 2, 2));
+            my $end = $o + $iplen; $end = length $pkt if $end > length $pkt;
+            $payload = $tl + $doff < $end ? substr($pkt, $tl + $doff, $end - $tl - $doff) : '';
+        } elsif ($proto == 17 && length $pkt >= $tl + 8) {
+            $kind = 'udp';
+            ($sp, $dp) = unpack('nn', substr($pkt, $tl, 4));
+            $payload = substr($pkt, $tl + 8);
+        } else {                                   # ICMP, IGMP, anything else on IP
+            $kind = "ip$proto";
+            $payload = length $pkt > $tl ? substr($pkt, $tl) : '';
+        }
+    } else {                                       # not IPv4: ARP, IPv6, LLDP, vendor frames ... (everything is counted)
+        $kind = sprintf('eth%04x', $type);
+        $src = join(':', map { sprintf '%02x', $_ } unpack('C6', substr($pkt, 6, 6)));
+        $dst = join(':', map { sprintf '%02x', $_ } unpack('C6', substr($pkt, 0, 6)));
+        $payload = length $pkt > $o ? substr($pkt, $o) : '';
+    }
+    next unless length $payload;
+
+    # signature: protocol, service port (the lower of two ports counts as the service; ephemeral ports collapse), direction,
+    # length class, first bytes. Other protocols: kind, length, first bytes.
+    if ($kind eq 'tcp' || $kind eq 'udp') {
+        ($svc, $dir_) = $sp < $dp ? ($sp, 'from-service') : ($dp, 'to-service');
+        ($svc, $dir_) = ($sp > 32767 ? $dp : $sp, $sp > 32767 ? 'to-service' : 'from-service') if $sp > 32767 xor $dp > 32767;
+    }
+    my $key = join('|', $kind, ($kind eq 'tcp' || $kind eq 'udp') ? ($svc, $dir_) : (), length($payload) > 255 ? '256+' : length($payload), unpack('H4', $payload));
+    my $s = $sig{$key} //= { n => 0, first => $t };
+    $s->{n}++; $s->{last} = $t;
+    if ($s->{n} == 1 && keys(%sig) <= 2000) {
+        out('new.log', sprintf("%s NEW %s  %s:%d > %s:%d  len %d\n%s", ts($t), $key, $src, $sp, $dst, $dp, length $payload, dump_bytes($payload, 0, 96)));
+    }
+    delete $sig{(sort { $sig{$a}{last} <=> $sig{$b}{last} } keys %sig)[0]} if keys(%sig) > 3000;
+
+    # plate search over the payload plus the end of the previous segment of the same flow
+    my $fk = "$src:$sp>$dst:$dp";
+    my $tail = $flowtail{$fk} // '';
+    my $hay = $tail . $payload;
+    my %seen_level;
+    for my $label (sort { ($pat{$a}[0] cmp $pat{$b}[0]) || ($a cmp $b) } keys %pat) {
+        my ($level, $bytes) = @{ $pat{$label} };
+        my $at = index($hay, $bytes);
+        next if $at < 0;
+        next if $seen_level{$level}++;                     # one report per level per packet
+        if ($level eq 'WEAK') {
+            my $hour = int($t / 3600);
+            if (($weak_hour // -1) != $hour) { $weak_hour = $hour; %weak_count = () }
+            next if ++$weak_count{$label} > 20;           # at most 20 weak hits per pattern per hour
+        }
+        out('hits.log', sprintf("%s %s %s  %s:%d > %s:%d  payload %d bytes  (match at %d)\n%s", ts($t), $level, $label, $src, $sp, $dst, $dp, length $payload, $at - length $tail,
+            dump_bytes($payload, 0, length $payload > 400 ? 400 : length $payload)));
+    }
+    $flowtail{$fk} = substr($hay, -24);
+    %flowtail = () if keys(%flowtail) > 500;
+}
+census();
+sub census {
+    my $txt = "census at " . ts() . ", packets with payload: $cnt, running since " . ts($started) . "\n";
+    for my $k (sort { $sig{$b}{n} <=> $sig{$a}{n} } keys %sig) {
+        $txt .= sprintf("%8d  %s  first %s last %s\n", $sig{$k}{n}, $k, ts($sig{$k}{first}), ts($sig{$k}{last}));
+    }
+    open(my $f, '>', "$dir/census.txt") or return; print $f $txt; close $f;
+}

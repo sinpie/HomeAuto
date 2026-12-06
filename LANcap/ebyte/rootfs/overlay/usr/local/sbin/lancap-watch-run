@@ -1,0 +1,18 @@
+#!/bin/sh
+# Start one of the read-only monitors (lancap-watch = all packets + plates, lancap-elev-watch = elevator bytes) from
+# its systemd unit. Only while WATCH=1 in /etc/lancap/lancap.conf (or /var/lib/lancap/local.conf): once the features
+# are finished, set WATCH=0 and the monitors are no longer started at boot (they can still be run by hand).
+# Both only read (tcpdump) and write to RAM (/run/lancap-watch), never to the SD card.
+. "${LANCAP_CONF:-/etc/lancap/lancap.conf}"
+[ -r "${LANCAP_LOCAL_CONF:-/var/lib/lancap/local.conf}" ] && . "${LANCAP_LOCAL_CONF:-/var/lib/lancap/local.conf}"
+if [ "${WATCH:-1}" != 1 ]; then
+	echo "lancap-watch-run: WATCH=${WATCH} (not 1): monitors are off; start them by hand if needed"
+	exit 0
+fi
+umask 077
+mkdir -p /run/lancap-watch
+case "$1" in
+	watch) exec perl /usr/local/sbin/lancap-watch --if "${WAN_IF:-eth0}" ;;
+	elev)  exec perl /usr/local/sbin/lancap-elev-watch --log /run/lancap-watch/elev.log 0 "${WAN_IF:-eth0}" ;;
+	*) echo "usage: lancap-watch-run watch|elev" >&2; exit 2 ;;
+esac

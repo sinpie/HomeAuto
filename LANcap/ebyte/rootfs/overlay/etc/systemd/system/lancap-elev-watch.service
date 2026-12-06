@@ -1,0 +1,15 @@
+[Unit]
+Description=LANcap monitor: elevator status bytes (TCP 7020), which values appear (read-only, RAM log)
+# Only reads (tcpdump) and writes to /run/lancap-watch/elev.log (RAM, rotated at 1 MB). Started while WATCH=1 in lancap.conf.
+After=lancap-bridge.service lancap-config.service
+
+[Service]
+Environment=LANG=C
+ExecStart=/usr/local/sbin/lancap-watch-run elev
+Restart=on-failure
+RestartSec=30
+Nice=10
+MemoryMax=16M
+
+[Install]
+WantedBy=multi-user.target

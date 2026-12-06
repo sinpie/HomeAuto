@@ -1,0 +1,16 @@
+[Unit]
+Description=LANcap transparent bridge (apartment <-> wallpad)
+# Start as early as possible: until this runs, the wallpad has no link to the apartment network.
+DefaultDependencies=no
+After=systemd-udev-settle.service systemd-modules-load.service lancap-config.service
+Wants=systemd-udev-settle.service lancap-config.service
+Before=network-pre.target sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/lancap-bridge start
+ExecStop=/usr/local/sbin/lancap-bridge stop
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,18 @@
+CONFIG_IDF_TARGET="esp32p4"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# Console / monitor stream on the chip's USB-Serial-JTAG (see README "확인 필요").
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Ethernet: internal EMAC (onboard IP101) + SPI W5500.
+CONFIG_ETH_ENABLED=y
+CONFIG_ETH_USE_ESP32_EMAC=y
+CONFIG_ETH_USE_SPI_ETHERNET=y
+# Only meaningful on ESP-IDF v5.x (v6 uses the espressif/w5500 registry component;
+# an unknown symbol here is ignored with a warning).
+CONFIG_ETH_SPI_ETHERNET_W5500=y
+# More EMAC RX DMA buffers for bursts while the W5500 side is busy on SPI.
+CONFIG_ETH_DMA_RX_BUFFER_NUM=20
+
+CONFIG_FREERTOS_HZ=1000
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y

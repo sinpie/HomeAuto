@@ -1,0 +1,71 @@
+LANcap: rtl8852au (Archer TX20U, RTL8852AU) memory limits for the ECB41 (97 MB visible RAM).
+Stock sizes are for PCs/routers: the driver used ~56 MB, MemAvailable fell to 10 MB, an order-6 kmalloc in
+phl_register_tx_ring failed and association failed. With this patch: ~20 MB, MemAvailable 48 MB, 5 GHz
+80 MHz link, measured 189-281 Mbit/s download and 123 Mbit/s board->PC over SSH (2026-12-06).
+ - RTW_MAX_FW_SIZE 4 MiB -> 512 KiB: 2 static + 2 allocated buffers; largest image in hal8852a_fw.c is 452632 B.
+ - PHL tx/rx ring 4096 -> 512 entries (stays a power of two: used with %), rx packet pool 8192 -> 1024,
+   core tx ring 4096 -> 512, xmit frames 1256 -> 256, USB rx buffers 128 -> 32.
+Applied with: patch -p1 (by device/rockchip/common/post-hooks/92-lancap-rtl8852au.sh).
+diff -ru a/include/autoconf.h b/include/autoconf.h
+--- a/include/autoconf.h	2026-12-06 12:45:08.022619749 +0900
++++ b/include/autoconf.h	2026-12-06 12:45:08.025754188 +0900
+@@ -321,7 +321,7 @@
+ #define MAX_MGNT_XMITBUF_SZ	1536
+ #define NR_MGNT_XMITBUFF	32
+ #define MAX_RECVBUF_SZ 32768
+-#define NR_RECVBUFF 128
++#define NR_RECVBUFF 32
+ #define NR_RECV_URB 8
+ 
+ /*
+diff -ru a/include/drv_types.h b/include/drv_types.h
+--- a/include/drv_types.h	2026-12-06 12:45:08.004408325 +0900
++++ b/include/drv_types.h	2026-12-06 12:45:08.012182098 +0900
+@@ -603,7 +603,7 @@
+ #define SZ_TX_RING 		(SZ_TXREQ+SZ_HEAD_BUF+SZ_TAIL_BUF+(SZ_PKT_LIST*NUM_PKT_LIST_PER_TXREQ))
+ #define SZ_MGT_RING		(SZ_TXREQ + SZ_PKT_LIST)/* MGT_TXREQ_QMGT */
+ 
+-#define MAX_TX_RING_NUM 	4096
++#define MAX_TX_RING_NUM 512
+ #endif
+ 
+ 
+diff -ru a/include/xmit_osdep.h b/include/xmit_osdep.h
+--- a/include/xmit_osdep.h	2026-12-06 12:45:08.016124788 +0900
++++ b/include/xmit_osdep.h	2026-12-06 12:45:08.019346571 +0900
+@@ -25,7 +25,7 @@
+ 	SIZE_T buf_len;
+ };
+ 
+-#define NR_XMITFRAME		1256
++#define NR_XMITFRAME 256
+ #define NR_XMITFRAME_EXT	32
+ #define SZ_XMITFRAME_EXT	1536	/*MGNT frame*/
+ 
+diff -ru a/phl/phl_def.h b/phl/phl_def.h
+--- a/phl/phl_def.h	2026-12-06 12:45:07.979261192 +0900
++++ b/phl/phl_def.h	2026-12-06 12:45:07.987735570 +0900
+@@ -850,7 +850,7 @@
+ 	((_msg_id) = (((_msg_id) & ~((u32)(_indc) << 24))|((u32)(_indc) << 24)))
+ #define CLEAR_MSG_INDC_FIELD(_msg_id, _indc) ((_msg_id) &= ~((_indc) << 24))
+ 
+-#define RTW_MAX_FW_SIZE 0x400000
++#define RTW_MAX_FW_SIZE 0x80000
+ 
+ enum rtw_fw_src {
+ 	RTW_FW_SRC_INTNAL, /* 0 */
+diff -ru a/phl/phl_trx_def.h b/phl/phl_trx_def.h
+--- a/phl/phl_trx_def.h	2026-12-06 12:45:07.991419761 +0900
++++ b/phl/phl_trx_def.h	2026-12-06 12:45:07.998093529 +0900
+@@ -17,9 +17,9 @@
+ 
+ /* core / phl common structrue */
+ 
+-#define MAX_PHL_RING_ENTRY_NUM 4096
++#define MAX_PHL_RING_ENTRY_NUM 512
+ #define MAX_PHL_RING_CAT_NUM 10 /* 8 tid + 1 mgnt + 1 hiq*/
+-#define MAX_PHL_RING_RX_PKT_NUM 8192
++#define MAX_PHL_RING_RX_PKT_NUM 1024
+ #define MAX_RX_BUF_SEG_NUM 4
+ 
+ #define _H2CB_CMD_QLEN 32

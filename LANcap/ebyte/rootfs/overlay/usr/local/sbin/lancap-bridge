@@ -1,0 +1,86 @@
+#!/bin/sh
+# Transparent L2 bridge: apartment network (WAN_IF) <-> existing wallpad (LAN_IF).
+#
+# The board must never ORIGINATE frames on the wired side. Frames from the wallpad pass unchanged, so the
+# apartment server keeps seeing only the wallpad's own MAC. Therefore:
+#   - no IP address on br0 or the ports, ARP off, IPv6 is off in the kernel config, no STP;
+#   - multicast snooping off (it would change multicast forwarding and could send queries);
+#   - the bridge MAC is NOT set to the wallpad MAC: a bridge treats frames to its own MAC as local
+#     and would stop forwarding server -> wallpad traffic.
+#   - link-local group frames (LLDP, 802.1X EAPOL) are forwarded; STP/pause/LACP cannot be (kernel rule).
+#   - GRO/LRO off so captures show the frames as they were on the wire.
+set -eu
+. "${LANCAP_CONF:-/etc/lancap/lancap.conf}"
+[ -r "${LANCAP_LOCAL_CONF:-/var/lib/lancap/local.conf}" ] && . "${LANCAP_LOCAL_CONF:-/var/lib/lancap/local.conf}"   # persistent overrides (config partition)
+BR=br0
+
+# IPv6 is off in the board kernel; if a kernel has it, keep the bridge and ports from sending
+# link-local, router-solicitation or MLD frames.
+v6off() { [ -w "/proc/sys/net/ipv6/conf/$1/disable_ipv6" ] && echo 1 > "/proc/sys/net/ipv6/conf/$1/disable_ipv6" || true; }
+
+for i in "$WAN_IF" "$LAN_IF"; do
+	[ -e "/sys/class/net/$i" ] || { echo "lancap-bridge: interface $i not found (check /etc/lancap/lancap.conf)" >&2; exit 1; }
+done
+
+if [ "${1:-start}" = stop ]; then
+	rm -f /run/lancap-poll-filter
+	tc qdisc del dev "$LAN_IF" clsact 2>/dev/null || true
+	ip link set "$WAN_IF" nomaster 2>/dev/null || true
+	ip link set "$LAN_IF" nomaster 2>/dev/null || true
+	ip link del "$BR" 2>/dev/null || true
+	exit 0
+fi
+
+ip link del "$BR" 2>/dev/null || true
+v6off default
+ip link add "$BR" type bridge stp_state 0 mcast_snooping 0 group_fwd_mask 0xfff8
+v6off "$BR"
+ip link set "$BR" arp off
+for i in "$WAN_IF" "$LAN_IF"; do
+	v6off "$i"
+	ip addr flush dev "$i"
+	ip link set "$i" down
+	ip link set "$i" arp off
+	ip link set "$i" master "$BR"
+	ip link set "$i" up
+	# GRO off AFTER "up": the board's stmmac driver refuses feature changes on a down port
+	# ("netlink error: Device or resource busy"). One feature per call: LRO is fixed on stmmac and
+	# "gro off lro off" in one call failed as a whole. With GRO on, captures showed merged frames up to
+	# 5894 bytes (both seen on the board 2026-12-05).
+	ethtool -K "$i" gro off 2>/dev/null || true
+	ethtool -K "$i" lro off 2>/dev/null || true
+	ethtool -k "$i" 2>/dev/null | grep -q '^generic-receive-offload: off' ||
+		echo "lancap-bridge: WARNING $i GRO still on (captures may show merged frames)" >&2
+done
+ip link set "$BR" up
+
+# Elevator poll support (only when ELEV_POLL=1): drop the server's replies to LANcap's own poll connections on the
+# way to the wallpad, so the wallpad never sees (and never RSTs) them. Matches TCP, source port ELEV_PORT,
+# destination port POLL_PORT_BASE..+63 only. lancap-events refuses to poll unless this filter is present.
+rm -f /run/lancap-poll-filter
+if [ "${ELEV_POLL:-0}" = 1 ]; then
+	pp="${POLL_PORT_BASE:-40000}"
+	if [ $((pp % 64)) -ne 0 ]; then
+		echo "lancap-bridge: POLL_PORT_BASE must be a multiple of 64 (poll filter NOT installed)" >&2
+	elif tc qdisc replace dev "$LAN_IF" clsact &&
+		tc filter add dev "$LAN_IF" egress protocol ip prio 1 u32 \
+			match ip protocol 6 0xff match ip sport "${ELEV_PORT:-7020}" 0xffff \
+			match ip dport "$pp" 0xffc0 action drop; then
+		: > /run/lancap-poll-filter
+		echo "lancap-bridge: poll reply filter on $LAN_IF (dport $pp-$((pp + 63)))"
+	else
+		echo "lancap-bridge: WARNING poll reply filter NOT installed (kernel without tc?); the poll stays off" >&2
+	fi
+fi
+
+# Spread the work: by default both ports' interrupts land on CPU0 (seen on the board). Port 1 -> CPU1,
+# port 2 -> CPU2; CPU0 keeps the rest (capture, Wi-Fi). SSH runs on CPU0/2 (ssh.service.d/lancap-cpu.conf).
+# Skipped where a port has no IRQ (veth tests).
+cpu=1
+for i in "$WAN_IF" "$LAN_IF"; do
+	for irq in $(awk -v n="$i" '$NF == n { sub(":", "", $1); print $1 }' /proc/interrupts); do
+		echo "$cpu" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+	done
+	cpu=$((cpu + 1))
+done
+echo "lancap-bridge: $WAN_IF (apartment) <-> $LAN_IF (wallpad) via $BR, no address"

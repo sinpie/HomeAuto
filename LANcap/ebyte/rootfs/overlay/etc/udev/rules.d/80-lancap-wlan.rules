@@ -1,0 +1,5 @@
+# LANcap: start Wi-Fi when the USB dongle appears, also when it is plugged in after boot.
+# Without this, wpa_supplicant@wlan0 only starts if wlan0 exists at boot ("Dependency failed" otherwise;
+# seen on the board 2026-12-05). SYSTEMD_WANTS on a device is the systemd.device(5) mechanism.
+# 20-lancap-wlan.link names the (single) Wi-Fi interface wlan0.
+ACTION=="add", SUBSYSTEM=="net", ENV{DEVTYPE}=="wlan", TAG+="systemd", ENV{SYSTEMD_WANTS}+="wpa_supplicant@wlan0.service"

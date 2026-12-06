@@ -1,0 +1,6 @@
+# br0 is created by lancap-bridge.service. networkd must not configure it (no addresses, no IPv6 link-local).
+[Match]
+Name=br0
+
+[Link]
+Unmanaged=yes

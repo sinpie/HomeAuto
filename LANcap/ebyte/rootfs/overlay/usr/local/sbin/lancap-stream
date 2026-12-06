@@ -1,0 +1,36 @@
+#!/bin/sh
+# Stream every frame on the wallpad port (both directions pass through it) as pcap to stdout.
+# Nothing is written on the board. Run from the PC over SSH (Wi-Fi):
+#   ssh -i ~/.ssh/lancap_root root@<board> lancap-stream | wireshark -k -i -
+#   ssh -i ~/.ssh/lancap_root root@<board> lancap-stream > wallpad.pcap        (save on the PC)
+# Usage: lancap-stream [-c COUNT] [-s SNAPLEN] [tcpdump filter...]   e.g. lancap-stream -s 128 not arp
+#
+# Frames to or from the board's own addresses (its Wi-Fi) are left out: when the PC that receives the
+# stream sits behind the bridge, the stream itself crosses the wire and would otherwise be captured
+# again and again. The board's wired side has no address, so no wallpad traffic is lost by this.
+# Capacity (2026-12-06, Archer TX20U on 5 GHz, ssh -c chacha20-poly1305@openssh.com): the whole wire at
+# 94 Mbit/s streamed with 0 kernel drops. The limit is the SSH process's CPU (~80% of one core), so SSH is
+# kept off the eth0 interrupt core (/etc/systemd/system/ssh.service.d/lancap-cpu.conf). With a slower
+# dongle use a filter or -s; tcpdump reports kernel drops when it exits.
+set -eu
+. "${LANCAP_CONF:-/etc/lancap/lancap.conf}"
+[ -r "${LANCAP_LOCAL_CONF:-/var/lib/lancap/local.conf}" ] && . "${LANCAP_LOCAL_CONF:-/var/lib/lancap/local.conf}"   # persistent overrides (config partition)
+count= snap=0
+while [ $# -gt 0 ]; do
+	case $1 in
+	-c) count=$2; shift 2 ;;
+	-s) snap=$2; shift 2 ;;
+	*) break ;;
+	esac
+done
+self=
+for a in $(ip -4 -o addr show scope global | awk '{ sub("/.*", "", $4); print $4 }'); do
+	self="${self:+$self or }host $a"
+done
+filter="$*"
+if [ -n "$self" ]; then
+	filter="${filter:+($filter) and }not ($self)"
+fi
+# -B: 16 MiB kernel buffer (KiB units) absorbs bursts while the Wi-Fi stalls; only held while streaming.
+# 4 MiB still dropped up to 0.26% at full wire load; 16 MiB: 0 in 3 of 3 runs (MemAvailable stays ~45 MB).
+exec tcpdump -n -i "$LAN_IF" -B 16384 -s "$snap" -U ${count:+-c "$count"} -w - ${filter:+"$filter"}

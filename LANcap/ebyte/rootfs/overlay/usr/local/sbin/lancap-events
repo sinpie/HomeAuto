@@ -1,0 +1,663 @@
+#!/usr/bin/perl
+# LANcap stage 2: watch the wallpad's traffic (receive only) and send events to the HomePanel over Wi-Fi.
+#
+# Receive side: tcpdump on LAN_IF (the wallpad port), text mode, nothing stored. The bridge has no address and
+# LANcap never uses its own address on the wired ports. The ONLY frames it ever originates there are the optional
+# elevator STATUS polls (ELEV_POLL=1, default off; user approval 2026-12-06, read-only, no calls): see "Elevator
+# status poll" below. Everything else goes over Wi-Fi (wlan0) only.
+# Discovery (2026-12-06, user request: the pad finds LANcap itself, no fixed pad address):
+#   LANcap broadcasts a UDP beacon "LANCAP|1|<tcp port>" (no secret in it) to the wlan0 subnet, port
+#   BEACON_PORT (8892), every 3 s while no pad is connected. The pad listens, then connects over TCP to the
+#   beacon's sender at <tcp port> (PANEL_PORT, 8891). One pad at a time; a new connection replaces the old one.
+# Push side: LANcap is the TCP server, the pad the client. Lines end with "\n".
+#
+# Security (user request 2026-12-06: shared key on both sides, nobody else may connect or listen):
+#   PANEL_KEY = 32 random bytes (64 hex chars) in /etc/lancap/panel.conf and in the pad's local_config.h.
+#   The key itself is never sent. Handshake (nonces = 8 random bytes, hex; MACs = HMAC-SHA256 cut to 16 bytes, hex):
+#     LANcap -> pad   HELLO|LANcap|<nL>
+#     pad -> LANcap   AUTH|<nP>|<mac("P|" nL nP)>            within 5 s, else dropped
+#     LANcap -> pad   OK|<mac("L|" nP nL)>                   (the pad checks it: it talks to the real LANcap)
+#   Nothing is sent to a connection that fails (no events, no token). Failures slow further tries down
+#   (2 s, 4 s ... 30 s) and only one unauthenticated connection is held at a time. A connected pad is replaced
+#   only by a connection that authenticates.
+#   Session keys: kenc = HMAC(key, "enc|" nL nP), kmac = HMAC(key, "mac|" nL nP). Every later line is
+#     E|<seq>|<hex ciphertext>|<hex tag>      seq = 1,2,3... (decimal; a gap, repeat or going back = drop)
+#   ciphertext = plaintext line XOR keystream, keystream block b = HMAC-SHA256(kenc, seq(4B,BE) b(4B,BE)),
+#   32 bytes per block; tag = HMAC-SHA256(kmac, "L2P|" seq(4B,BE) ciphertext) cut to 16 bytes.
+#   This hides and authenticates the lines and stops replays; it is a small scheme built from HMAC-SHA256 so both
+#   Perl (core Digest::SHA) and the pad (mbedtls) can do it. It is not TLS and does not hide that a link exists.
+#   pad -> LANcap (commands, user request 2026-12-06): C|<seq>|<hex ciphertext>|<hex tag>, seq = 1, 2, 3.. per connection,
+#     tag = HMAC-SHA256(kmac, "P2L|" seq(4B,BE) ciphertext) cut to 16 bytes, keystream block b = HMAC-SHA256(kenc,
+#     "P" seq(4B,BE) b(4B,BE)). A bad line, tag or sequence drops the link. Commands: CALL|D (down call), CALL|U (up call):
+#     see "Elevator CALL" below. LANcap answers with ELEV|0|<-1/1>|1 (accepted) or ELEVERR (refused or failed).
+#   Lines (plaintext, <= 63 bytes each; the framed line is <= 127 bytes):
+#   PING                       every 10 s, also while events are flowing (the panel drops the link after 30 s without a PING
+#                              on firmware older than 2026-12-06 evening; newer firmware counts every line)
+#   ELEV|<floor>|<dir>|<call>  floor 0 = unknown; dir -1 down / 0 stopped / 1 up; call 1 = a call was made
+#                              on the wallpad, 2 = arrived at our floor after a call (clears the call)
+#   WALLPAD|<a.b.c.d>          the wallpad's IPv4 address (learned from frames arriving on LAN_IF: its ARP
+#                              and IP packets); after each connect and whenever it changes; never guessed
+# Format agreed with the HomePanel session (2026-12-06).
+#
+# Elevator protocol seen on the wire (2026-12-06, one apartment, user confirmed against the wallpad screen):
+#   the wallpad opens a short TCP connection to the complex server, port 7020, only while its elevator screen
+#   is open (about every 9 s) or when a call is pressed; the server never sends on its own.
+#   request 13 bytes  2f 01 e0 05 12 0a 12 01 01 00 00 00 <k>   k: ff status, 01 down call, 02 up call (confirmed)
+#   status reply 15 bytes  00 00 00 00 0a 12 12 02 00 03 00 00 01 <floor> <s>
+#       floor: CONFIRMED (15 and 9 matched the screen). Basement: 0xff = B1, 0xfe = B2 (signed byte; seen in real
+#       replies, probable but NOT yet checked against where the car really was). Reported as ELEV|-1 / ELEV|-2.
+#       s: 00 / 01 / 02. 00 = stopped with no call (likely). 01/02 came with down/up calls: call direction or
+#       travel direction is NOT settled; sent as dir -1/1.
+#   call reply 13 bytes  00 00 00 00 0a 12 12 02 00 01 00 00 01
+# Our floor: HOME_FLOOR in /etc/lancap/panel.conf, else the third number of the wallpad's IPv4 address
+# (a GUESS from one apartment: its third number matched the floor; not confirmed as a rule).
+# Payloads this script does not understand are logged (journal is in RAM only) for later analysis.
+use strict;
+use warnings;
+use IO::Socket::INET;
+use IO::Select;
+use POSIX qw(WNOHANG);
+use Digest::SHA qw(hmac_sha256);
+
+$| = 1;
+my %cfg = (LAN_IF => 'eth1', WAN_IF => 'eth0', WLAN_IF => 'wlan0', PANEL_PORT => 8891, BEACON_PORT => 8892, ELEV_PORT => 7020);
+# /var/lib/lancap is the separate "config" partition (survives OTA image updates): learned.conf and local.conf live there.
+# local.conf overrides lancap.conf (e.g. ELEV_POLL=0); the key stays in panel.conf.
+for my $f ($ENV{LANCAP_CONF} || '/etc/lancap/lancap.conf', $ENV{LANCAP_LOCAL_CONF} || '/var/lib/lancap/local.conf', $ENV{LANCAP_PANEL_CONF} || '/etc/lancap/panel.conf') {
+	open(my $fh, '<', $f) or next;
+	while (<$fh>) {
+		next unless /^\s*([A-Z_]+)=("?)([^"#\s]*)\2/;
+		$cfg{$1} = $3;
+	}
+}
+die "lancap-events: PANEL_KEY (64 hex chars) must be set in /etc/lancap/panel.conf\n"
+	unless ($cfg{PANEL_KEY} // '') =~ /^[0-9a-fA-F]{64}$/;
+my $key = pack('H*', $cfg{PANEL_KEY});
+my $home = ($cfg{HOME_FLOOR} // '') =~ /^-?\d+$/ ? $cfg{HOME_FLOOR} : undef;
+my $home_src = defined $home ? 'config' : undef;
+my $port = $cfg{ELEV_PORT} + 0;
+
+sub logmsg { print STDERR "lancap-events: @_\n" }
+
+# ---- capture (receive only) ----
+my $filter = "tcp port $port and (tcp[tcpflags] & tcp-push != 0)";
+my $tpid = open(my $cap, '-|', 'tcpdump', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{LAN_IF}, $filter)
+	or die "lancap-events: tcpdump: $!\n";
+logmsg("watching $cfg{LAN_IF} ($filter); pad link: tcp $cfg{PANEL_PORT}, beacon udp $cfg{BEACON_PORT} on $cfg{WLAN_IF}");
+# Wallpad address: only frames that ARRIVE on the wallpad port (-Q in) come from the wallpad side.
+my $lpid = open(my $learn, '-|', 'tcpdump', '-l', '-n', '-Q', 'in', '-B', '128', '-i', $cfg{LAN_IF}, 'arp or ip')
+	or die "lancap-events: tcpdump (address): $!\n";
+my $wallpad;
+
+# ---- panel link ----
+my ($sock, $last_tx, $last_beacon, $last_ping) = (undef, 0, 0, 0);
+my $listen = IO::Socket::INET->new(Listen => 2, LocalPort => $cfg{PANEL_PORT}, Proto => 'tcp', ReuseAddr => 1)
+	or die "lancap-events: listen on $cfg{PANEL_PORT}: $!\n";
+$SIG{PIPE} = 'IGNORE';
+my ($kenc, $kmac, $seq) = ('', '', 0);
+my ($rxbuf, $rxseq) = ('', 0);   # pad -> LANcap frames (commands): partial line, last sequence number accepted
+my ($pend, $pend_nl, $pend_deadline, $pend_buf, $pend_peer) = (undef, '', 0, '', '');   # unauthenticated connection
+my ($fails, $block_until) = (0, 0);
+sub rnd8 { open(my $r, '<:raw', '/dev/urandom') or die "lancap-events: /dev/urandom: $!\n"; read($r, my $b, 8) == 8 or die; close $r; $b }
+sub mac16 { my ($k, $d) = @_; substr(hmac_sha256($d, $k), 0, 16) }
+sub ct_eq {   # constant-time compare
+	my ($x, $y) = @_;
+	return 0 unless length($x) == length($y);
+	my $d = 0;
+	$d |= ord(substr($x, $_, 1)) ^ ord(substr($y, $_, 1)) for 0 .. length($x) - 1;
+	return $d == 0;
+}
+sub panel_drop { my ($why) = @_; logmsg($why); close($sock) if $sock; $sock = undef }
+sub wire { my ($c, $line) = @_; defined(syswrite($c, "$line\n")) }
+sub panel_send {   # plaintext line -> framed, encrypted, authenticated
+	my ($line) = @_;
+	return 0 unless $sock;
+	my $s = ++$seq;
+	my $ct = '';
+	for (my $b = 0; $b * 32 < length $line; $b++) {
+		my $ks = hmac_sha256(pack('NN', $s, $b), $kenc);
+		my $chunk = substr($line, $b * 32, 32);
+		$ct .= $chunk ^ substr($ks, 0, length $chunk);
+	}
+	my $tag = mac16($kmac, 'L2P|' . pack('N', $s) . $ct);
+	unless (wire($sock, "E|$s|" . unpack('H*', $ct) . '|' . unpack('H*', $tag))) { panel_drop("pad write failed: $!"); return 0 }
+	$last_tx = time;
+	return 1;
+}
+sub pend_fail {
+	my ($why) = @_;
+	close($pend) if $pend; $pend = undef;
+	$fails++;
+	my $wait = $fails * 2; $wait = 30 if $wait > 30;
+	$block_until = time + $wait;
+	logmsg("pad connection refused: $why (from $pend_peer; next try accepted in ${wait}s)");
+}
+sub panel_accept {   # new TCP connection: not trusted until AUTH checks out
+	my $c = $listen->accept or return;
+	my $peer = $c->peerhost // '?';
+	if (time < $block_until || $pend) { close($c); return }   # nothing is sent to it
+	($pend, $pend_peer, $pend_buf, $pend_deadline) = ($c, $peer, '', time + 5);
+	$pend_nl = rnd8();
+	wire($pend, 'HELLO|LANcap|' . unpack('H*', $pend_nl)) or pend_fail("write failed");
+}
+sub pend_read {
+	return unless $pend;
+	if (time > $pend_deadline) { pend_fail("no AUTH within 5 s"); return }
+	return unless IO::Select->new($pend)->can_read(0);
+	my $n = sysread($pend, $pend_buf, 256, length $pend_buf);
+	if (!$n) { pend_fail("closed before AUTH"); return }
+	if (length($pend_buf) > 200) { pend_fail("AUTH line too long"); return }
+	return unless $pend_buf =~ s/^([^\n]*)\n//;
+	my $l = $1; $l =~ s/\r$//;
+	unless ($l =~ /^AUTH\|([0-9a-f]{16})\|([0-9a-f]{32})$/) { pend_fail("bad AUTH line"); return }
+	my ($np, $m) = (pack('H*', $1), pack('H*', $2));
+	unless (ct_eq($m, mac16($key, 'P|' . $pend_nl . $np))) { pend_fail("wrong key"); return }
+	# authenticated: this pad replaces the old one
+	panel_drop("pad replaced by a new authenticated connection") if $sock;
+	$sock = $pend; $pend = undef;
+	($fails, $block_until) = (0, 0);
+	$kenc = hmac_sha256('enc|' . $pend_nl . $np, $key);
+	$kmac = hmac_sha256('mac|' . $pend_nl . $np, $key);
+	$seq = 0; $last_tx = time; ($rxbuf, $rxseq) = ('', 0);
+	logmsg("pad connected from $pend_peer (authenticated)");
+	wire($sock, 'OK|' . unpack('H*', mac16($key, 'L|' . $np . $pend_nl))) or do { panel_drop("write failed"); return };
+	# PING first: the pad drops every line until its first PING (it is "offline" before that), so a WALLPAD line sent
+	# right after AUTH was lost and the address stayed blank until the wallpad address changed (found 2026-12-06).
+	panel_send("PING");
+	panel_send("WALLPAD|$wallpad") if defined $wallpad;
+}
+# Beacon: UDP broadcast on the wlan0 subnet only (source = wlan0's address, so it cannot leave by a wired port).
+sub beacon {
+	return if $sock || time - $last_beacon < 3;
+	$last_beacon = time;
+	my $ai = `ip -4 -o addr show dev $cfg{WLAN_IF} 2>/dev/null`;
+	# e.g. "5: wlan0    inet 192.168.1.20/24 metric 1024 brd 192.168.1.255 scope global ..." (metric comes before brd)
+	return unless $ai =~ /inet (\d+\.\d+\.\d+\.\d+)\/\d+ .*?brd (\d+\.\d+\.\d+\.\d+)/;
+	my ($ip, $brd) = ($1, $2);
+	my $u = IO::Socket::INET->new(Proto => 'udp', LocalAddr => $ip, PeerAddr => $brd, PeerPort => $cfg{BEACON_PORT}, Broadcast => 1)
+		or return;
+	syswrite($u, "LANCAP|1|$cfg{PANEL_PORT}\n");
+	close($u);
+}
+sub learn_line {
+	my ($l) = @_;
+	my $ip;
+	if ($l =~ /\bARP, Reply (\d+\.\d+\.\d+\.\d+) is-at/ || $l =~ /\bARP, Request who-has \S+ tell (\d+\.\d+\.\d+\.\d+)/) {
+		$ip = $1;
+	} elsif ($l =~ /\bIP (\d+\.\d+\.\d+\.\d+)(?:\.\d+)? >/) {
+		$ip = $1;
+	}
+	set_wallpad($ip) if defined $ip;
+}
+sub set_wallpad {
+	my ($ip) = @_;
+	my @o = split /\./, $ip;
+	return if $o[0] == 0 || $o[0] >= 224 || ($o[0] == 169 && $o[1] == 254) || $o[0] == 127;
+	return if defined $wallpad && $wallpad eq $ip;
+	$wallpad = $ip;
+	event("WALLPAD|$ip");
+	if (!defined $home || $home_src ne 'config') {
+		$home = $o[2]; $home_src = 'third number of the wallpad address';
+		logmsg("home floor $home (guess: $home_src)");
+	}
+}
+sub event {
+	my ($line) = @_;
+	logmsg("event $line" . ($sock ? '' : ' (no pad connected, dropped)'));
+	panel_send($line);
+}
+
+# ---- elevator decoding ----
+my $call_until = 0;   # a call was seen; arrival at our floor before this time clears it
+my ($cur_smac, $cur_dmac) = ('', '');   # Ethernet addresses of the frame being decoded (set by on_wallpad_pkt)
+# Learned from the wallpad's own status requests (nothing is guessed): addresses, next-hop MAC and the request bytes.
+my ($wp_ip, $wp_mac, $srv_ip, $hop_mac, $status_req);
+my ($last_wp_conn, $got_status) = (0, 0);
+my $last_odd;   # last status reply logged as "not a plain floor number"
+my $poll_on = ($cfg{ELEV_POLL} // 0) eq '1';
+my $poll_sec = (($cfg{ELEV_POLL_SEC} // '') =~ /^\d+$/ && $cfg{ELEV_POLL_SEC} >= 5) ? $cfg{ELEV_POLL_SEC} + 0 : 30;
+my $pbase = ($cfg{POLL_PORT_BASE} // 40000) + 0;
+my $poll_fails = 0;
+my $poll_off;   # why the poll is off until restart (set on conflicts and repeated failures)
+my $poll_next = 0;
+# Fast polling (user request 2026-12-06): while the elevator is moving, i.e. the floor/state of the last reply changed less
+# than ELEV_POLL_HOLD s ago, ask every ELEV_POLL_FAST s; after that long without a change go back to ELEV_POLL_SEC.
+my $poll_fast = (($cfg{ELEV_POLL_FAST} // '') =~ /^\d+$/ && $cfg{ELEV_POLL_FAST} >= 1) ? $cfg{ELEV_POLL_FAST} + 0 : 1;
+my $poll_hold = (($cfg{ELEV_POLL_HOLD} // '') =~ /^\d+$/ && $cfg{ELEV_POLL_HOLD} >= 1) ? $cfg{ELEV_POLL_HOLD} + 0 : 60;
+my ($last_key, $last_change) = ('', 0);
+sub poll_interval {
+	my $i = $poll_sec;
+	$i = $poll_fast if $poll_fast < $i && time - $last_change < $poll_hold;
+	return $i;
+}
+sub mac_str { join(':', unpack('(H2)6', $_[0])) }
+
+# Learned values survive a reboot (user request 2026-12-06). The wallpad's own status request refreshes them; the file
+# is written ONLY when a value changed (rare), never on every request. Root is read-only on the board, so the
+# write opens one short rw window of the config partition (remount rw -> write -> sync -> remount ro). Contains addresses: root only, never
+# committed. A loaded set is used for polling right away; the next request from the wallpad replaces it.
+my $learn_file = $cfg{LEARN_FILE} // '/var/lib/lancap/learned.conf';
+sub learned_valid {
+	my ($ip, $mac, $sip, $hop, $req) = @_;
+	return 0 unless defined $req && length($req) == 13 && ord($req) == 0x2f && ord(substr($req, 12)) == 0xff;
+	return 0 unless 2 == grep { defined && /^\d+\.\d+\.\d+\.\d+$/ } ($ip, $sip);
+	return 0 unless 2 == grep { defined && /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/ } ($mac, $hop);
+	return 1;
+}
+sub load_learned {
+	open(my $f, '<', $learn_file) or return;
+	my %v;
+	while (<$f>) { $v{$1} = $2 if /^([A-Z_]+)=([0-9a-f.:]+)\s*$/ }
+	my $req = (defined $v{REQ} && $v{REQ} =~ /^[0-9a-f]{26}$/) ? pack('H*', $v{REQ}) : undef;
+	my @s = @v{qw(WP_IP WP_MAC SRV_IP HOP_MAC)};
+	return logmsg("poll: ignoring $learn_file (not valid)") unless learned_valid(@s, $req);
+	($wp_ip, $wp_mac, $srv_ip, $hop_mac, $status_req) = (@s, $req);
+	logmsg("poll: loaded the learned status request from $learn_file");
+}
+sub save_learned {
+	my $body = sprintf("WP_IP=%s\nWP_MAC=%s\nSRV_IP=%s\nHOP_MAC=%s\nREQ=%s\n", $wp_ip, $wp_mac, $srv_ip, $hop_mac, unpack('H*', $status_req));
+	my $try = sub {
+		(my $dir = $learn_file) =~ s{/[^/]*$}{};
+		-d $dir or mkdir($dir, 0700) or return 0;
+		my $tmp = "$learn_file.tmp";
+		open(my $f, '>', $tmp) or return 0;
+		print $f $body;
+		close($f) or return 0;
+		chmod 0600, $tmp;
+		return rename($tmp, $learn_file) ? 1 : 0;
+	};
+	if ($try->()) { logmsg("learned values saved to $learn_file"); return }
+	return logmsg("could not save the learned values to $learn_file") unless ($cfg{LEARN_REMOUNT} // 1) eq '1';
+	# The config partition (mounted read-only at /var/lib/lancap) gets the rw window; older layouts have none: use the root.
+	(my $dir = $learn_file) =~ s{/[^/]*$}{};
+	my $mnt = (system('mountpoint', '-q', $dir) == 0) ? $dir : '/';
+	system('mount', '-o', 'remount,rw', $mnt) == 0 or return logmsg("could not save the learned values (remount rw of $mnt failed)");
+	my $ok = $try->();
+	system('sync');
+	system('mount', '-o', 'remount,ro', $mnt) == 0 or logmsg("WARNING: remount ro of $mnt failed, it may stay writable");
+	logmsg($ok ? "learned values saved to $learn_file" : "could not save the learned values to $learn_file");
+}
+sub learn_update {   # the wallpad sent a status request: refresh the learned set, save only when it changed
+	my @new = @_;
+	my @old = ($wp_ip, $wp_mac, $srv_ip, $hop_mac, $status_req);
+	return unless learned_valid(@new);
+	return if defined $old[4] && join('|', map { $_ // '' } @old) eq join('|', @new);
+	($wp_ip, $wp_mac, $srv_ip, $hop_mac, $status_req) = @new;
+	logmsg('poll: learned values ' . (defined $old[4] ? 'changed' : 'learned'));
+	($poll_fails, $poll_off) = (0, undef) if $poll_off && $poll_off =~ /failures in a row/;   # fresh data: try again
+	save_learned() if $poll_on;
+}
+
+sub payload {
+	my ($src, $sport, $dst, $dport, $p) = @_;
+	my @b = unpack('C*', $p);
+	my $hex = join(' ', map { sprintf '%02x', $_ } @b);
+	if ($dport == $port && @b == 13 && $b[0] == 0x2f) {   # wallpad -> server
+		$last_wp_conn = time;
+		set_wallpad($src);   # the request itself proves the wallpad's address (STATUS.md: also learned from the elevator query)
+		if ($poll_on && !$poll_off && $sport >= $pbase && $sport < $pbase + 64) {
+			$poll_off = "the wallpad itself uses source port $sport inside the poll range $pbase-" . ($pbase + 63);
+			logmsg("poll switched off: $poll_off");
+		}
+		if (!defined $home && $src =~ /^\d+\.\d+\.(\d+)\.\d+$/) {
+			$home = $1; $home_src = "third number of the wallpad address";
+			logmsg("home floor $home (guess: $home_src)");
+		}
+		my $k = $b[12];
+		if ($k == 0x01 || $k == 0x02) {
+			$call_until = time + 180;
+			$last_change = time; $poll_next = time + $poll_fast if $poll_fast < $poll_sec;   # a call made on the wallpad: watch closely too
+			event(sprintf 'ELEV|0|%d|1', $k == 0x01 ? -1 : 1);
+		} elsif ($k == 0xff) {
+			# The poll replays exactly this request (its first 12 bytes are not understood: maybe the apartment id).
+			learn_update($src, $cur_smac, $dst, $cur_dmac, $p);
+			$poll_next = time + poll_interval() if $poll_next < time + poll_interval();
+		} else {
+			logmsg("unknown request: $hex");
+		}
+	} elsif ($sport == $port && @b == 15 && $b[9] == 0x03) {   # status reply
+		$got_status = 1;
+		$poll_next = time + poll_interval();
+		my ($floor, $s) = ($b[13], $b[14]);
+		if ($floor >= 0xf7) {   # basement: signed byte, 0xff = B1, 0xfe = B2 ... (seen in real replies 2026-12-06; the match
+			$floor -= 256;       # with where the car really was is probable, not confirmed; 0xfd and below assumed the same way)
+		} elsif ($floor == 0 || $floor >= 0x60) {   # neither a floor number nor that: logged once per distinct reply
+			logmsg("status reply with unknown floor byte " . sprintf('%02x', $floor) . ": $hex") if ($last_odd // '') ne $hex;
+			$last_odd = $hex;
+			$floor = 0;   # "unknown"
+		}
+		logmsg("unknown elevator state byte: $hex") if $s > 2;
+		my $key = "$floor/$s";   # a change of floor or state starts the fast polling (the first reply is no change)
+		$last_change = time if $last_key ne '' && $key ne $last_key;
+		$last_key = $key;
+		$poll_next = time + poll_interval();   # again, now that a change may have started the fast polling
+		my $dir = $s == 1 ? -1 : $s == 2 ? 1 : 0;
+		if ($s == 0 && $call_until > time && defined $home && $floor == $home) {
+			$call_until = 0;
+			event("ELEV|$floor|0|2");
+		} else {
+			event("ELEV|$floor|$dir|0");
+		}
+	} elsif ($sport == $port && @b == 13 && $b[9] == 0x01) {   # call accepted
+	} else {
+		logmsg("unknown payload $src:$sport > $dst:$dport: $hex");
+	}
+}
+
+# ---- packet parsing (tcpdump -xx text -> frame bytes) ----
+sub parse_ip {   # IPv4/TCP packet bytes -> hash, or undef
+	my ($pk) = @_;
+	return if length($pk) < 40;
+	my ($vihl, $tot) = unpack('C x n', $pk);
+	return unless ($vihl >> 4) == 4 && unpack('C', substr($pk, 9, 1)) == 6;
+	my $ihl = ($vihl & 15) * 4;
+	$tot = length($pk) if $tot > length($pk);
+	return if $tot < $ihl + 20;
+	my ($sp, $dp, $sq, $ak, $off, $fl) = unpack('n n N N C C', substr($pk, $ihl, 14));
+	my $doff = ($off >> 4) * 4;
+	return if $doff < 20 || $tot < $ihl + $doff;
+	return { sa => join('.', unpack('C4', substr($pk, 12, 4))), da => join('.', unpack('C4', substr($pk, 16, 4))),
+		sp => $sp, dp => $dp, seq => $sq, ack => $ak, fl => $fl, p => substr($pk, $ihl + $doff, $tot - $ihl - $doff) };
+}
+sub make_stream { { buf => '', hdr => undef, hex => '', cb => $_[0] } }
+sub stream_flush {
+	my ($s) = @_;
+	return unless defined $s->{hdr} && length $s->{hex};
+	my $pk = pack('H*', $s->{hex});
+	($s->{hdr}, $s->{hex}) = (undef, '');
+	$s->{cb}->($pk);
+}
+sub stream_feed {   # tcpdump: header line, then "\t0xNNNN:  4500 0041 ..." lines
+	my ($s, $data) = @_;
+	$s->{buf} .= $data;
+	while ($s->{buf} =~ s/^([^\n]*)\n//) {
+		my $l = $1;
+		if ($l =~ /^\s+0x[0-9a-f]+:\s+(.*)$/) {
+			(my $h = $1) =~ s/\s+//g;
+			$s->{hex} .= $h;
+		} else {
+			stream_flush($s);
+			$s->{hdr} = $l;
+		}
+	}
+}
+sub on_wallpad_pkt {   # wallpad port capture: frames with an Ethernet header
+	my ($pk) = @_;
+	return if length($pk) < 54 || substr($pk, 12, 2) ne "\x08\x00";
+	my $t = parse_ip(substr($pk, 14)) or return;
+	($cur_dmac, $cur_smac) = (mac_str(substr($pk, 0, 6)), mac_str(substr($pk, 6, 6)));
+	payload($t->{sa}, $t->{sp}, $t->{da}, $t->{dp}, $t->{p}) if length $t->{p};
+}
+
+# ---- elevator status poll (user-approved 2026-12-06: READ-ONLY status query, nothing else) ----
+# Replays the wallpad's own status request to the server as the wallpad, on a raw socket of the apartment port.
+# Safety, all of it must hold before a frame leaves:
+#   - ELEV_POLL=1 and no /run/lancap-poll-off file (kill switch) and not switched off by a conflict/failures;
+#   - the wallpad's addresses, next-hop MAC and status request have been learned from its own traffic;
+#   - lancap-bridge installed the reply filter on the wallpad port (marker file + tc rule seen), so the server's
+#     answers to our source ports never reach the wallpad (it would RST them and break our connection);
+#   - a pad is connected, and the wallpad had no connection of its own in the last 5 s.
+# One short connection at a time, ELEV_POLL_SEC apart (ELEV_POLL_FAST s for ELEV_POLL_HOLD s
+# after the floor/state changed, after any reply seen on the
+# wire). 5 failures in a row switch the poll off until restart; between failures the wait doubles (max 300 s).
+my ($c_state, $c_port, $c_isn, $c_snd, $c_rcv, $c_deadline, $c_got, $c_fin, $c_finseen) = ('idle', 0, 0, 0, 0, 0, 0, 0, 0);
+# Elevator CALL (user request 2026-12-06: the pad replaces the wallpad's elevator buttons). The pad sends "CALL|D"
+# (down) or "CALL|U" (up) over the authenticated link (see "pad -> LANcap" in the header). The request is the learned
+# status request with its last byte replaced: 01 = down call, 02 = up call (both seen from the wallpad). Only if
+# ELEV_CALL=1 AND ELEV_POLL=1 (same raw socket, reply filter and learned values), never twice within 10 s, never
+# retried by itself (a lost call is reported as ELEVERR and the user presses again), and the kill switch applies.
+my ($c_kind, $c_req, $c_dir, $got_call) = ('status', '', 'D', 0);
+my $call_on = $poll_on && ($cfg{ELEV_CALL} // 0) eq '1';
+my ($call_pending, $call_wait_until, $last_call) = (undef, 0, 0);
+my ($poll_ports, $txs, $ifidx, $filter_ok, $filter_checked, $filter_warned) = (int(rand 64), undef, 0, 0, 0, 0);   # random first port: the server may still hold TIME_WAIT for the ports of a run before a restart
+sub inet_csum {
+	my ($d) = @_;
+	$d .= "\0" if length($d) % 2;
+	my $s = 0;
+	$s += $_ for unpack('n*', $d);
+	$s = ($s & 0xffff) + ($s >> 16) while $s >> 16;
+	return (~$s) & 0xffff;
+}
+sub tx_frame {   # one TCP segment from the wallpad's address to the server, out of the apartment port only
+	my ($flags, $seq, $ack, $data, $opts) = @_;
+	$data //= ''; $opts //= '';
+	unless ($txs) {
+		my $ix = do { open(my $f, '<', "/sys/class/net/$cfg{WAN_IF}/ifindex") or return 0; my $v = <$f>; chomp $v; $v };
+		socket(my $s, 17, 3, 0) or do { logmsg("poll: raw socket: $!"); return 0 };   # PF_PACKET, SOCK_RAW, send only
+		($txs, $ifidx) = ($s, $ix + 0);
+	}
+	my ($sip, $dip) = (pack('C4', split /\./, $wp_ip), pack('C4', split /\./, $srv_ip));
+	my ($smac, $dmac) = map { my $m = $_; $m =~ s/://g; pack('H*', $m) } ($wp_mac, $hop_mac);
+	my $hl = 20 + length $opts;
+	my $tcp = pack('nnNNCCnnn', $c_port, $port, $seq & 0xffffffff, $ack & 0xffffffff, ($hl / 4) << 4, $flags, 5840, 0, 0) . $opts . $data;
+	substr($tcp, 16, 2) = pack('n', inet_csum($sip . $dip . pack('CCn', 0, 6, length $tcp) . $tcp));
+	my $ip = pack('CCnnnCCn', 0x45, 0, 20 + length $tcp, int(rand 65536), 0x4000, 64, 6, 0) . $sip . $dip;
+	substr($ip, 10, 2) = pack('n', inet_csum($ip));
+	my $f = $dmac . $smac . pack('n', 0x0800) . $ip . $tcp;
+	$f .= "\0" x (60 - length $f) if length $f < 60;
+	my $sa = pack('S n i S C C a8', 17, 0x0800, $ifidx, 1, 0, 6, $dmac);
+	return defined(send($txs, $f, 0, $sa)) ? 1 : do { logmsg("poll: send: $!"); 0 };
+}
+sub poll_filter_ok {   # the reply filter must still be there
+	return 0 unless -e '/run/lancap-poll-filter';
+	return $filter_ok if time - $filter_checked < 30;
+	$filter_checked = time;
+	my $o = `tc filter show dev $cfg{LAN_IF} egress 2>/dev/null`;
+	return $filter_ok = ($o =~ /drop/ && index($o, sprintf('%04x', $port)) >= 0) ? 1 : 0;
+}
+sub call_deny {
+	my ($why) = @_;
+	$call_pending = undef;
+	logmsg("call not sent: $why");
+	event('ELEVERR');
+}
+sub poll_fail {
+	my ($why) = @_;
+	tx_frame(0x04, $c_snd, $c_rcv) if $c_state ne 'idle';
+	$c_state = 'idle';
+	if ($c_kind eq 'call') {   # a failed call never counts against the status poll and is never retried by itself
+		logmsg("call failed: $why");
+		event('ELEVERR');
+		return;
+	}
+	$poll_fails++;
+	if ($poll_fails >= 5) {
+		$poll_off = "$poll_fails failures in a row (last: $why)";
+		logmsg("poll switched off: $poll_off");
+		return;
+	}
+	my $w = $poll_sec * (2 ** $poll_fails);   # backs off from the slow interval, even while fast polling $w = 300 if $w > 300;
+	$poll_next = time + $w;
+	logmsg("poll failed: $why (failure $poll_fails, next try in ${w}s)");
+}
+sub poll_done {
+	my ($rst) = @_;
+	tx_frame(0x04, $c_snd, $c_rcv) if $rst;
+	$c_state = 'idle';
+	if ($c_kind eq 'call') {
+		return poll_fail('the reply was not "call accepted"') unless $got_call;
+		$call_until = time + 180;
+		$last_change = time; $poll_next = time + poll_interval();   # after a call: fast polling, back to the slow interval by the usual rule
+		logmsg("call accepted by the server ($c_dir)");
+		event(sprintf 'ELEV|0|%d|1', $c_dir eq 'D' ? -1 : 1);
+		return;
+	}
+	return poll_fail('the reply was not a status reply') unless $got_status;
+	$poll_fails = 0;
+	$poll_next = time + poll_interval();
+}
+sub poll_start {
+	my ($kind, $dir) = @_;
+	($c_kind, $c_dir, $got_call) = ($kind // 'status', $dir // 'D', 0);
+	$c_req = $c_kind eq 'call' ? substr($status_req, 0, 12) . chr($c_dir eq 'D' ? 0x01 : 0x02) : $status_req;
+	$c_port = $pbase + ($poll_ports++ % 64);
+	$c_isn = unpack('N', rnd8());
+	$c_snd = ($c_isn + 1) & 0xffffffff; $c_rcv = 0;
+	($c_got, $c_fin, $c_finseen, $got_status) = (0, 0, 0, 0);
+	$c_deadline = time + 3;
+	$c_state = 'syn';
+	unless (tx_frame(0x02, $c_isn, 0, '', "\x02\x04\x05\xb4")) { $c_state = 'idle'; poll_fail('send failed') }
+}
+sub poll_tick {
+	return unless $poll_on;
+	if ($poll_off) { call_deny("poll is off: $poll_off") if defined $call_pending; return }
+	if ($c_state ne 'idle') {
+		return unless time > $c_deadline;
+		return poll_done(1) if $c_got;
+		return poll_fail('timeout');
+	}
+	if (defined $call_pending) {   # a call goes before the next status query
+		my $d = $call_pending;
+		return call_deny('the server connection could not be opened in time') if time > $call_wait_until;
+		return call_deny('kill switch') if -e '/run/lancap-poll-off';
+		return call_deny('no pad connected') unless $sock;
+		return call_deny('reply filter missing') unless poll_filter_ok();
+		return if time - $last_wp_conn < 5;   # wait for the wallpad's own connection to end (up to call_wait_until)
+		$call_pending = undef;
+		$last_call = time;
+		logmsg("call: sending ($d)");
+		poll_start('call', $d);
+		return;
+	}
+	return if time < $poll_next || -e '/run/lancap-poll-off' || !$sock;
+	return unless defined $status_req && defined $wp_ip && $wp_mac =~ /:/ && $hop_mac =~ /:/;   # nothing learned yet
+	return if time - $last_wp_conn < 5;   # the wallpad's own connection may be open
+	unless (poll_filter_ok()) {
+		logmsg('poll: reply filter missing on the wallpad port, nothing is sent') unless $filter_warned++;
+		$poll_next = time + 30;
+		return;
+	}
+	$filter_warned = 0;
+	poll_start('status');
+}
+sub on_poll_pkt {   # apartment port capture: only the server's answers to our source ports
+	my ($pk) = @_;
+	return if $c_state eq 'idle' || length($pk) < 54 || substr($pk, 12, 2) ne "\x08\x00";
+	my $t = parse_ip(substr($pk, 14)) or return;
+	return unless $t->{sa} eq $srv_ip && $t->{da} eq $wp_ip && $t->{sp} == $port && $t->{dp} == $c_port;
+	my $fl = $t->{fl};
+	if ($fl & 4) { $c_state = 'idle'; return poll_fail('RST from the server') }   # no RST back to a RST
+	if ($c_state eq 'syn') {
+		return unless ($fl & 18) == 18 && $t->{ack} == (($c_isn + 1) & 0xffffffff);
+		$c_rcv = ($t->{seq} + 1) & 0xffffffff;
+		unless (tx_frame(0x18, $c_snd, $c_rcv, $c_req)) { return poll_fail('send failed') }   # ACK + request
+		$c_snd = ($c_snd + length $c_req) & 0xffffffff;
+		$c_state = 'sent';
+		return;
+	}
+	my $len = length $t->{p};
+	return if $len && $t->{seq} != $c_rcv;   # out of order or repeat: ignore
+	return unless $len || ($fl & 1);         # bare ACK: nothing to answer
+	if ($len) {
+		$c_rcv = ($c_rcv + $len) & 0xffffffff;
+		$c_got = 1;
+		if ($c_kind eq 'call') {   # "call accepted": 13 bytes, index 9 = 01 (ELEVATOR_PROTOCOL.md)
+			$got_call = (length($t->{p}) == 13 && ord(substr($t->{p}, 9, 1)) == 0x01) ? 1 : 0;
+		} else {
+			payload($srv_ip, $port, $wp_ip, $c_port, $t->{p});
+		}
+	}
+	if ($fl & 1) { $c_rcv = ($c_rcv + 1) & 0xffffffff; $c_finseen = 1 }
+	if (!$c_fin) {   # close politely: FIN + ACK
+		tx_frame(0x11, $c_snd, $c_rcv) or return poll_fail('send failed');
+		$c_snd = ($c_snd + 1) & 0xffffffff; $c_fin = 1;
+	} else {
+		tx_frame(0x10, $c_snd, $c_rcv);
+	}
+	poll_done(0) if $c_finseen && $c_got;
+}
+
+# ---- pad -> LANcap commands ----
+# Frame (one line): C|<seq>|<hex ciphertext>|<hex tag>, seq = 1, 2, 3.. per connection (a gap, repeat or going back
+# drops the link); tag = HMAC-SHA256(kmac, "P2L|" seq(4B,BE) ciphertext) cut to 16 bytes (the direction is in the
+# tag: a LANcap -> pad frame cannot be replayed back); ciphertext = plaintext XOR keystream, keystream block b =
+# HMAC-SHA256(kenc, "P" seq(4B,BE) b(4B,BE)) (9-byte input, so it never repeats a LANcap -> pad keystream block).
+# Plaintext commands (<= 63 bytes):  CALL|D  down call,  CALL|U  up call.
+sub call_request {
+	my ($d) = @_;
+	return call_deny('ELEV_CALL is off (needs ELEV_POLL=1 as well)') unless $call_on;
+	return call_deny("poll is off: $poll_off") if $poll_off;
+	return call_deny('kill switch') if -e '/run/lancap-poll-off';
+	return call_deny('the wallpad addresses and request are not learned yet (open its elevator screen once)')
+		unless defined $status_req && defined $wp_ip && ($wp_mac // '') =~ /:/ && ($hop_mac // '') =~ /:/;
+	return call_deny('reply filter missing') unless poll_filter_ok();
+	return call_deny('a call is already waiting to be sent') if defined $call_pending || $c_kind eq 'call' && $c_state ne 'idle';
+	return call_deny('too soon after the previous call (10 s)') if time - $last_call < 10;
+	$call_pending = $d;
+	$call_wait_until = time + 8;
+	logmsg("call requested by the pad ($d)");
+}
+sub pad_command {
+	my ($pt) = @_;
+	if ($pt =~ /^CALL\|([UD])$/) { call_request($1) }
+	else { logmsg('unknown command from the pad (ignored)') }
+}
+sub pad_frame {   # one line from the pad; false = the link was dropped
+	my ($l) = @_;
+	unless ($l =~ /^C\|(\d{1,9})\|((?:[0-9a-f]{2}){1,63})\|([0-9a-f]{32})$/) { panel_drop('pad sent a malformed line'); return 0 }
+	my ($s, $ct, $tag) = ($1 + 0, pack('H*', $2), pack('H*', $3));
+	unless ($s == $rxseq + 1 && ct_eq($tag, mac16($kmac, 'P2L|' . pack('N', $s) . $ct))) {
+		panel_drop('pad frame with a wrong sequence number or tag');
+		return 0;
+	}
+	$rxseq = $s;
+	my $pt = '';
+	for (my $b = 0; $b * 32 < length $ct; $b++) {
+		my $ks = hmac_sha256('P' . pack('NN', $s, $b), $kenc);
+		my $chunk = substr($ct, $b * 32, 32);
+		$pt .= $chunk ^ substr($ks, 0, length $chunk);
+	}
+	pad_command($pt);
+	return 1;
+}
+sub pad_read {
+	return unless $sock;
+	my $n = sysread($sock, $rxbuf, 512, length $rxbuf);
+	return panel_drop('pad closed the connection') unless $n;
+	while ($rxbuf =~ s/^([^\n]*)\n//) {
+		(my $l = $1) =~ s/\r$//;
+		pad_frame($l) or return;
+	}
+	panel_drop('pad line too long') if length($rxbuf) > 300;
+}
+
+load_learned() if $poll_on;
+my $wps = make_stream(\&on_wallpad_pkt);
+my ($pcap, $pps);
+if ($poll_on) {
+	my $pf = "tcp src port $port and dst portrange $pbase-" . ($pbase + 63);
+	open($pcap, '-|', 'tcpdump', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{WAN_IF}, $pf) or die "lancap-events: tcpdump (poll): $!\n";
+	$pps = make_stream(\&on_poll_pkt);
+	logmsg("elevator poll ON: every ${poll_sec}s, source ports $pbase-" . ($pbase + 63) . ", replies read on $cfg{WAN_IF}");
+}
+
+my $sel = IO::Select->new($cap, $learn, $listen, ($pcap ? $pcap : ()));
+my ($lbuf) = ('');
+while (1) {
+	beacon();
+	# every 10 s whatever else was sent (older pad firmware refreshed its link timer only on PING; with an event every 5 s
+	# a PING that waits for an idle link never came and the pad showed LANcap as missing, found 2026-12-06)
+	if ($sock && time - $last_ping >= 10) { $last_ping = time; panel_send('PING') }
+	poll_tick();
+	my $now_sel = IO::Select->new($sel->handles, ($sock ? $sock : ()));   # the pad link too: commands wake the loop at once
+	my @ready = $now_sel->can_read(1);
+	panel_accept() if grep { $_ == $listen } @ready;
+	pend_read();
+	pad_read() if $sock && IO::Select->new($sock)->can_read(0);
+	next unless @ready;
+	if (grep { $_ == $learn } @ready) {
+		sysread($learn, $lbuf, 65536, length $lbuf) or die "lancap-events: tcpdump (address) ended\n";
+		learn_line($1) while $lbuf =~ s/^([^\n]*)\n//;
+	}
+	if ($pcap && grep { $_ == $pcap } @ready) {
+		my $n = sysread($pcap, my $d, 65536);
+		die "lancap-events: tcpdump (poll) ended\n" unless $n;
+		stream_feed($pps, $d);
+		stream_flush($pps) if $pps->{buf} eq '' && !IO::Select->new($pcap)->can_read(0.02);
+	}
+	next unless grep { $_ == $cap } @ready;
+	my $n = sysread($cap, my $d, 65536);
+	die "lancap-events: tcpdump ended\n" unless $n;
+	stream_feed($wps, $d);
+	stream_flush($wps) if $wps->{buf} eq '' && !$sel->can_read(0.05);
+}

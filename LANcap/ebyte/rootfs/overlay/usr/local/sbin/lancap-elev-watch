@@ -1,0 +1,104 @@
+#!/usr/bin/perl
+# lancap-elev-watch - READ-ONLY monitor of the wallpad <-> server elevator traffic (TCP 7020). Sends nothing.
+# Run it ON THE BOARD (needs tcpdump and perl, both in the image):
+#     perl lancap-elev-watch [seconds] [interface]        default: until Ctrl-C, interface eth0
+# or on a saved capture text:   tcpdump -r x.pcap -nn -xx | perl lancap-elev-watch --stdin
+#
+# What it reports (ELEVATOR_PROTOCOL.md): requests (wallpad -> server) and replies (server -> wallpad).
+# For every reply length it keeps, per byte position, the set of values seen, and prints a line the first
+# time a position takes a NEW value. At the end it lists which positions ever changed and the floor/state
+# pairs seen (positions 13/14 of the 15-byte status reply), flagging floor bytes outside 1..60 (basement?).
+# The elevator screen of the wallpad must be open (it asks about every 9 s), or ELEV_POLL must be on.
+use strict; use warnings;
+use Time::HiRes qw(time);
+my $last_req;
+my $port = 7020;
+my $stdin = grep { $_ eq '--stdin' } @ARGV;
+my $verbose = grep { $_ eq '-v' } @ARGV;
+my ($logfile, @arg);   # --log FILE: append there instead of stdout, rotated at 1 MB
+{ my @a = @ARGV; while (@a) { my $x = shift @a; if ($x eq '--log') { $logfile = shift @a } elsif ($x ne '--stdin' && $x ne '-v') { push @arg, $x } } }
+my ($secs, $if) = ($arg[0] // 0, $arg[1] // 'eth0');
+my $fh;
+if ($stdin) { $fh = \*STDIN }
+else {
+    open($fh, '-|', 'tcpdump', '-l', '-n', '-nn', '-i', $if, '-xx', '-s', '256', "tcp port $port") or die "tcpdump: $!";
+    $SIG{ALRM} = sub { report(); exit 0 } if $secs > 0;
+    alarm $secs if $secs > 0;
+}
+$SIG{INT} = sub { report(); exit 0 };
+$| = 1;
+my $lsize;
+sub say_ {
+    my $x = shift;
+    if (!defined $logfile) { print $x; return }
+    if (($lsize //= (-s $logfile) // 0) > 1_000_000) { rename $logfile, "$logfile.1"; $lsize = 0 }
+    open(my $lf, '>>', $logfile) or return;
+    print $lf $x; close $lf; $lsize += length $x;
+}
+my (%seen, %pairs, %nreq, %nrep, %reqs);
+my ($hdr, $hex) = ('', '');
+sub flush_pkt {
+    return unless length $hex;
+    my @b = map { hex } ($hex =~ /([0-9a-f]{2})/g);
+    $hex = '';
+    return if @b < 54;
+    return unless $b[12] == 0x08 && $b[13] == 0;                  # IPv4
+    my $ihl = ($b[14] & 15) * 4; my $o = 14 + $ihl;
+    return unless $b[23] == 6 && @b > $o + 13;                     # TCP
+    my $sp = $b[$o] << 8 | $b[$o+1]; my $dp = $b[$o+2] << 8 | $b[$o+3];
+    my $doff = ($b[$o+12] >> 4) * 4;
+    my $iplen = $b[16] << 8 | $b[17];
+    my $end = 14 + $iplen; $end = @b if $end > @b;
+    my $start = $o + $doff;
+    return if $start >= $end;
+    my @p = @b[$start .. $end - 1];
+    my $dir = $dp == $port ? 'REQ' : $sp == $port ? 'REP' : return;
+    my $h = join(' ', map { sprintf '%02x', $_ } @p);
+    # LANcap's own status poll (ELEV_POLL) uses source ports POLL_PORT_BASE..+63 (40000..40063): label it SELF
+    my $peer = $dir eq 'REQ' ? $sp : $dp;
+    my $who = ($peer >= 40000 && $peer <= 40063) ? 'SELF' : 'WALLPAD';
+    my $t = sprintf '%s', scalar localtime;
+    if ($dir eq 'REQ') {
+        $nreq{scalar @p}++;
+        my $now = time; my $gap = defined $last_req ? sprintf('+%.1fs', $now - $last_req) : 'first'; $last_req = $now;
+        $reqs{$h}++;
+        say_("$t REQ($who," . scalar(@p) . ") $gap  $h\n") if $verbose || $who eq 'WALLPAD';   # LANcap's own polls only with -v
+        return;
+    }
+    my $len = scalar @p; $nrep{$len}++;
+    say_("$t REP($who,$len) $h\n") if $verbose;                    # -v: every reply, also unchanged ones
+    my $s = $seen{$len} //= [];
+    for my $i (0 .. $#p) {
+        my $v = sprintf '%02x', $p[$i];
+        unless ($s->[$i]{$v}++) {
+            my @vals = sort keys %{$s->[$i]};
+            say_("$t REP($who,$len) pos $i new value $v (now: @vals)  full: $h\n") if @vals > 1;
+        }
+    }
+    if ($len == 15) {
+        my $fl = $p[13]; my $st = $p[14]; my $k = sprintf '%02x/%02x', $fl, $st;
+        unless ($pairs{$k}++) {
+            say_("$t floor/state $k" . ($fl == 0 || ($fl > 0x3c && $fl < 0xf7) ? "  <-- not a floor (1..60) and not B1..B9 (0xff..0xf7)" : ($fl >= 0xf7 ? "  (basement B" . (256 - $fl) . ")" : '')) . "  full: $h\n");
+        }
+    }
+}
+while (<$fh>) {
+    if (/^\s*0x[0-9a-f]{4}:\s+((?:[0-9a-f]{2,4}\s*)+)/i) { (my $x = $1) =~ s/\s+//g; $hex .= $x; }
+    elsif (/^\S/) { flush_pkt(); }
+}
+flush_pkt();
+report() if $stdin;
+sub report {
+    print "\n=== summary ===\n";
+    for my $len (sort { $a <=> $b } keys %nrep) {
+        print "replies of $len bytes: $nrep{$len}\n";
+        my $s = $seen{$len}; my @ch;
+        for my $i (0 .. $#$s) {
+            my @v = sort keys %{$s->[$i]};
+            push @ch, sprintf('pos %d: %s', $i, join(',', @v)) if @v > 1;
+        }
+        print @ch ? "  positions that changed:\n    " . join("\n    ", @ch) . "\n" : "  no position changed\n";
+    }
+    print "requests: ", join(', ', map { "$_ bytes x $nreq{$_}" } sort keys %nreq), "\n";
+    print "floor/state pairs (15-byte replies): ", join(' ', map { "$_(x$pairs{$_})" } sort keys %pairs), "\n";
+}

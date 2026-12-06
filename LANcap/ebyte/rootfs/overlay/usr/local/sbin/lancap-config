@@ -1,0 +1,29 @@
+#!/bin/sh
+# Prepare the two data partitions of the SD card (layout: uboot, boot, rootfs, config, ota; OTA.md):
+#   mmcblk0p4 "config" (64 MB): persistent settings that survive an OTA image update. Mounted READ-ONLY at
+#                       /var/lib/lancap; lancap-events remounts it rw for a moment when it saves learned.conf.
+#                       local.conf there overrides /etc/lancap/lancap.conf.
+#   mmcblk0p5 "ota":    staging area for OTA images. Never mounted at boot (lancap-ota mounts it while staging).
+# Both are empty after writing the SD card: format them on first use (only when they hold no file system).
+# Never fails the boot: problems are only logged.
+CONFIG_DEV=/dev/mmcblk0p4
+OTA_DEV=/dev/mmcblk0p5
+MNT=/var/lib/lancap
+
+prep() {   # dev label
+	[ -b "$1" ] || { echo "lancap-config: $1 not present (old SD layout?)"; return 1; }
+	# NOTE: blkid exits 0 even when the partition has no file system (it still prints PARTLABEL etc.): test the output.
+	# Also format when the partition holds a stale file system of another purpose (writing the SD card leaves the old
+	# data of the partition in place: an old "ota" ext4 on p4 does not mount, it is larger than the partition).
+	if [ -z "$(blkid -p -o value -s TYPE "$1" 2>/dev/null)" ] || [ "$(blkid -p -o value -s LABEL "$1" 2>/dev/null)" != "$2" ]; then
+		echo "lancap-config: formatting $1 as ext4 \"$2\""
+		mkfs.ext4 -q -L "$2" -m 0 "$1" || { echo "lancap-config: mkfs of $1 failed"; return 1; }
+	fi
+}
+
+if prep "$CONFIG_DEV" config; then
+	mountpoint -q "$MNT" || mount -t ext4 -o ro,noatime,nosuid,nodev,noexec "$CONFIG_DEV" "$MNT" \
+		|| echo "lancap-config: mount of $CONFIG_DEV failed"
+fi
+prep "$OTA_DEV" ota
+exit 0

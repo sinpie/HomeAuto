@@ -1,0 +1,6 @@
+# Give the USB Wi-Fi dongle a fixed name so wpa_supplicant@wlan0 finds it regardless of naming policy.
+[Match]
+Type=wlan
+
+[Link]
+Name=wlan0

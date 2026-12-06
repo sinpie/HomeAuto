@@ -1,0 +1,15 @@
+[Unit]
+Description=LANcap config and OTA partitions (format on first use, mount config read-only)
+# Early, before the bridge and the event service read /var/lib/lancap (learned values, local.conf).
+DefaultDependencies=no
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+Before=lancap-bridge.service lancap-events.service sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/lancap-config
+
+[Install]
+WantedBy=sysinit.target

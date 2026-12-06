@@ -1,0 +1,6 @@
+# LANcap: Realtek USB Wi-Fi dongles with a built-in driver CD ("ZeroCD", e.g. TP-Link Archer TX20U) show up
+# as USB storage 0bda:1a2b. usb_modeswitch's standard SCSI eject (-K) makes them re-appear as the Wi-Fi device
+# (the user's TX20U: 2357:013f, driver 8852au; seen on the board). The rtl8852bu driver FAQ names usb_modeswitch
+# for this, and the
+# usb-storage "ignore" quirk as the fallback: /etc/modprobe.d/lancap-zerocd.conf sets it.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0bda", ATTR{idProduct}=="1a2b", RUN+="/usr/sbin/usb_modeswitch -K -v 0bda -p 1a2b"

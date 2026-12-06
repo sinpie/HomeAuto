@@ -1,0 +1,7 @@
+# Keep the kernel's names (eth0/eth1) for the wired ports so /etc/lancap/lancap.conf stays valid.
+# Without this, systemd may rename devicetree Ethernet ports (e.g. to end0/end1).
+[Match]
+Type=ether
+
+[Link]
+NamePolicy=kernel

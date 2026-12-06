@@ -1,0 +1,17 @@
+[Unit]
+Description=LANcap events to the HomePanel (watcher + optional read-only elevator status poll, Wi-Fi link to the pad)
+# Receive only on the wired ports (except the optional status poll, ELEV_POLL=1); the connection to the panel goes out over Wi-Fi and is retried every 5 s,
+# so no wait for the network is needed (systemd-networkd-wait-online is masked on purpose).
+After=lancap-bridge.service lancap-config.service
+ConditionPathExists=/etc/lancap/panel.conf
+
+[Service]
+Environment=LANG=C
+ExecStart=/usr/local/sbin/lancap-events
+Restart=always
+RestartSec=5
+CPUAffinity=0
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

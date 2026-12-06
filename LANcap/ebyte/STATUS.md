@@ -1,0 +1,116 @@
+# LANcap 작업 기록 (2026-12-06 기준)
+
+확인한 사실, 결정, 해결한 문제의 기록입니다. 빌드 절차는 [BUILD.md](BUILD.md), 엘리베이터 프로토콜은
+[ELEVATOR_PROTOCOL.md](ELEVATOR_PROTOCOL.md), 개요는 [README.md](README.md).
+
+## 현재 상태 (2026-12-06 밤)
+
+- 보드(ECB41, RK3506G2)는 아파트 망(eth0)과 월패드(eth1) 사이에 투명 브리지로 설치되어 동작 중.
+- 관리용 Wi-Fi(wlan0): **Archer T3U Plus**(88x2bu), 5 GHz, 링크 867 Mbit/s. 유선 두 포트는 주소 없음, ARP 꺼짐, IPv6 없음.
+- 서비스 4개 동작: `lancap-bridge`, `lancap-events`(패드 링크·이벤트·엘리베이터 조회/호출), `lancap-watch`, `lancap-elev-watch`.
+  가동 1시간 넘게 실패 유닛 없음, MemAvailable 약 50 MB, `/run` 사용 2 MB(점검 2026-12-06).
+- HomePanel이 비콘으로 찾아 인증 연결, 끊김 없이 이벤트 수신 중(패드 주소는 기록하지 않음).
+- 엘리베이터: 30초마다 상태 조회, 층·상태가 바뀌거나 호출하면 그 뒤 60초 동안 1초마다(변화 때마다 60초 다시 시작).
+  지하층 B1/B2 표시. 패드는 마지막 변화 뒤 경과 시간(`방금`/`N분 전`…)을 표시.
+- 다음 작업: 상태 브로커([BROKER.md](BROKER.md)) — 여러 패널, 캐시 응답, 동시 push, 대기 중 호출에 합치기.
+
+## Wi-Fi 동글
+
+- 사용자 장착 예정: Archer TX20U(RTL8852AU, USB 2357:013f, 처음엔 0bda:1a2b ZeroCD → `usb_modeswitch`), Archer T3U Plus(RTL8812BU, 2357:0138).
+- 둘 다 커널 밖 드라이버로 이미지에 포함: lwfinger/rtl8852au, morrownr/88x2bu-20210702(커밋은 `sdk.lock`).
+  SDK 후크 `92-lancap-rtl8852au.sh`, `93-lancap-88x2bu.sh`가 rootfs 단계 뒤에 빌드·설치.
+- 시험용 MT7601UN은 보드와 Windows PC 모두 0.5~1.6 Mbit/s: 불량품으로 판단.
+- 메모리 줄임 패치(`sdk-overlay/extmod/rtl8852au-lancap-memory.patch`):
+  펌웨어 4MiB→512KiB, PHL 링 항목 4096→512, 수신 패킷 8192→1024, TX 링 4096→512, XMITFRAME 1256→256, RECVBUFF 128→32.
+  결과: 여유 메모리 약 48MB, 속도 목표(실측 100Mbit/s 이상) 달성.
+
+## 해결한 문제
+
+| 증상 | 원인 | 조치 |
+|---|---|---|
+| 읽기 전용 루트에서 서비스 실패 | `list-unit-files \| grep -q`가 `pipefail`에서 SIGPIPE로 거짓이 되어 `systemctl disable`이 조용히 건너뛰어짐 | 무조건 `systemctl mask`(apt-daily*, dpkg-db-backup, motd-news, e2scrub_all, fstrim, systemd-rfkill) |
+| 첫 부팅 `ldconfig.service` 실패 | 리사이즈 도우미가 루트를 잠깐 rw로 바꾼 사이에 시작했다가 ro로 돌아감 | mask(캐시는 이미지 생성 때 만들어짐) |
+| `systemd-backlight@` 매 부팅 실패 | DTS에 백라이트가 있으나 화면 없음, `/var/lib` 쓰기 불가 | mask |
+| 풀 부하에서 캡처 패킷 0.26~6.8% 유실 | SSH(chacha20, 한 코어의 약 80%)가 eth0 IRQ 코어(CPU1)에 배치되어 tcpdump를 굶김 | `ssh.service.d/lancap-cpu.conf` `CPUAffinity=0 2`, `lancap-stream` 버퍼 4→16MiB. 이후 3/3회 유실 0 |
+| 비콘이 안 나가 패널이 연결 못 함 | `ip -4 -o addr` 출력의 `metric` 필드 때문에 정규식 불일치 | `/inet (...)\/\d+ .*?brd (...)/`로 수정. 실제 패널 연결 확인 |
+| 서비스 재시작 뒤 패널에 월패드 주소가 안 뜸 | 월패드 주소를 ARP 감시에서만 배웠음 | `set_wallpad($ip)`로 정리하고 월패드의 엘리베이터 질의 패킷에서도 호출 |
+
+CPU 배치: eth0 IRQ→CPU1, eth1 IRQ→CPU2, CPU0은 Wi-Fi·캡처·SSH. 검증: 2회차 부팅에서 SD 쓰기 0.
+
+## 엘리베이터 이벤트 (수신 전용)
+
+- 월패드↔아파트 서버, TCP 7020. 13바이트 요청(마지막 바이트 0xff 상태 / 0x01 하행 호출 / 0x02 상행 호출),
+  15바이트 응답(층 = 14번째 바이트, 상태 = 15번째). 자세한 필드와 확인 정도는 ELEVATOR_PROTOCOL.md.
+- 층수는 월패드 화면과 대조해 15, 9, 1층으로 확인. 호출 방향 바이트는 실제 버튼 두 번으로 확인.
+- 월패드가 화면을 열어 둔 동안 약 9초 간격으로 스스로 조회함(관측 기준, 월패드 펌웨어로 확인한 것은 아님).
+- 우리 집 층: 월패드 IP의 세 번째 숫자로 추정(사용자 확인: 15층). 추정값임을 로그에 표시.
+- 호출 표시는 180초 뒤 해제.
+
+## 패널 연동 프로토콜 (`lancap-events` ↔ HomePanel)
+
+- 발견: LANcap이 wlan0에서 UDP 브로드캐스트 `LANCAP|1|<port>`를 3초마다(연결 없을 때) 포트 8892로 전송. 패널이 보고 TCP 8891로 연결.
+- 인증·암호화: 공유 키 `PANEL_KEY`(32바이트).
+  `HELLO|LANcap|<nL>` → `AUTH|<nP>|<mac16>` → `OK|<mac16>`, 이후 `E|<seq>|<암호문>|<태그>` 프레임
+  (HMAC-SHA256 키스트림 XOR + 잘린 HMAC-SHA256 태그, 상수 시간 비교, 실패 시 지수 백오프).
+- 패널 쪽 참고 구현: `tests/fake_pad.py`(시험 키만 사용; `--bad wrongkey|noauth|replay`, `--connect HOST`).
+- 이벤트: `WALLPAD|<ip>`, `ELEV|<층>|<방향>|<호출>`. 패널에 LANcap 주소와 월패드 주소를 모두 표시.
+- 시험: 빌드 호스트 `lo`에서 정상·키 불일치·무인증 시간 초과 확인, 실제 패널로 인증·연결 확인.
+- `libdigest-sha-perl`을 `rootfs/packages.txt`에 추가(기본 이미지에는 `perl-base`만 있어 `Digest::SHA` 없음).
+
+## 설계 원칙
+
+- 유선 포트로는 아무것도 내보내지 않음: 브리지에 주소·ARP·IPv6·STP·멀티캐스트 스누핑 없음, GRO/LRO 끔.
+- 브리지 MAC은 월패드 MAC으로 바꾸지 않음(자기 MAC 앞 프레임을 로컬로 처리해 서버→월패드 전달이 멈춤).
+- 루트 읽기 전용 + 로그는 RAM(`Storage=volatile`). SD에 쓰는 것은 없음.
+- 비공개 값(`PANEL_KEY`, Wi-Fi 정보)은 `local.env`에만. 채팅·로그·커밋에 출력하지 않음.
+
+## 앞으로 확인할 것
+
+- 패드 호출 버튼 → 실제 서버 접수 → 도착까지(로그: `/run/lancap-watch/elev.log`, `journalctl -u lancap-events`).
+- 차량 입·출차 패킷(감시가 `hits.log`/`new.log`에 남김). 확인되면 이벤트와 패드 알림 추가.
+- 구현이 끝나면 감시를 수동 실행으로 전환(`WATCH=0`, `lancap_deploy.py`로 배포).
+- T3U Plus 실제 처리량, 장시간 안정성.
+
+## 엘리베이터 상태 조회 송신 (2026-12-06, 사용자 승인: 읽기 전용만)
+
+- 이유: 월패드가 엘리베이터 화면을 열지 않으면 층 정보가 선로에 오지 않아, 수신만으로는 상태를 알 수 없음.
+- 동작·안전장치·시험은 ELEVATOR_PROTOCOL.md "상태 조회(송신)" 절. 기본 꺼짐(`ELEV_POLL=0`), 커널 tc 옵션 5개와 응답 차단 필터가 있어야만 송신.
+- 학습값(월패드·서버 주소, 다음 홉 MAC, 상태 요청 13바이트)은 `/var/lib/lancap/learned.conf`에 저장(바뀔 때만, 저장하는 동안만 루트 rw). "SD에 쓰지 않는다"의 의도적 예외.
+- 패널 월패드 주소 문제: 패널은 첫 PING 전에 온 줄을 버림 → LANcap이 연결 직후 PING을 먼저 보냄. 패널은 주소가 60초 넘게 비면 재연결(`lancapRedial`).
+- 시험은 WSL 네임스페이스(`scripts/test-elev-poll-netns.sh`, 20개 통과)까지. **실제 보드·단지 서버, 읽기 전용 루트의 rw 전환 저장은 미시험.** 호출 송신은 미승인(코드 없음).
+- 교훈: 이 파일(`lancap-events`)을 두 세션이 동시에 고쳐 한 번 덮어쓰기가 생김(`set_wallpad` 호출 유실, 복구함). 같은 파일은 한 세션씩.
+
+## 엘리베이터 호출 (2026-12-06)
+- 패드 올림/내림 버튼 → `CALL|U`/`CALL|D`(암호화·인증 링크) → LANcap이 학습한 요청의 마지막 바이트만 `02`/`01`로 바꿔 서버에 보냄.
+  10초 안 재호출 거부, 자동 재시도 없음, 킬 스위치, 응답 차단 필터 필요. 접수는 응답 13바이트·인덱스 9=01로 판단, 아니면 `ELEVERR`.
+- netns 시험 18/18 통과. **실제 서버·실제 월패드 환경에서는 미검증**, 이미지·패드 펌웨어 배포 전.
+- 지하층 표기는 모름: 층 바이트가 0이거나 0x60 이상인 응답을 로그에 남김(`journalctl -u lancap-events | grep basement`).
+- 남은 일: 이미지 재빌드·SD 복사, 패드 펌웨어 업로드, 보드에서 `ELEV_CALL=1`(사용자 승인), 지하층 값 수집.
+
+## 2026-12-06 오후~밤
+
+### 무선 업데이트(OTA)와 설정 파티션
+- 이미지 전체를 Wi-Fi로 올리는 `ota/lancap_ota.py update`(LOTA 패키지, AES-256-GCM, scrypt 키) — 보드에서 여러 번 끝까지 확인.
+- 설정 파티션 p4(64 MB, `/var/lib/lancap`, 평소 읽기 전용): `learned.conf`(학습값), `local.conf`(덮어쓸 설정), `plates.conf`(차량 번호).
+  OTA 뒤에도 유지됨을 확인. `lancap-config`가 라벨이 다르면(예전 OTA 영역이 남은 경우) 포맷.
+- **스크립트·설정만 바뀌면 OTA 대신 `ota/lancap_deploy.py --host <보드>`**(SSH 복사 → 해시 확인 → 재부팅). 루트는 복사하는 동안만 rw.
+  OTA는 커널·드라이버·바이너리·패키지가 바뀔 때만(사용자 결정).
+
+### 엘리베이터
+- 지하층: 층 바이트 0xff = B1, 0xfe = B2(부호 있는 바이트). 실제 순서 1 → ff → fe → ff → 4가 관측되어 유력, 실제 위치 대조는 안 함.
+- 조회 주기: 기본 30초, 층·상태 변화·호출 접수·월패드 호출 관측 뒤 60초 동안 1초(`ELEV_POLL_FAST/HOLD`).
+  1초 조회에서 출발 포트 16개로는 서버 쪽 TIME_WAIT과 겹쳐 실패 → **64개(40000~40063)**, 응답 차단 필터 마스크 0xffc0. 부하 시험 0 실패.
+- 조회 실패 시 대기 시간이 2배씩 늘어남(최대 300초 의도). → 코드 주석에 상한 코드가 들어가 버린 버그를 브로커 작업 중 발견(수정 예정).
+
+### 패드 링크
+- 패드가 LANcap을 끊김으로 표시: 이벤트가 계속 오면 PING을 안 보내던 문제 → 이벤트와 관계없이 10초마다 PING. 패드도 모든 인증된 줄을 생존 신호로 셈.
+- LANcap 링크가 끊기면 패드는 엘리베이터·월패드 주소 표시를 모두 `-`로(패드 쪽 수정).
+
+### 감시 (읽기 전용)
+- `lancap-watch`: 모든 프레임의 종류 집계(`census.txt`), 처음 보는 종류(`new.log`), 차량 번호 검색(UTF-8/CP949/UTF-16, `hits.log`).
+- `lancap-elev-watch`: 엘리베이터 응답 바이트의 새 값(`elev.log`, 1 MB 회전). 우리 조회의 응답은 필터로 막혀 여기 안 보임.
+- 둘 다 부팅 때 자동 시작(`WATCH=1`), 기록은 `/run/lancap-watch`(RAM).
+- 지금까지 아파트 망에서 본 것: ARP, SSDP, 월패드↔서버 UDP 1719(6분마다 127/92바이트, 카운터 증가), TCP 7020. 차량 관련 패킷은 아직 없음.
+
+### Wi-Fi 동글
+- T3U Plus로 교체(88x2bu, 패치 없이 약 2.2 MB). 드라이버 정리와 다른 CPU용 빌드 스크립트: [../drivers/README.md](../drivers/README.md).

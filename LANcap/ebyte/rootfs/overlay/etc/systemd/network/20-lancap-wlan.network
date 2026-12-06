@@ -1,0 +1,7 @@
+# Management and HomePanel link: home Wi-Fi via the USB dongle, DHCP IPv4.
+[Match]
+Type=wlan
+
+[Network]
+DHCP=ipv4
+LinkLocalAddressing=no

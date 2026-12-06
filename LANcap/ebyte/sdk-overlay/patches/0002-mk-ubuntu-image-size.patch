@@ -1,0 +1,19 @@
+LANcap: the SDK sizes the Ubuntu rootfs image from apparent bytes x1.2, which is too small for a
+minimal rootfs (many small files, each a full 4K block, plus the journal): mkfs.ext4 fails with
+"Could not allocate block". Size from allocated blocks instead; resize2fs -M still shrinks the result.
+
+--- a/device/rockchip/common/scripts/mk-ubuntu.sh	2026-12-05 02:32:44.225445996 +0900
++++ b/device/rockchip/common/scripts/mk-ubuntu.sh	2026-12-05 02:32:44.273112662 +0900
+@@ -43,8 +43,10 @@
+ rm -rf "$IMAGE_DIR"
+ mkdir -p "$IMAGE_DIR"
+ 
+-SRC_SIZE=$(du -sb "$SRC_DIR" | awk '{print $1}')
+-DST_SIZE="$(( (SRC_SIZE * 12 / 10 + 1024 - 1) / 1024 / 1024 ))M"
++# LANcap: size from allocated blocks (du -B1), not apparent bytes: a small rootfs with many small
++# files needs far more than its byte count. +32M for journal/metadata; resize2fs -M shrinks it below.
++SRC_SIZE=$(du -s -B1 "$SRC_DIR" | awk '{print $1}')
++DST_SIZE="$(( (SRC_SIZE * 12 / 10 + 1024 * 1024 - 1) / 1024 / 1024 + 32 ))M"
+ 
+ RUN_NOTICE "mkfs.ext4 -d $SRC_DIR -r 1 -N 0 -m 5 -L \"\" -O ^64bit,^huge_file $EXT4_IMAGE "$DST_SIZE""
+ RUN_NOTICE "resize2fs -M $EXT4_IMAGE"

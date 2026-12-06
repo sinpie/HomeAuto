@@ -11,7 +11,8 @@ Panel features and the entities they may use (anything else is rejected):
 Serial protocol (one line each, ASCII):
   panel -> PC   CMD|E|call   CMD|O|call
   PC -> panel   PING
-                ELEV|<floor>|<dir -1/0/1>|<calling 0/1>   (floor 0 = unknown, B1 = -1)
+                 ELEV|<floor>|<dir -1/0/1>|<status 0/1/2>
+                   (floor 0 = unknown, B1 = -1; 1 = submitted, 2 = arrival sensor confirmed)
                 ELEVERR
                 OFFICE|<calling 0/1>   OFFICEERR
                 RING|<door 0..2>
@@ -60,10 +61,12 @@ def validate_config(config):
     if elevator is not None:
         _entity(elevator.get('floor'), 'sensor', 'elevator.floor')
         _entity(elevator.get('call'), CALL_DOMAINS, 'elevator.call')
-        if not elevator.get('floor') or not elevator.get('call'):
-            raise ValueError('elevator needs both floor and call entities')
+        _entity(elevator.get('arrival'), 'binary_sensor', 'elevator.arrival')
+        if not elevator.get('floor'):
+            raise ValueError('elevator.floor is required')
         home = elevator.get('home_floor')
-        if not isinstance(home, int) or home == 0 or not -9 <= home <= 199:
+        if (elevator.get('arrival') or home is not None) and (
+                type(home) is not int or home == 0 or not -9 <= home <= 199):
             raise ValueError('elevator.home_floor must be a floor number (B1 = -1)')
     doors = config.get('doors', [None, None, None])
     if len(doors) != 3:
@@ -123,6 +126,7 @@ class Gateway:
         self.opener = urllib.request.build_opener(NoRedirect)
         self.floor = 0
         self.elevator_called_at = None
+        self.elevator_seen_clear = False
         self.office_until = 0
         self.door_states = [None, None, None]
 
@@ -159,13 +163,25 @@ class Gateway:
         direction = 0
         if floor and self.floor and floor != self.floor:
             direction = 1 if floor > self.floor else -1
-        if floor:
-            self.floor = floor
+        self.floor = floor
         calling = self.elevator_called_at is not None
-        if calling and (floor == self.elevator['home_floor']
-                        or self.clock() - self.elevator_called_at > ELEVATOR_CALL_TIMEOUT):
+        if calling and self.clock() - self.elevator_called_at >= ELEVATOR_CALL_TIMEOUT:
             self.elevator_called_at = None
-            calling = False
+            self.emit(f'ELEV|{floor}|{direction}|0')
+            self.emit('ELEVERR')
+            return
+        if calling and self.elevator.get('arrival'):
+            signal = self.state(self.elevator['arrival']).get('state')
+            if signal == 'off':
+                self.elevator_seen_clear = True
+            elif signal != 'on':
+                self.elevator_seen_clear = False
+            elif self.elevator_seen_clear:
+                self.elevator_seen_clear = False
+                if floor == self.elevator['home_floor']:
+                    self.elevator_called_at = None
+                    self.emit(f'ELEV|{floor}|0|2')
+                    return
         self.emit(f'ELEV|{floor}|{direction if floor else 0}|{int(calling)}')
 
     def report_office(self):
@@ -186,9 +202,12 @@ class Gateway:
         kind = command[0]
         try:
             if kind == 'E':
-                if not self.elevator:
+                if not self.elevator or not self.elevator.get('call'):
                     raise LookupError('elevator not configured')
+                if self.elevator_called_at is not None:
+                    return  # Do not submit another call while the previous request is pending.
                 self.call(self.elevator['call'])
+                self.elevator_seen_clear = False
                 self.elevator_called_at = self.clock()
                 self.report_elevator()
             elif kind == 'O':

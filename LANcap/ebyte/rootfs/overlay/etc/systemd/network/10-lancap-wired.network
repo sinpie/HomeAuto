@@ -1,0 +1,7 @@
+# Both Ethernet ports carry wallpad <-> apartment-server traffic only.
+# networkd must not configure them (no DHCP, no addresses): LANcap brings them up and forwards frames.
+[Match]
+Type=ether
+
+[Link]
+Unmanaged=yes

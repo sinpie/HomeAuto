@@ -1,0 +1,9 @@
+## IDF Component Manager manifest
+## ESP-IDF v6.0+ removed the W5500 driver from esp_eth; it lives in the registry.
+## On v5.4/v5.5 the built-in driver is used (CONFIG_ETH_SPI_ETHERNET_W5500=y in sdkconfig.defaults).
+dependencies:
+  idf: ">=5.4"
+  espressif/w5500:
+    version: "^2.0.0"
+    rules:
+      - if: "idf_version >=6.0"

@@ -1,0 +1,16 @@
+FIRMWARE_VER:8.1
+MACHINE_MODEL:RK3506
+MACHINE_ID:007
+MANUFACTURER: RK3506
+MAGIC: 0x5041524B
+ATAG: 0x00200800
+MACHINE: 3506
+CHECK_MASK: 0x80
+PWR_HLD: 0,0,A,0,1
+TYPE: GPT
+GROW_ALIGN: 0
+# LANcap: same as parameter-lyra-sdmmc.txt, but the rootfs has a fixed size (512 MB), then a 64 MB "config" partition
+# (settings that survive OTA: learned values, local.conf) and the rest of the card as the "ota" staging partition
+# (OTA.md). Partition numbers: 1 uboot, 2 boot, 3 rootfs, 4 config, 5 ota.
+CMDLINE: mtdparts=rk29xxnand:0x00002000@0x00002000(uboot),0x00006000@0x00004000(boot),0x00100000@0x00010000(rootfs),0x00020000@0x00110000(config),-@0x00130000(ota:grow)
+uuid:rootfs=614e0000-0000-4b53-8000-1d28000054a9

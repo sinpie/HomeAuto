@@ -1,0 +1,3 @@
+# Pinned driver sources (name  url  commit)
+rtl8852au  https://github.com/lwfinger/rtl8852au.git            865ab0fa91471d595c283d2f3db323f7f15455f5
+88x2bu     https://github.com/morrownr/88x2bu-20210702.git      418d71cc00cd18b4a671f8c49ecce9b19cbfd3c9

@@ -51,17 +51,39 @@ class GatewayTests(unittest.TestCase):
         self.assertFalse(door_rang('event.a', '2026-11-15T10:00:00', 'unavailable'))
 
     def test_elevator_call_reports_calling_until_arrival(self):
-        gateway = self.gateway()
-        floors = iter(['3', '3', '12'])
-        gateway.request = Mock(side_effect=lambda path, payload=None:
-                               {} if payload is not None else {'state': next(floors)})
+        gateway = self.gateway(elevator=dict(self.config['elevator'], arrival='binary_sensor.arrived'))
+        floors = iter(['12', '12', '12'])
+        arrivals = iter(['on', 'off', 'on'])
+        def request(path, payload=None):
+            if payload is not None:
+                return {}
+            return {'state': next(arrivals if path.endswith('binary_sensor.arrived') else floors)}
+        gateway.request = Mock(side_effect=request)
         gateway.execute(('E', 'call'))
         self.assertEqual(gateway.request.call_args_list[0].args,
                          ('services/button/press', {'entity_id': 'button.elevator_call'}))
-        self.assertEqual(drain(gateway), ['ELEV|3|0|1'])
+        self.assertEqual(drain(gateway), ['ELEV|12|0|1'])  # Already at this floor is not arrival.
+        gateway.execute(('E', 'call'))
+        self.assertEqual(sum(c.args[0].startswith('services/') for c in gateway.request.call_args_list), 1)
         gateway.report_elevator()
         gateway.report_elevator()
-        self.assertEqual(drain(gateway), ['ELEV|3|0|1', 'ELEV|12|1|0'])
+        self.assertEqual(drain(gateway), ['ELEV|12|0|1', 'ELEV|12|0|2'])
+
+    def test_elevator_timeout_is_not_arrival(self):
+        gateway = self.gateway()
+        gateway.request = Mock(return_value={'state': '12'})
+        gateway.execute(('E', 'call'))
+        self.now[0] += 180
+        gateway.report_elevator()
+        self.assertEqual(drain(gateway), ['ELEV|12|0|1', 'ELEV|12|0|0', 'ELEVERR'])
+
+    def test_status_only_elevator_has_no_call_target(self):
+        gateway = self.gateway(elevator={'floor': 'sensor.elevator_floor'})
+        gateway.request = Mock(return_value={'state': 'B2'})
+        gateway.report_elevator()
+        gateway.execute(('E', 'call'))
+        gateway.request.assert_called_once_with('states/sensor.elevator_floor')
+        self.assertEqual(drain(gateway), ['ELEV|-2|0|0', 'ELEVERR'])
 
     def test_failures_never_report_success(self):
         gateway = self.gateway()

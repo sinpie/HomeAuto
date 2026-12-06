@@ -1,0 +1,34 @@
+# Pinned sources for the ECB41-PGE1N2-N minimal Ubuntu port (read by scripts/fetch-sdk.sh and scripts/make-rootfs.sh).
+# The SDK is a community repository (markbirss, not EBYTE/Rockchip official, "non commercial use" per its README).
+# Only its kernel/U-Boot/board files are used; its prebuilt Ubuntu tarball is NOT used.
+SDK_URL=https://github.com/markbirss/rk3506-ubuntu.git
+SDK_BRANCH=e-byte
+SDK_COMMIT=3a2e0ddf511bbcd3f2afc1ff6cb015f302248020
+
+# Official Ubuntu Base (cdimage.ubuntu.com). SHA256 from the official SHA256SUMS file, checked 2026-11-17.
+UBUNTU_BASE_URL=https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-armhf.tar.gz
+# MT7601U Wi-Fi firmware from the official linux-firmware repository (git.kernel.org), pinned 2026-12-05.
+FW_MT7601U_URL=https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mediatek/mt7601u.bin?id=12872b0a1ee5bca4127e921ec1a39d585561f347
+FW_MT7601U_SHA256=4511b1d840e22aea2bf5fdca419c91c0d94cbfb291b9ac4f8be6d9100d1a7046
+# Other mt76 USB dongles (MT7610U, MT7612U, MT7921AU), same linux-firmware commit, checked 2026-12-06.
+# Format: <path in linux-firmware> <sha256>. File names are the ones the SDK kernel 6.1.99 drivers request.
+FW_LINUX_FIRMWARE_ID=12872b0a1ee5bca4127e921ec1a39d585561f347
+FW_MT76_FILES="
+mediatek/mt7610u.bin 5a4268e9021bb587426ba624b425f1e660bfc82cd63b36ad3ce6fb9ce6751760
+mediatek/mt7662.bin f7e52492f58088cae50e51a54cca68e4abc5b74f7d0b6b731dbb4c04465a94b6
+mediatek/mt7662_rom_patch.bin 6f0e871268f6e4d99196d90d89bcc09fe493d010366260a2cfcaa5dd66095f8c
+mediatek/WIFI_RAM_CODE_MT7961_1.bin b94217a951518a9c14095765f367bc5dd7698f2dc033941d6f18fc2ebd6a2ab9
+mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin a276c06c2b772adb50b86639d33c82824ff4c21d617feb78caea74c040b873f6
+"
+
+# Out-of-tree Realtek USB Wi-Fi drivers (kernel 6.1 has no in-tree USB driver for these chips). Community
+# repositories, pinned 2026-12-06. Built by sdk-overlay/device/rockchip/common/post-hooks/9x-lancap-*.sh.
+# Archer TX20U (the user's unit switches from CD mode 0bda:1a2b to 2357:013f = RTL8852AU). LANcap memory patch:
+# sdk-overlay/extmod/rtl8852au-lancap-memory.patch (tested on the board).
+RTL8852AU_URL=https://github.com/lwfinger/rtl8852au.git
+RTL8852AU_COMMIT=865ab0fa91471d595c283d2f3db323f7f15455f5
+# Archer T3U Plus (RTL8812BU, 2357:0138). Builds for 6.1 (~2 MB module); not yet run on the board.
+RTL88X2BU_URL=https://github.com/morrownr/88x2bu-20210702.git
+RTL88X2BU_COMMIT=418d71cc00cd18b4a671f8c49ecce9b19cbfd3c9
+
+UBUNTU_BASE_SHA256=4fcee4d278f1c5232e085a021a85e4c6cef3853557a88d98ff380b5e5d5841bb
