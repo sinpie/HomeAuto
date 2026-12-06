@@ -1,0 +1,243 @@
+package com.homepanel.tab.link
+
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.security.SecureRandom
+import java.util.concurrent.ArrayBlockingQueue
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+// LANcap event link (port of the lancap part of HomePanel/wallpad_link.cpp).
+// Protocol (canonical: LANcap/ebyte/rootfs/overlay/usr/local/sbin/lancap-events, top comment):
+//   LANcap broadcasts "LANCAP|1|<tcp port>" on UDP <beacon port>; the panel connects to the sender.
+//   LANcap: HELLO|LANcap|<nL>; panel: AUTH|<nP>|<mac("P|" nL nP)>; LANcap: OK|<mac("L|" nP nL)>, checked here.
+//   Then every line is E|<seq>|<ciphertext hex>|<tag hex>: seq 1,2,3.., tag = HMAC(kmac, "L2P|" seq ciphertext)
+//   checked before anything else, plaintext = ciphertext XOR HMAC(kenc, seq block) blocks.
+//   kenc/kmac = HMAC(key, "enc|"/"mac|" nL nP). MACs are HMAC-SHA256 cut to 16 bytes; nonces 8 random bytes; hex
+//   lowercase. After AUTH the panel sends only commands: C|<seq>|<ciphertext hex>|<tag hex>, seq per connection,
+//   tag = HMAC(kmac, "P2L|" seq ciphertext), keystream block = HMAC(kenc, "P" seq block). Commands: CALL|D / CALL|U.
+//   A command is sent only on a live, authenticated link and dropped at once if the link breaks: never later.
+
+data class LancapStatus(val enabled: Boolean = false, val connected: Boolean = false, val peer: String = "",
+                        val lines: Long = 0, val rejected: Long = 0, val lastAt: Long = 0)
+
+class LancapLink(private val net: NetworkInfo) {
+    companion object {
+        const val LINE = 64           // plaintext event line, <= 63 bytes
+        const val FRAME = 128         // framed line, <= 127 bytes
+        const val STEP_MS = 5000L     // HELLO and OK must each arrive within this
+        const val SILENT_MS = 30000L  // LANcap pings every 10 s: drop after 30 s without a frame
+        const val RETRY_MS = 5000L    // after a failed or dropped connection
+
+        fun lancapEvent(s: String) = s == "PING" || s == "ELEVERR" || s == "OFFICEERR" ||
+            s.startsWith("ELEV|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") ||
+            s.startsWith("SET|")   // shared settings relayed by LANcap from another panel
+
+        fun hmac(key: ByteArray, data: ByteArray): ByteArray =
+            Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(key, "HmacSHA256")); doFinal(data) }
+        fun toHex(b: ByteArray, n: Int = b.size) = buildString { for (i in 0 until n) append("%02x".format(b[i].toInt() and 0xFF)) }
+        fun fromHex(s: String): ByteArray? {
+            if (s.length % 2 != 0) return null
+            val out = ByteArray(s.length / 2)
+            for (i in out.indices) {
+                val hi = Character.digit(s[2 * i], 16); val lo = Character.digit(s[2 * i + 1], 16)
+                if (hi < 0 || lo < 0) return null
+                out[i] = ((hi shl 4) or lo).toByte()
+            }
+            return out
+        }
+        fun sameBytes(a: ByteArray, b: ByteArray, n: Int): Boolean {   // constant time
+            var d = 0
+            for (i in 0 until n) d = d or (a[i].toInt() xor b[i].toInt())
+            return d == 0
+        }
+        fun be(v: Long) = byteArrayOf((v shr 24).toByte(), (v shr 16).toByte(), (v shr 8).toByte(), v.toByte())
+
+        /** E|<seq>|<ct>|<tag> -> plaintext, null: wrong seq, bad tag, malformed or not printable. */
+        fun openFrame(line: String, seq: Long, kenc: ByteArray, kmac: ByteArray): String? {
+            if (!line.startsWith("E|")) return null
+            val bar1 = line.indexOf('|', 2)
+            if (bar1 <= 2) return null
+            val s = line.substring(2, bar1).toLongOrNull() ?: return null
+            if (!line.substring(2, bar1).all { it.isDigit() } || s != seq) return null
+            val bar2 = line.indexOf('|', bar1 + 1)
+            if (bar2 < 0 || line.length - bar2 - 1 != 32) return null
+            val ctHex = line.substring(bar1 + 1, bar2)
+            val n = ctHex.length / 2
+            if (ctHex.length % 2 != 0 || n == 0 || n >= LINE) return null
+            val ct = fromHex(ctHex) ?: return null
+            val tag = fromHex(line.substring(bar2 + 1)) ?: return null
+            val mac = hmac(kmac, "L2P|".toByteArray() + be(seq) + ct)
+            if (!sameBytes(mac, tag, 16)) return null   // checked before decrypting
+            val out = CharArray(n)
+            var b = 0
+            while (b * 32 < n) {
+                val ks = hmac(kenc, be(seq) + be(b.toLong()))
+                for (i in b * 32 until minOf(n, b * 32 + 32)) out[i] = ((ct[i].toInt() xor ks[i - b * 32].toInt()) and 0xFF).toChar()
+                b++
+            }
+            if (out.any { it.code < 0x20 || it.code > 0x7e }) return null
+            return String(out)
+        }
+        /** One pad -> LANcap command frame (without the newline). */
+        fun commandFrame(text: String, seq: Long, kenc: ByteArray, kmac: ByteArray): String {
+            val t = text.toByteArray()
+            val ct = ByteArray(t.size)
+            var b = 0
+            while (b * 32 < t.size) {
+                val ks = hmac(kenc, byteArrayOf('P'.code.toByte()) + be(seq) + be(b.toLong()))
+                for (i in b * 32 until minOf(t.size, b * 32 + 32)) ct[i] = (t[i].toInt() xor ks[i - b * 32].toInt()).toByte()
+                b++
+            }
+            val mac = hmac(kmac, "P2L|".toByteArray() + be(seq) + ct)
+            return "C|$seq|${toHex(ct)}|${toHex(mac, 16)}"
+        }
+    }
+
+    private val lock = Object()
+    private var status = LancapStatus()
+    private var key: ByteArray? = null
+    private var beaconPort = 8892
+    @Volatile private var redialFlag = false
+    @Volatile private var configGen = 0
+    private val events = ArrayBlockingQueue<String>(16)
+    private val commands = ArrayBlockingQueue<String>(2)   // UI -> link, small and flushed on every connect
+    private var thread: Thread? = null
+    private val random = SecureRandom()
+
+    /** keyHex: 64 hex characters (same value as LANcap's PANEL_KEY), else the link is off. */
+    fun begin(beaconPort: Int, keyHex: String) {
+        val k = keyHex.trim().let { if (it.length == 64) fromHex(it) else null }
+        synchronized(lock) {
+            key = k; this.beaconPort = beaconPort; configGen++
+            status = status.copy(enabled = k != null && beaconPort in 1..65535)
+        }
+        if (thread == null) thread = Thread({ task() }, "lancap").apply { isDaemon = true; start() }
+    }
+    fun status(): LancapStatus = synchronized(lock) { status }
+    fun pop(): String? = events.poll()
+    fun redial() { redialFlag = true }
+    /** Queue one command for the live link; false when not connected or the queue is full. */
+    fun send(text: String): Boolean {
+        if (text.isEmpty() || text.length >= LINE) return false
+        if (!synchronized(lock) { status.connected }) return false
+        return commands.offer(text)
+    }
+
+    private fun set(connected: Boolean, peer: String) = synchronized(lock) { status = status.copy(connected = connected, peer = peer) }
+    private fun count(accepted: Boolean) = synchronized(lock) {
+        status = if (accepted) status.copy(lines = status.lines + 1, lastAt = nowMs()) else status.copy(rejected = status.rejected + 1)
+    }
+
+    private class Session(val socket: Socket, val input: InputStream, val output: OutputStream, var txSeq: Long = 0,
+                          var kenc: ByteArray = ByteArray(0), var kmac: ByteArray = ByteArray(0), var authed: Boolean = false)
+
+    private fun pump(s: Session) {
+        if (!s.authed) return
+        val cmd = commands.poll() ?: return
+        val frame = commandFrame(cmd, ++s.txSeq, s.kenc, s.kmac) + "\n"
+        s.output.write(frame.toByteArray()); s.output.flush()
+    }
+    // One line (without \r\n) within timeoutMs. null: timeout, closed, or longer than cap-1.
+    private fun readLine(s: Session, cap: Int, timeoutMs: Long): String? {
+        val sb = StringBuilder()
+        val start = nowMs()
+        while (nowMs() - start < timeoutMs) {
+            val ch = try { s.input.read() } catch (_: SocketTimeoutException) { -2 }
+            if (ch == -1) return null
+            if (ch == -2) { pump(s); continue }
+            if (ch == '\r'.code) continue
+            if (ch == '\n'.code) return sb.toString()
+            if (sb.length >= cap - 1) return null
+            sb.append(ch.toChar())
+        }
+        return null
+    }
+    private fun handshake(s: Session, key: ByteArray): Boolean {
+        val hello = readLine(s, FRAME, STEP_MS) ?: return false
+        if (!hello.startsWith("HELLO|LANcap|") || hello.length != 13 + 16) return false
+        val nl = fromHex(hello.substring(13)) ?: return false
+        val np = ByteArray(8).also { random.nextBytes(it) }
+        val mac = hmac(key, "P|".toByteArray() + nl + np)
+        s.output.write("AUTH|${toHex(np)}|${toHex(mac, 16)}\n".toByteArray()); s.output.flush()
+        val ok = readLine(s, FRAME, STEP_MS) ?: return false
+        if (!ok.startsWith("OK|") || ok.length != 3 + 32) return false
+        val got = fromHex(ok.substring(3)) ?: return false
+        val expect = hmac(key, "L|".toByteArray() + np + nl)
+        if (!sameBytes(expect, got, 16)) return false   // not the LANcap that holds our key
+        s.kenc = hmac(key, "enc|".toByteArray() + nl + np)
+        s.kmac = hmac(key, "mac|".toByteArray() + nl + np)
+        return true
+    }
+
+    private fun task() {
+        var udp: DatagramSocket? = null
+        var udpPort = 0
+        var lastTry = 0L; var tried = false
+        val packet = DatagramPacket(ByteArray(64), 64)
+        while (true) {
+            try {
+                val k = synchronized(lock) { key }
+                if (k == null || !net.up() || net.localIp() == null) {
+                    udp?.close(); udp = null
+                    Thread.sleep(500); continue
+                }
+                if (udp == null || udpPort != beaconPort) {
+                    udp?.close()
+                    udp = try {
+                        DatagramSocket(null).apply { reuseAddress = true; broadcast = true; soTimeout = 500; bind(InetSocketAddress(beaconPort)) }
+                    } catch (_: Exception) { null }
+                    udpPort = beaconPort
+                    if (udp == null) { Thread.sleep(1000); continue }
+                }
+                packet.length = 64
+                try { udp.receive(packet) } catch (_: SocketTimeoutException) { continue }
+                val beacon = String(packet.data, 0, packet.length, Charsets.US_ASCII).trimEnd('\r', '\n')
+                val from: InetAddress = packet.address
+                val m = Regex("""LANCAP\|1\|(\d{1,5})""").matchEntire(beacon) ?: continue
+                val port = m.groupValues[1].toInt()
+                if (port !in 1..65535) continue
+                if (tried && nowMs() - lastTry < RETRY_MS) continue   // slow down after a failure or drop
+                tried = true; lastTry = nowMs()
+                val sock = Socket()
+                try { sock.connect(InetSocketAddress(from, port), 3000) } catch (_: Exception) { sock.close(); continue }
+                sock.tcpNoDelay = true; sock.soTimeout = 10
+                val s = Session(sock, sock.getInputStream(), sock.getOutputStream())
+                val gen = configGen
+                try {
+                    if (!handshake(s, k)) { count(false); continue }
+                    // Empty the command queue before "connected" is published: nothing queued earlier may go out
+                    // in this session, and a send() accepted from now on is not wiped.
+                    redialFlag = false
+                    commands.clear()
+                    s.authed = true
+                    set(true, from.hostAddress ?: "")
+                    var seq = 1L
+                    while (net.up() && !redialFlag && gen == configGen) {   // redial is noticed at the next line (PING every 10 s)
+                        val line = readLine(s, FRAME, SILENT_MS) ?: break
+                        val text = openFrame(line, seq, s.kenc, s.kmac)
+                        if (text == null) { count(false); break }   // gap, replay, forgery
+                        ++seq
+                        if (!lancapEvent(text)) { count(false); continue }
+                        count(events.offer(text))
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    set(false, "")      // first: send() refuses from here on
+                    s.authed = false
+                    commands.clear()    // a command that never got out is dropped, not sent later
+                    try { sock.close() } catch (_: Exception) {}
+                    s.kenc.fill(0); s.kmac.fill(0)
+                    lastTry = nowMs()
+                }
+            } catch (e: InterruptedException) { return }
+            catch (e: Exception) { try { Thread.sleep(1000) } catch (_: InterruptedException) { return } }
+        }
+    }
+}

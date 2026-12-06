@@ -1,6 +1,6 @@
 # HomePanel — GUITION JC1060P470C_I_W_Y
 
-문서: [프로젝트 기억(MEMORY.md)](MEMORY.md) · [아키텍처](docs/ARCHITECTURE.md) · [구현 가이드(처음부터 만들기)](docs/IMPLEMENTATION.md) · [RS485 프로토콜](docs/RS485_PROTOCOL.md) · [작업 지침(AGENTS.md)](AGENTS.md) · [LANcap(이더넷 탭)](LANcap/README.md)
+문서: [프로젝트 기억(MEMORY.md)](MEMORY.md) · [아키텍처](docs/ARCHITECTURE.md) · [구현 가이드(처음부터 만들기)](docs/IMPLEMENTATION.md) · [RS485 프로토콜](docs/RS485_PROTOCOL.md) · [작업 지침(AGENTS.md)](AGENTS.md) · [LANcap(이더넷 탭)](LANcap/README.md) · [안드로이드 탭 앱](android/README.md)
 
 7인치 ESP32-P4 보드용 한글 월패드 보조 패널 앱입니다. 보드 제조사가 제공하는
 `JC1060P470C_I_W_Y.zip`의 New/Old Panel Arduino 예제를 기준으로 합니다.
@@ -17,7 +17,15 @@
   연결될 때까지 다시 시도합니다(첫 재시도 약 6초 후, 이후 20초 간격).
 - **빌드 시간:** 파일 하나를 고친 증분 빌드 약 1.7분, 화면 자원이 그대로면 업로드 약 17초(이 PC 기준).
   전체 재빌드는 약 13분입니다. 아래 "빌드 시간 줄이기" 참고.
-- Python 검사 16개(`tools/test_bridge.py`, `tools/test_identify.py`, `tools/test_rs485.py`)가 통과했습니다.
+- Python 검사 17개(`tools/test_*.py`)와 안드로이드 앱 단위 시험 22개가 통과했습니다.
+
+## 안드로이드 탭 앱
+
+같은 화면·기능을 안드로이드 태블릿에서 실행하는 앱(Kotlin + Compose)이 [android/](android/README.md)에 있습니다.
+P4와 같은 EW11·LANcap에 접속하고 같은 승인 범위의 명령만 보냅니다. 설정은 `tools/android_panel.py config`로
+`local_config.h`에서 넣고(APK에 비공개 값 없음), 확인은 `adb forward`로 연결한 디버그 포트(127.0.0.1:8890 전용)로 합니다.
+마지막 터치 1분 뒤 어두워지고(첫 터치는 깨우기만, 같은 자리 재터치는 고스트로 무시), 날씨 위치는 LANcap으로 다른 패널과
+공유하도록 보냅니다(브로커·P4 쪽은 아직 미구현).
 
 ## 월패드 RS485 연동 (삼성SDS EZON 계열)
 

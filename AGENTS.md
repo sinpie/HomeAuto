@@ -60,5 +60,10 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 | `tools/assets_pack.py`, `make_font.py`, `make_assets.py`, `make_moon.py` | 화면 자원 생성 (달 지도 미리보기: `tools/preview/moon_map.png`) |
 | `tools/upload_p4.py` | 업로드(자원 포함) |
 | `tools/ha_bridge.py` | 선택: Home Assistant ↔ 패널 USB 브리지(엘리베이터·관리실·방문 호출) |
+| `tools/android_panel.py` | 안드로이드 탭 앱: 설정 넣기(`config`), 디버그 명령(`cmd`), 캡처, 터치 (adb forward 127.0.0.1:8890) |
+| `tools/make_android_assets.py` | 탭 앱 화면 자원(아이콘 PNG·달 지도·배경) |
 
 테스트: `py -3 -m unittest discover -s tools -p "test_*.py"`
+
+안드로이드 탭 앱(`android/`, [android/README.md](android/README.md)): `gradlew assembleDebug testDebugUnitTest`.
+버스 송신은 `link/WallpadLink.kt`의 빌더로만(P4와 같은 승인 범위). 비공개 값은 APK에 넣지 말고 `android_panel.py config`로.

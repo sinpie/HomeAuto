@@ -1,0 +1,111 @@
+# HomePanel 안드로이드 탭 앱
+
+P4 패널(`HomePanel/`)과 같은 화면·기능을 안드로이드 태블릿에서 실행하는 앱입니다. Kotlin + Jetpack Compose.
+P4와 같은 EW11(월패드 RS485 버스)·LANcap에 접속하고, 같은 승인 범위의 명령만 보냅니다.
+
+- 확인한 기기: Galaxy Tab A7 (SM-T500, Android 10, 2000×1200). 최소 Android 10(API 29).
+- 가로·세로 모두 지원(기기 회전을 따름). 화면은 P4 설계 좌표(가로 1024×600, 세로 600×1024)로 그리고 화면 크기에 맞춰
+  확대합니다(비율이 다르면 가운데 정렬). 그래서 글자·카드 배치가 P4와 같습니다.
+
+## 빌드·설치
+
+Android Studio(JDK 동봉)와 Android SDK가 필요합니다. `android/local.properties`에 `sdk.dir=...`(git 제외).
+
+```powershell
+cd android
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+.\gradlew.bat assembleDebug testDebugUnitTest
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+adb shell am start -n com.homepanel.tab/.MainActivity
+```
+
+## 설정 넣기 (비공개 값은 APK에 없음)
+
+EW11 주소·LANcap 키·날씨 위치는 PC의 `HomePanel/local_config.h`(git 제외)에서 읽어 탭의 앱 전용 저장소로 보냅니다.
+
+```powershell
+py -3 tools\android_panel.py config
+```
+
+값 자체는 화면에 출력하지 않습니다(`CONFIG|show`도 EW11은 `set`/`none`으로만).
+
+## 화면 밝기 규칙 (사용자 요구 2026-12-07)
+
+- 화면은 **항상 켜져 있음**: 밝게 ↔ 어둡게만 바뀜.
+- **마지막 터치 1분 뒤 어두워짐**: 창 밝기를 백라이트 최소(`dim` 0 = 최소, 0.0이 아닌 0.004 — 일부 기기는 0에서 꺼짐)로,
+  화면 위에 88% 검은 막을 덮음(OLED 번인 방지).
+- **어두운 상태의 첫 터치는 깨우기만** 하고 아무 동작도 하지 않음.
+- **고스트 터치**: 깨운 뒤 3초 안에 깨운 자리 40 설계px 안을 다시 누르면 무시(카운터 `ghosts`). 다른 자리는 바로 동작.
+- 방문 호출이 오면 100% 밝기로 깨움.
+- 밝기(설정 화면)는 기기마다 따로(공유 안 함).
+
+## 설정 공유 (다른 탭·P4와 실시간 동기)
+
+기기 고유 설정(밝기 등)을 뺀 모든 설정을 LANcap 연결로 주고받습니다. 지금 공유하는 설정은 **날씨 위치** 하나입니다.
+
+- 이 기기에서 바꾸면 `SET|loc|<lat>|<lon>`을 LANcap 세션(암호화·인증)으로 보냄. 연결이 없으면 보관했다가 연결되면 보냄.
+- 받은 `SET|` 줄은 적용만 하고 다시 보내지 않음(메아리 방지).
+- **아직 반쪽**: LANcap 브로커(`lancap-events`)는 `SET`을 모르는 명령으로 기록하고 무시하며(연결은 유지), P4 펌웨어도
+  `SET`을 보내거나 받지 않습니다. 브로커가 최신 값을 저장·다른 패널에 전달·접속 시 전송하도록 고치고, P4가 같은 줄을
+  쓰게 해야 실제로 동기화됩니다.
+
+## 디버그 포트 (P4의 USB 시리얼 대신)
+
+앱은 **127.0.0.1:8890에서만** 듣습니다(네트워크에서는 접속 불가). PC에서 `adb forward`로 연결합니다.
+
+```powershell
+py -3 tools\android_panel.py cmd NET DEV STATE
+py -3 tools\android_panel.py tap 512 300
+py -3 tools\android_panel.py shot shot.png
+```
+
+| 명령 | 응답 |
+|---|---|
+| `NET` / `DEV` / `ASSETS` | P4와 같은 형식 |
+| `PERF` | 그리기 시간(마지막·최대)·프레임 수·힙 |
+| `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts` |
+| `PAGE|HOME` 등 | 페이지 이동 |
+| `TAP|x|y` | 설계 좌표 터치(손가락과 같이 깨우기·고스트 규칙을 거침), `TAP|done`/`TAP|ignored` |
+| `PAN|dx|dy` | 지도 끌기 |
+| `CONFIG|ew11|host|port`, `CONFIG|lancap|<64hex>|port`, `CONFIG|place|이름|lat|lon`, `CONFIG|dim|<0..100>`, `CONFIG|show` | 설정 |
+| `PING`, `ELEV|…`, `RING|…`, `OFFICE|…` | `tools/ha_bridge.py`와 같은 브리지 줄 |
+| `SHOT` | 대신 `adb exec-out screencap -p` |
+
+## 구조 (`app/src/main/java/com/homepanel/tab/`)
+
+| 파일 | 내용 (P4 대응) |
+|---|---|
+| `core/PanelController.kt` | 화면 상태·동작·밝기 규칙·디버그 명령 (`app.cpp`) |
+| `link/WallpadLink.kt` | EW11 버스 수신·명령 빌더·대기열·응답 확인 (`wallpad_link.cpp`). 버스 송신은 이 파일에만 |
+| `link/LancapLink.kt` | LANcap 비콘·HMAC 인증·암호화 줄 (`wallpad_link.cpp`의 lancap) |
+| `weather/Weather.kt`, `weather/MapTiles.kt` | Open-Meteo·IP 위치·지명 검색, Esri 지도 타일 (`weather.cpp`, `geo_map.cpp`) |
+| `astro/` | 해·달·행성·식 계산 (`astro.cpp`) |
+| `ui/Painter.kt`, `ui/Screens.kt`, `ui/MapView.kt`, `ui/MoonRender.kt` | 그리기 (`gfx.cpp`, 화면 함수들) |
+| `ui/PanelScreen.kt` | Compose 캔버스·터치(탭은 손을 뗄 때, 끌기·두 손가락 확대) |
+| `DebugServer.kt`, `MainActivity.kt` | 디버그 포트, 창(화면 켜짐·막대 숨김·밝기)·WiFi 잠금 |
+
+- 화면 자원(아이콘 128px 흰색 알파 PNG, 달 지도 `moon.bin`, 배경)은 `py -3 tools\make_android_assets.py`로 P4와 같은
+  그리기 코드에서 만듭니다.
+- 스레드: 버스·LANcap·날씨·지도는 각자 스레드, 화면은 메인 스레드에서 250ms마다 스냅샷을 읽고 바뀌었을 때만 다시 그림.
+- WiFi: 멀티캐스트 잠금(LANcap 비콘이 UDP 방송), `WIFI_MODE_FULL_LOW_LATENCY` 잠금(아래 "명령 확인").
+
+## 명령 확인 (탭 WiFi 지연)
+
+탭의 WiFi 왕복이 30~100ms라 장치 응답이 다른 월패드 조회 **뒤에** 도착하는 경우가 많았습니다(실측 2026-12-07:
+설정 온도 23→24가 5번째 시도에 완료, 24→23은 실패로 표시됐지만 실제로는 바뀜). 그래서:
+
+- 응답 종류가 명령에만 나오는 것은 늦게 와도 인정: 설정 온도(`B0 7F` + 우리 그룹·값), 난방 켜기/끄기(`B0 7D` + 그룹·값),
+  가스 잠그기(`B0 78`). 조명·콘센트·환기는 응답 형식이 일반 조회와 같아 늦은 응답을 인정하지 않음(단위 시험 있음).
+- WiFi 저지연 잠금.
+
+수정 뒤 실기기 설정 온도 ±1 6회: 모두 완료, 시도 1~3회, 1.0~3.7초.
+
+## 실기기 확인 (2026-12-07, SM-T500)
+
+- 가로 6페이지·세로 6페이지 화면, 실데이터(버스 연결·난방 4방·LANcap·월패드 주소), 사이드바·하단 탭 이동.
+- 1분 뒤 어두워짐, 첫 터치 깨우기, 같은 자리 고스트 무시, 다른 자리 동작.
+- 체험 모드: 보일러 ±·켜기, 조명, 가스 확인·잠금, 환기(풍량 2단→3단→자동, 끄기·켜기), 방문 호출 시험, 엘리베이터 움직임.
+- 브리지 `PING`/`RING`, 지도(가로·세로): 끌기·확대(위성+글자)·검색·결과 선택·취소.
+- 실제 버스: 난방 설정 온도 ±1(위 참고). LANcap 전원 재시작 뒤 자동 재연결.
+- **확인 못 함(일부러)**: 실제 가스 잠그기(원격으로 못 엶), 실제 조명·콘센트·환기(이 집은 응답 없는 장치), 
+  엘리베이터 호출(수동 시험 항목), 다른 패널과의 설정 동기(브로커·P4 미구현).

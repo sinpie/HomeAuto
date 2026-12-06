@@ -1,0 +1,123 @@
+package com.homepanel.tab.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.TextUnitType
+import com.homepanel.tab.R
+import com.homepanel.tab.core.PanelController
+import kotlin.math.abs
+import kotlin.math.hypot
+
+/** Draw-time statistics for the debug port (PERF). */
+object DrawStats { @Volatile var lastUs = 0L; @Volatile var maxUs = 0L; @Volatile var frames = 0L }
+
+// The whole panel screen: background photo, the painter canvas, and (only while searching in the map picker) a real
+// text field for the Android keyboard. A touch first goes through the controller's wake rule (dim screen: the touch
+// only wakes it; a repeat at the same spot right after is a ghost touch); then a touch that does not move is a tap,
+// sent on release like the panel. In the map picker one finger drags and two fingers zoom (one level per 1.5x).
+@Composable
+fun PanelScreen(c: PanelController, painter: Painter, screens: Screens, map: MapView) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val density = LocalDensity.current
+        val wPx = constraints.maxWidth.toFloat(); val hPx = constraints.maxHeight.toFloat()
+        screens.portrait = hPx > wPx
+        map.setDensity(density.density)
+        Image(painterResource(R.drawable.background), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        Canvas(Modifier.fillMaxSize().pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val start = painter.toDesign(down.position.x, down.position.y)
+                if (!c.touchDown(start.x, start.y)) {   // woke the screen, or a ghost touch: nothing else happens
+                    c.refresh()
+                    do { val e = awaitPointerEvent(PointerEventPass.Main); e.changes.forEach { it.consume() } } while (e.changes.any { it.pressed })
+                    return@awaitEachGesture
+                }
+                val slop = 12 * painter.u
+                val pickerDrag = c.pickerOpen && !map.searchOpen && start.y > (if (screens.portrait) 142f else 100f)
+                var moved = false; var pinched = false; var pinchStart = 0f
+                var last = down.position
+                while (true) {
+                    val e = awaitPointerEvent(PointerEventPass.Main)
+                    val pressed = e.changes.filter { it.pressed }
+                    if (pressed.isEmpty()) break
+                    if (pressed.size >= 2) {
+                        val a = pressed[0].position; val b = pressed[1].position
+                        val dist = hypot(a.x - b.x, a.y - b.y)
+                        if (!pinched) { pinched = true; moved = true; pinchStart = maxOf(dist, 20f) }
+                        else if (pickerDrag || (c.pickerOpen && !map.searchOpen)) {
+                            val mx = (a.x + b.x) / 2 - wPx / 2; val my = (a.y + b.y) / 2 - hPx / 2
+                            if (dist > pinchStart * 1.5f) { map.zoomAt(1, mx, my); pinchStart = dist; c.refresh() }
+                            else if (dist < pinchStart / 1.5f) { map.zoomAt(-1, mx, my); pinchStart = dist; c.refresh() }
+                        }
+                        e.changes.forEach { it.consume() }
+                        continue
+                    }
+                    if (pinched) continue   // one finger left after a pinch: wait for release
+                    val p = pressed[0].position
+                    if (!moved && abs(p.x - down.position.x) + abs(p.y - down.position.y) > slop) moved = true
+                    if (moved && pickerDrag) { map.drag(p.x - last.x, p.y - last.y); c.refresh() }
+                    last = p
+                    pressed[0].consume()
+                }
+                if (!moved && !pinched) { painter.tap(start.x, start.y); c.refresh() }
+            }
+        }) {
+            val t0 = System.nanoTime()
+            @Suppress("UNUSED_VARIABLE") val v = c.version   // redraw when the controller says something changed
+            painter.begin(this, screens.designW, screens.designH)
+            screens.draw()
+            val us = (System.nanoTime() - t0) / 1000
+            DrawStats.lastUs = us; DrawStats.maxUs = maxOf(DrawStats.maxUs, us); DrawStats.frames++
+        }
+        // search text field (Android keyboard) over the drawn search box
+        val field = if (c.pickerOpen && map.searchOpen) map.searchField else null
+        @Suppress("UNUSED_VARIABLE") val v2 = c.version
+        if (field != null) {
+            val u = minOf(wPx / screens.designW, hPx / screens.designH)
+            val ox = (wPx - screens.designW * u) / 2; val oy = (hPx - screens.designH * u) / 2
+            val focus = remember { FocusRequester() }
+            val keyboard = LocalSoftwareKeyboardController.current
+            with(density) {
+                Box(Modifier.offset((ox + field.left * u).toDp(), (oy + field.top * u).toDp()).size((field.width * u).toDp(), (field.height * u).toDp()),
+                    contentAlignment = Alignment.CenterStart) {
+                    BasicTextField(map.query, { map.query = it; c.refresh() },
+                        Modifier.focusRequester(focus),
+                        singleLine = true,
+                        textStyle = TextStyle(color = color(TEXT), fontSize = TextUnit(19 * u / density.density / density.fontScale, TextUnitType.Sp)),
+                        cursorBrush = SolidColor(color(ACCENT)),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { c.search(map.query); keyboard?.hide(); c.refresh() }))
+                }
+            }
+            LaunchedEffect(Unit) { focus.requestFocus(); keyboard?.show() }
+        }
+    }
+}
+

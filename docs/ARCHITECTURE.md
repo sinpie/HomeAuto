@@ -25,6 +25,9 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
 - **LANcap(선택)**: 월패드↔아파트 망 이더넷 탭. 패널이 UDP 비콘(8892)으로 찾아 TCP로 접속, 공유 키 HMAC 상호 인증 뒤
   암호화·인증된 줄로 엘리베이터 관측값·방문 호출·월패드 주소를 받음(`wallpad_link.cpp`의 lancap 태스크 → 큐 → UI).
   반대 방향은 엘리베이터 호출 명령(`CALL|D`/`CALL|U`)뿐: UI → 명령 큐(2칸) → 같은 세션으로 암호화해 보냄, 끊기면 버림.
+- **안드로이드 탭(선택, `android/`)**: 같은 화면을 태블릿에서. EW11·LANcap에 P4와 나란히 접속(EW11은 두 클라이언트에
+  같은 버스 데이터를 줌, 실측). 설정 변경은 LANcap 세션으로 `SET|key|value`를 보내 다른 패널과 공유하려는 구조
+  (브로커 저장·전달과 P4 쪽은 미구현). 디버그는 127.0.0.1:8890 + `adb forward`. 자세한 것은 [android/README.md](../android/README.md).
 - **디버그**: 같은 USB 시리얼로 화면 캡처(`SHOT`), 터치 흉내(`TAP|x|y`), 상태 조회(`NET`, `DEV`, `ASSETS`).
 
 ## 펌웨어 모듈 (`HomePanel/`)
@@ -91,6 +94,8 @@ tools/upload_p4.py → 바뀌었을 때만 ffat 파티션(0x610000)에 기록 �
 | api.open-meteo.com (HTTPS, 인증서 검증 생략) | 반올림 좌표 | 키 불필요, 30분마다 |
 | nominatim.openstreetmap.org (HTTPS) | 지도에서 고른 좌표, 검색어 | 위치를 바꿀 때 한 번(지역 이름), 검색할 때 |
 | server.arcgisonline.com (Esri, HTTPS) | 지도 타일 번호(보는 지역) | 위치 설정 화면을 열었을 때만. 화면에 `© Esri` 표기 |
+
+안드로이드 탭 앱도 같은 서비스를 같은 방식으로 씁니다. 비공개 값은 `tools/android_panel.py config`로 앱 전용 저장소에만 넣습니다.
 
 비공개 값(EW11 주소, WiFi 이름·비밀번호, 날씨 위치)은 `HomePanel/local_config.h`에만 두며 git에 올리지 않습니다.
 패널에서 고른 위치는 기기 플래시(NVS `location`)에만 저장됩니다.
