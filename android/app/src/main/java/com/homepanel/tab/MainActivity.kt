@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity(), PanelHost {
         val p = painter
         val parts = line.split('|')
         return when {
+            line == "AUTOSTART" -> listOf("AUTOSTART|${if (BootReceiver.ready(this)) "ready" else "needs_overlay_permission"}")
             line == "SHOT" -> listOf("ERROR|use: adb exec-out screencap -p > shot.png")
             line == "PERF" -> {
                 val rt = Runtime.getRuntime()

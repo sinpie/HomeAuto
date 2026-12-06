@@ -150,6 +150,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     var lancapLive = false; private set
     private var lastLancap = 0L
     var wallpadAddr = ""; private set          // the wallpad's IP on the apartment network (from LANcap)
+    var lancapRssi = 0; private set            // LANcap's own Wi-Fi signal in dBm (WIFI|<dBm> from LANcap), 0 = not known
     var noticeText = ""; private set
     private var noticeAt = 0L
     var wallpad = WallpadSnapshot(); private set
@@ -585,6 +586,11 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 }
                 if (c == 2) { elev.dir = 0; if (elev.calling) elev.arrivedAt = nowMs(); elev.calling = false; elev.busCallAt = 0 }
             }
+            fromLancap && l.startsWith("WIFI|") -> {   // LANcap's Wi-Fi signal, dBm (-100..-1)
+                val v = l.substring(5).toIntOrNull()
+                if (v != null && v in -100..-1 && v != lancapRssi) { lancapRssi = v; if (page == Page.SETTINGS) dirty = true }
+                return
+            }
             fromLancap && l.startsWith("WALLPAD|") -> {
                 val p = l.substring(8).split('.')
                 if (p.size == 4 && p.all { it.toIntOrNull() in 0..255 && it.all(Char::isDigit) }) {
@@ -675,11 +681,11 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val lcs = lancap.status(); lancapStatus = lcs
         val lcSig = if (lcs.connected) lcs.peer else ""
         if (lcs.connected) pendingShare?.let { if (lancap.send(it)) pendingShare = null }
-        if (lcSig != lancapShown) { lancapShown = lcSig; wallpadAddr = ""; if (page == Page.SETTINGS) dirty = true }   // new or lost link: an old address no longer holds
+        if (lcSig != lancapShown) { lancapShown = lcSig; wallpadAddr = ""; lancapRssi = 0; if (page == Page.SETTINGS) dirty = true }   // new or lost link: an old address no longer holds
         // Lines still queued from a link that is gone are dropped too (they would mark LANcap live again).
         repeat(8) { val l = lancap.pop() ?: return@repeat; if (lcs.connected) bridgeLine(l, true) }
         if (!demo && !lcs.connected && lancapLive) {   // link gone: everything from it shows "-" at once
-            lancapLive = false; wallpadAddr = ""
+            lancapLive = false; wallpadAddr = ""; lancapRssi = 0
             if (!usbBridge()) {
                 val callLost = elev.pending; val dir = elev.callDir
                 clearLiveState()
@@ -775,7 +781,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 out += "DEV|done"
             }
             line == "ASSETS" -> out += "ASSETS|ok"
-            line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches"
+            line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|lancap_rssi|$lancapRssi|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches"
             line.startsWith("PAGE|") -> Page.entries.firstOrNull { it.name == line.substring(5) }?.let { go(it); out += "OK" }
             line.startsWith("CONFIG|") -> out += configLine(line)
             else -> bridgeLine(line, false)

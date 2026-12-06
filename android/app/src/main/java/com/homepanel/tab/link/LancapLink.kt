@@ -36,7 +36,7 @@ class LancapLink(private val net: NetworkInfo) {
         const val RETRY_MS = 5000L    // after a failed or dropped connection
 
         fun lancapEvent(s: String) = s == "PING" || s == "ELEVERR" || s == "OFFICEERR" ||
-            s.startsWith("ELEV|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") ||
+            s.startsWith("ELEV|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") || s.startsWith("WIFI|") ||
             s.startsWith("SET|")   // shared settings relayed by LANcap from another panel
 
         fun hmac(key: ByteArray, data: ByteArray): ByteArray =

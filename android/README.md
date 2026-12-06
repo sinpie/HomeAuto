@@ -19,6 +19,16 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 adb shell am start -n com.homepanel.tab/.MainActivity
 ```
 
+## 자동 시작
+
+탭이 부팅을 마치면(그리고 앱을 업데이트하면) 앱이 스스로 열립니다(`BootReceiver`). Android 10부터는 앱이 뒤에서 화면을
+열려면 예외가 필요해서 **"다른 앱 위에 표시" 권한**을 한 번 켜야 합니다.
+
+- 탭에서: 설정 → 애플리케이션 → HomePanel → 다른 앱 위에 표시 → 허용
+- 또는 PC에서: `adb shell appops set com.homepanel.tab SYSTEM_ALERT_WINDOW allow`
+- 확인: `py -3 toolsndroid_panel.py cmd AUTOSTART` → `AUTOSTART|ready`
+- 화면 잠금(PIN 등)이 있으면 잠금을 풀어야 부팅 완료 알림이 오므로, 패널 전용 탭은 화면 잠금 "없음"을 권장.
+
 ## 설정 넣기 (비공개 값은 APK에 없음)
 
 EW11 주소·LANcap 키·날씨 위치는 PC의 `HomePanel/local_config.h`(git 제외)에서 읽어 탭의 앱 전용 저장소로 보냅니다.
@@ -38,6 +48,11 @@ py -3 tools\android_panel.py config
 - **고스트 터치**: 깨운 뒤 3초 안에 깨운 자리 40 설계px 안을 다시 누르면 무시(카운터 `ghosts`). 다른 자리는 바로 동작.
 - 방문 호출이 오면 100% 밝기로 깨움.
 - 밝기(설정 화면)는 기기마다 따로(공유 안 함).
+
+## LANcap 수신감도
+
+설정 화면의 `LANcap … WiFi -54dBm`은 LANcap이 보내는 `WIFI|<dBm>` 줄로 표시합니다(모르면 `-dBm`, 링크가 끊기면 지움).
+LANcap 쪽 송신과 P4 표시는 각각 LANcap·P4 세션에서 진행 중이며, 그 전까지는 `-dBm`입니다.
 
 ## 설정 공유 (다른 탭·P4와 실시간 동기)
 
@@ -62,8 +77,9 @@ py -3 tools\android_panel.py shot shot.png
 | 명령 | 응답 |
 |---|---|
 | `NET` / `DEV` / `ASSETS` | P4와 같은 형식 |
+| `AUTOSTART` | `ready` 또는 `needs_overlay_permission` |
 | `PERF` | 그리기 시간(마지막·최대)·프레임 수·힙 |
-| `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts` |
+| `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts` |
 | `PAGE|HOME` 등 | 페이지 이동 |
 | `TAP|x|y` | 설계 좌표 터치(손가락과 같이 깨우기·고스트 규칙을 거침), `TAP|done`/`TAP|ignored` |
 | `PAN|dx|dy` | 지도 끌기 |

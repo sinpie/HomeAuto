@@ -796,7 +796,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             "LANcap ${if (lc.connected) lc.peer else "-.-.-.-"}", "월패드 ${c.wallpadAddr.ifEmpty { "-.-.-.-" }}")
         val bottom = arrayOf(
             if (ws.state == LinkState.CONNECTED) "${if (ws.rssi != 0) "WiFi ${ws.rssi}dBm" else "WiFi -dBm"} · 패킷 ${ws.packets % 10000}" else c.wallpadStatusText(),
-            if (lc.connected) "WiFi -dBm · 패킷 ${lc.lines % 10000}" else if (lc.enabled) "연결 대기" else "꺼짐", "")
+            if (lc.connected) "WiFi ${if (c.lancapRssi != 0) "${c.lancapRssi}" else "-"}dBm · 패킷 ${lc.lines % 10000}" else if (lc.enabled) "연결 대기" else "꺼짐", "")
         val ink = intArrayOf(if (c.wallpadLive()) ACCENT else MUTED, if (lc.connected) ACCENT else MUTED, if (c.wallpadAddr.isNotEmpty()) TEXT else FAINT)
         val colW = FloatArray(3) { max(p.textWidth(top[it], Font.CAPTION), p.textWidth(bottom[it], Font.SMALL)) }
         val gap = 22f
