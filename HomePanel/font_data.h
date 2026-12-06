@@ -9,5 +9,6 @@ static_assert(sizeof(Glyph) == 12, "glyph record layout");
 struct Font { const Glyph* glyphs; uint16_t count; uint8_t height; const uint8_t* bitmap; };
 
 // Font ids in the blob: 0 caption 19px, 1 body 23px, 2 title 30px, 3 digits 60px,
-// 4 text 19px with every Hangul syllable (typed text, search results; empty if missing).
-extern Font FONT_CAPTION, FONT_BODY, FONT_TITLE, FONT_DISPLAY, FONT_TEXT;
+// 4 text 19px with every Hangul syllable (typed text, search results; empty if missing),
+// 5 small 14px fine print (empty with an older blob: callers fall back to caption).
+extern Font FONT_CAPTION, FONT_BODY, FONT_TITLE, FONT_DISPLAY, FONT_TEXT, FONT_SMALL;

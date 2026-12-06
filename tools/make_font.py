@@ -23,6 +23,7 @@ FONTS = [
     ('TITLE', 30, 700, 'ui'),
     ('DISPLAY', 60, 600, DIGITS),
     ('TEXT', 19, 400, 'all'),       # every Hangul syllable: typed addresses and search results
+    ('SMALL', 14, 400, 'ui'),       # fine print (wallpad signal and packet count)
 ]
 # 'all': ASCII, the 11,172 Hangul syllables and the compatibility jamo (keyboard input)
 ALL = ''.join(chr(c) for c in range(32, 127)) + ''.join(chr(c) for c in range(0xAC00, 0xD7A4)) + \

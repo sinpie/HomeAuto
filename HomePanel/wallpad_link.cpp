@@ -446,7 +446,10 @@ void linkTask(void*) {
 //   OK|<mac("L|" nP nL)>, checked here. Then every line is E|<seq>|<ciphertext hex>|<tag hex>: seq 1,2,3..,
 //   tag = HMAC(kmac, "L2P|" seq ciphertext) checked before anything else, plaintext = ciphertext XOR
 //   HMAC(kenc, seq block) blocks. kenc/kmac = HMAC(key, "enc|"/"mac|" nL nP). MACs are HMAC-SHA256 cut to
-//   16 bytes; nonces 8 random bytes; hex lowercase. The panel sends nothing after AUTH.
+//   16 bytes; nonces 8 random bytes; hex lowercase. After AUTH the panel sends only commands (lancapSend):
+//   C|<seq>|<ciphertext hex>|<tag hex>, seq 1,2,3.. per connection, tag = HMAC(kmac, "P2L|" seq ciphertext),
+//   keystream block = HMAC(kenc, "P" seq block) (9-byte input). Commands: CALL|D / CALL|U (elevator down / up).
+//   A command is sent only on a live, authenticated link and dropped at once if the link breaks: never later.
 namespace {
 constexpr int LANCAP_LINE = 64;               // plaintext event line, NUL included (<= 63 bytes)
 constexpr int LANCAP_FRAME = 128;             // framed line, NUL included (<= 127 bytes)
@@ -455,7 +458,11 @@ constexpr uint32_t LANCAP_SILENT_MS = 30000;  // LANcap pings every 10 s: drop a
 constexpr uint32_t LANCAP_RETRY_MS = 5000;    // after a failed or dropped connection
 uint16_t beaconPort = 0;
 uint8_t lancapKey[32];
+volatile bool lancapRedialFlag = false;       // set by lancapRedial(), read by lancapTask
 QueueHandle_t lancapQueue = nullptr;
+QueueHandle_t lancapCmdQueue = nullptr;       // commands for LANcap (UI -> lancapTask), small and flushed on every connect
+struct LancapTx { NetworkClient* c; uint32_t seq; const uint8_t* kenc; const uint8_t* kmac; };
+LancapTx* lancapTx = nullptr;                 // set only while a session is authenticated
 LancapStatus lancap = {};
 struct LancapLine { char text[LANCAP_LINE]; };
 
@@ -505,6 +512,32 @@ bool sameBytes(const uint8_t* a, const uint8_t* b, size_t n) {   // constant tim
 }
 void putBE(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 
+// One pad -> LANcap command frame (see the protocol comment). false: not sent.
+bool sendCommand(LancapTx& t, const char* text) {
+  const size_t n = strlen(text);
+  if(n == 0 || n >= size_t(LANCAP_LINE)) return false;
+  const uint32_t seq = ++t.seq;
+  uint8_t ct[LANCAP_LINE], msg[8 + LANCAP_LINE], mac[32];
+  for(size_t b = 0; b * 32 < n; ++b) {
+    uint8_t in[9], ks[32];
+    in[0] = 'P'; putBE(in + 1, seq); putBE(in + 5, uint32_t(b));
+    hmac256(t.kenc, 32, in, 9, ks);
+    for(size_t i = b * 32; i < n && i < b * 32 + 32; ++i) ct[i] = uint8_t(text[i]) ^ ks[i - b * 32];
+  }
+  memcpy(msg, "P2L|", 4); putBE(msg + 4, seq); memcpy(msg + 8, ct, n);
+  hmac256(t.kmac, 32, msg, 8 + n, mac);
+  char hexCt[2 * LANCAP_LINE + 1], hexTag[33], out[2 * LANCAP_LINE + 64];
+  toHex(ct, n, hexCt); toHex(mac, 16, hexTag);
+  const int len = snprintf(out, sizeof(out), "C|%lu|%s|%s\n", (unsigned long)seq, hexCt, hexTag);
+  return t.c->write(reinterpret_cast<const uint8_t*>(out), len) == size_t(len);
+}
+// Called while waiting for LANcap's lines: send a queued command, if any.
+void lancapPump() {
+  char cmd[LANCAP_LINE];
+  if(!lancapTx || !lancapCmdQueue || xQueueReceive(lancapCmdQueue, cmd, 0) != pdTRUE) return;
+  sendCommand(*lancapTx, cmd);
+}
+
 // One line (without \r\n) within timeoutMs. false: timeout, closed, or longer than cap-1.
 bool readLine(NetworkClient& c, char* buf, int cap, uint32_t timeoutMs) {
   int len = 0;
@@ -513,6 +546,7 @@ bool readLine(NetworkClient& c, char* buf, int cap, uint32_t timeoutMs) {
     const int ch = c.read();
     if(ch < 0) {
       if(!c.connected()) return false;
+      lancapPump();
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
@@ -605,15 +639,21 @@ void lancapTask(void*) {
     uint8_t kenc[32], kmac[32];
     if(!handshake(c, kenc, kmac)) { c.stop(); lancapCount(false); lastTry = millis(); continue; }
     lancapSet(true, uint32_t(from));
+    lancapRedialFlag = false;
+    if(lancapCmdQueue) xQueueReset(lancapCmdQueue);   // nothing queued before this session may be sent in it
+    LancapTx tx = {&c, 0, kenc, kmac};
+    lancapTx = &tx;
     uint32_t seq = 1;
     char line[LANCAP_FRAME], text[LANCAP_LINE];
-    while(linkUp() && readLine(c, line, sizeof(line), LANCAP_SILENT_MS)) {
+    while(linkUp() && !lancapRedialFlag && readLine(c, line, sizeof(line), LANCAP_SILENT_MS)) {   // redial is noticed at the next line (PING every 10 s)
       if(!openFrame(line, seq, kenc, kmac, text, sizeof(text))) { lancapCount(false); break; }   // gap, replay, forgery
       ++seq;
       if(!lancapEvent(text)) { lancapCount(false); continue; }
       LancapLine item; memcpy(item.text, text, sizeof(item.text));
       lancapCount(xQueueSend(lancapQueue, &item, 0) == pdTRUE);
     }
+    lancapTx = nullptr;
+    if(lancapCmdQueue) xQueueReset(lancapCmdQueue);   // a command that never got out is dropped, not sent later
     c.stop();
     memset(kenc, 0, sizeof(kenc)); memset(kmac, 0, sizeof(kmac));
     lancapSet(false, 0);
@@ -627,7 +667,8 @@ void lancapBegin(uint16_t port, const char* keyHex) {
   if(!fromHex(keyHex, 64, lancapKey)) return;
   beaconPort = port;
   lancapQueue = xQueueCreate(16, sizeof(LancapLine));
-  if(!lancapQueue) return;
+  lancapCmdQueue = xQueueCreate(2, LANCAP_LINE);
+  if(!lancapQueue || !lancapCmdQueue) return;
   lancap.enabled = true;
   xTaskCreatePinnedToCore(lancapTask, "lancap", 6144, nullptr, 1, nullptr, 0);   // core 0, with the network
 }
@@ -636,6 +677,17 @@ bool lancapPop(char* line, size_t n) {
   if(!lancapQueue || n == 0 || xQueueReceive(lancapQueue, &item, 0) != pdTRUE) return false;
   snprintf(line, n, "%s", item.text);
   return true;
+}
+void lancapRedial() { lancapRedialFlag = true; }
+bool lancapSend(const char* text) {
+  if(!lancapCmdQueue || !text || !*text || strlen(text) >= size_t(LANCAP_LINE)) return false;
+  portENTER_CRITICAL(&lock);
+  const bool live = lancap.connected;
+  portEXIT_CRITICAL(&lock);
+  if(!live) return false;
+  char item[LANCAP_LINE] = {};
+  snprintf(item, sizeof(item), "%s", text);
+  return xQueueSend(lancapCmdQueue, item, 0) == pdTRUE;
 }
 LancapStatus lancapStatus() {
   portENTER_CRITICAL(&lock);

@@ -127,7 +127,7 @@ void wallpadDiagnose(Print& out, const char* wifiSsid, bool scan);
 // the shared 32-byte key and checks that LANcap does too (HMAC-SHA256 handshake; the key is never sent),
 // then receives authenticated, encrypted event lines. Only event lines (PING, ELEV|.., ELEVERR, RING|..,
 // OFFICE|.., OFFICEERR, WALLPAD|..) are passed on; a bad tag or sequence drops the link. After the AUTH
-// line the panel sends nothing.
+// line the panel sends only commands (lancapSend).
 struct LancapStatus {
   bool enabled;          // a valid key is configured
   bool connected;        // connected to LANcap and both sides authenticated
@@ -138,4 +138,11 @@ struct LancapStatus {
 };
 void lancapBegin(uint16_t beaconPort, const char* keyHex);   // keyHex: 64 hex characters, else off
 bool lancapPop(char* line, size_t n);   // next event line for the UI (non-blocking)
+// Drop the LANcap link and connect again (within about 15 s). LANcap sends PING and the wallpad address right
+// after every connect, so this is how the panel asks again for an address it is missing (the link is one-way).
+void lancapRedial();
+// Send one command line to LANcap (authenticated, encrypted, e.g. "CALL|D" = elevator down, "CALL|U" = up).
+// true: queued on a live link; it goes out within about 10 ms, or is dropped if the link breaks first (never
+// delivered later). The reply comes back as an event line (ELEV|.. or ELEVERR).
+bool lancapSend(const char* text);
 LancapStatus lancapStatus();

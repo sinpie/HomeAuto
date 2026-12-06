@@ -10,7 +10,7 @@ const uint8_t* ICON_BITMAP = nullptr;
 const uint32_t* ICON_OFFSETS = nullptr;
 MoonLevel MOON_MAP[MOON_MAX_LEVELS] = {};
 int MOON_LEVEL_COUNT = 0;
-Font FONT_CAPTION = {}, FONT_BODY = {}, FONT_TITLE = {}, FONT_DISPLAY = {}, FONT_TEXT = {};
+Font FONT_CAPTION = {}, FONT_BODY = {}, FONT_TITLE = {}, FONT_DISPLAY = {}, FONT_TEXT = {}, FONT_SMALL = {};
 
 namespace {
 struct Header { char magic[4]; uint32_t version, total, count; };
@@ -39,7 +39,7 @@ bool assetsBegin() {
   if(esp_partition_mmap(part, 0, h.total, ESP_PARTITION_MMAP_DATA, &mapped, &handle) != ESP_OK) return fail("mmap failed");
   const uint8_t* base = static_cast<const uint8_t*>(mapped);
   const uint8_t* table = base + sizeof(Header);
-  Font* fonts[] = {&FONT_CAPTION, &FONT_BODY, &FONT_TITLE, &FONT_DISPLAY, &FONT_TEXT};
+  Font* fonts[] = {&FONT_CAPTION, &FONT_BODY, &FONT_TITLE, &FONT_DISPLAY, &FONT_TEXT, &FONT_SMALL};
 
   if(sizeof(Header) + 12u*h.count > h.total) return fail("bad section table");
   for(uint32_t i=0; i<h.count; ++i) {
@@ -85,7 +85,7 @@ bool assetsBegin() {
     } else if(e.type == SECTION_FONT) {
       const uint16_t id = u16(s), height = u16(s+2);
       const uint32_t glyphs = u32(s+4);
-      if(id < 5 && glyphs < 65536 && 8 + 12u*glyphs <= e.size) {
+      if(id < sizeof(fonts)/sizeof(fonts[0]) && glyphs < 65536 && 8 + 12u*glyphs <= e.size) {
         const Glyph* table = reinterpret_cast<const Glyph*>(s + 8);
         const uint32_t bitmapSize = e.size - (8 + 12u*glyphs);
         // Glyphs must be inside the section and sorted by code (binary search).
