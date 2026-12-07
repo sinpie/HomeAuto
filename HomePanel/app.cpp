@@ -585,6 +585,9 @@ void drawFlash() {
 }
 
 // ---------- pages ----------
+// Text that is not a UI literal (place names from the map lookup, typed addresses, search results): FONT_TEXT has every
+// Hangul syllable at the caption's size and weight, the UI fonts only the characters of the firmware's own text.
+const Font& textFont() { return FONT_TEXT.count ? FONT_TEXT : FONT_CAPTION; }
 void drawClockCard(int x,int y,int w,int h) {
   glass(x, y, w, h, 26);
   struct tm now;
@@ -602,7 +605,7 @@ void drawClockCard(int x,int y,int w,int h) {
   }
   if(*skyPlace) {
     icon(ICON_BUILDING, S24, x+22, y+h-42, FAINT);
-    text(x+52, y+h-42, skyPlace, FAINT, FONT_CAPTION);
+    text(x+52, y+h-42, skyPlace, FAINT, textFont());   // a looked-up place name: any Hangul syllable
   }
 }
 
@@ -1100,8 +1103,10 @@ void openPicker() {
   float la, lo; char name[8];
   weatherLocation(la, lo, name, sizeof(name));
   picker = Picker();
-  picker.open = true; picker.waitIp = true;   // starts at the IP estimate once it arrives
-  if(la == 0 && lo == 0) { la = 37.5665f; lo = 126.978f; picker.zoom = 11; }   // nothing known: Seoul
+  // Starts at the saved location (user rule 2026-12-07: the location is shared with every panel, so OK without moving
+  // must keep it). Only with nothing saved does it move to the IP estimate once that arrives ("IP 위치" still works).
+  picker.open = true; picker.waitIp = false;
+  if(la == 0 && lo == 0) { la = 37.5665f; lo = 126.978f; picker.zoom = 11; picker.waitIp = true; }   // nothing known: Seoul, then IP
   pickerCenter(la, lo);
   weatherRequestIpLocation();
 }
@@ -1267,7 +1272,6 @@ void fitText(int x, int y, int w, const char* s, uint16_t c, const Font& f) {
   memcpy(buf + n, "..", 3);
   text(x, y, buf, c, f);
 }
-const Font& textFont() { return FONT_TEXT.count ? FONT_TEXT : FONT_CAPTION; }
 
 void drawSearch() {
   char query[160];
@@ -1365,6 +1369,17 @@ void pickerTap(int x, int y) {
   if(inside(x,y,756,26,112,56)) { flash(756,26,112,56); kb.open = true; return; }
   if(inside(x,y,24,26,120,56)) { flash(24,26,120,56); picker.open = false; return; }
   if(inside(x,y,880,26,120,56)) {
+    // The map centre still on the saved location (within a pixel or so): keep the saved value as it is. The centre is
+    // only pixel-exact, so saving it would move the location a little and share that with every panel.
+    float sla, slo; char sname[8];
+    weatherLocation(sla, slo, sname, sizeof(sname));
+    if(sla != 0 || slo != 0) {
+      double sx, sy;
+      mapWorldPixel(std::min(85.0, std::max(-85.0, double(sla))), slo, picker.zoom, sx, sy);
+      const double world = ldexp(256.0, picker.zoom);
+      double dx = fabs(picker.cx - sx); dx = std::min(dx, world - dx);
+      if(dx < 1.5 && fabs(picker.cy - sy) < 1.5) { picker.open = false; return; }
+    }
     double lat, lon;
     mapLatLon(picker.cx, picker.cy, picker.zoom, lat, lon);
     lon = fmod(fmod(lon + 180, 360) + 360, 360) - 180;
@@ -1745,7 +1760,8 @@ void drawSettings() {
   float la, lo; char place[48];
   weatherLocation(la, lo, place, sizeof(place));
   const bool pending = weatherLocationPending();
-  rightText(852, 289 - FONT_CAPTION.height / 2, pending ? "위치 확인 중" : (*place ? place : "인터넷 주소로 추정"), pending ? WARN : MUTED, FONT_CAPTION);
+  const Font& pf = (pending || !*place) ? FONT_CAPTION : textFont();   // a looked-up place name: any Hangul syllable
+  rightText(852, 289 - pf.height / 2, pending ? "위치 확인 중" : (*place ? place : "인터넷 주소로 추정"), pending ? WARN : MUTED, pf);
   button(868, 265, 100, 48, "변경", WHITE, 34, TEXT);
   divider(256, 322, 712);
   icon(ICON_CHECK, S24, 256, 355 - 12, touchOk ? ACCENT : WARN);

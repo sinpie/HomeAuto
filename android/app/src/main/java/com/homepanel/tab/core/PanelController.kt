@@ -31,6 +31,7 @@ import com.homepanel.tab.weather.Weather
 import com.homepanel.tab.weather.WeatherData
 import com.homepanel.tab.weather.WeatherState
 import java.util.Calendar
+import kotlin.math.abs
 import kotlin.math.roundToLong
 
 // The panel's state and behaviour (port of the non-drawing part of HomePanel/app.cpp). Runs on the main thread:
@@ -421,8 +422,11 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     var pickerGen = 0; private set
     fun openPicker() {
         val (la, lo) = weatherSvc.location().let { it.first to it.second }
-        pickerStart = if (la == 0.0 && lo == 0.0) Triple(37.5665, 126.978, 11) else Triple(la, lo, 13)   // nothing known: Seoul
-        pickerWaitIp = true   // starts at the IP estimate once it arrives
+        val none = la == 0.0 && lo == 0.0
+        pickerStart = if (none) Triple(37.5665, 126.978, 11) else Triple(la, lo, 13)   // nothing known: Seoul
+        // Starts at the saved location (user rule 2026-12-07: the location is shared with every panel, so OK without
+        // moving must keep it). Only with nothing saved does it move to the IP estimate once that arrives.
+        pickerWaitIp = none
         pickerOpen = true; pickerGen++
         weatherSvc.requestIpLocation()
         searchState = SearchState.IDLE; searchResults = emptyList()
@@ -431,6 +435,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     fun closePicker() { pickerOpen = false; dirty = true }
     fun pickLocation(lat: Double, lon: Double) {
         val l = ((lon + 180) % 360 + 360) % 360 - 180
+        val (sla, slo) = weatherSvc.location().let { it.first to it.second }
+        if ((sla != 0.0 || slo != 0.0) && abs(sla - lat) < 1e-5 && abs(slo - l) < 1e-5) {   // OK without moving: keep it, share nothing
+            pickerOpen = false; dirty = true; return
+        }
         weatherSvc.setLocation(lat, l)
         shareSetting("loc", "%.5f|%.5f".format(java.util.Locale.ROOT, lat, l))
         pickerOpen = false; dirty = true

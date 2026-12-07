@@ -37,7 +37,8 @@ class MapView(private val tiles: MapTiles) {
 
     fun open(c: PanelController) {
         val s = c.pickerStart ?: Triple(37.5665, 126.978, 11)
-        zoom = s.third; moved = false; waitIp = true; searchOpen = false; query = ""
+        // Saved location: stay there (OK without moving keeps it, the location is shared); nothing saved: go to the IP estimate.
+        zoom = s.third; moved = false; waitIp = c.pickerWaitIp; searchOpen = false; query = ""
         center(s.first, s.second)
     }
     private fun normalize() {
