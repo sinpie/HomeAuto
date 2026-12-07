@@ -5,8 +5,9 @@ z up. Source: Ebyte ECK41-E datasheet V1.0 p.14 drawing + photos, user measureme
 (2026-12-06): RJ45 13.5 high, USB-A 6 wide x 13.5 high (+1 for the flared shell lip),
 connectors stick out 3-3.5, parts under the PCB ~4, TF card sticks out ~3.
 
-Assembly: board sits on base standoffs; 4x M2.5x12 screws (self-tapping, ~5.2 mm into the lid post) from underneath go through
-the base, the PCB and into the lid posts (self-tapping into PLA).
+Assembly: board sits on base standoffs; 4x M2.5x12 screws (self-tapping, ~5.8 mm into the lid post) from underneath go through
+the base, the PCB and into the lid posts. The screws clamp base post - PCB - lid post; the lid walls stop SEAM_GAP above
+the base walls, so the clamp does not depend on the (unmeasured) PCB thickness: the base tongue hides the seam.
 
 Requires: manifold3d, numpy.  Run:  python make_case.py [out_dir]
 """
@@ -16,21 +17,23 @@ from manifold3d import Manifold, CrossSection, JoinType
 
 # ---- parameters ----
 GAP = 0.8          # PCB edge to inner wall (all four sides)
-WALL = 2.0
+WALL = 2.4         # 3 perimeters beside the groove (lip 1.2) on a 0.4 nozzle
 FLOOR = 3.0
 STANDOFF = 5.0     # under-PCB clearance (parts ~4)
-PCB_T = 1.0
+PCB_T = 1.0        # NOT measured; the clamp does not depend on it (see SEAM_GAP)
 TOP = 2.0
 CLR = 0.2          # fit clearance between printed parts
 B = FLOOR + STANDOFF   # PCB bottom z
 T = B + PCB_T          # PCB top z
 INNER_TOP = T + 15.0   # tallest part (USB-A with flare 14.5) + margin
 H = INNER_TOP + TOP
-SPLIT = T              # base/lid split height
-TONGUE = 1.5           # inner-half tongue rising from base
+SPLIT = T              # base/lid split height (top of the base walls)
+SEAM_GAP = 0.4         # lid walls end this far above SPLIT: posts (on the PCB) set the lid height, not the walls
+TONGUE_W = 1.0         # tongue on the inner side of the base wall
+TONGUE_H = 2.5         # tongue height above SPLIT (overlap with the lid lip: TONGUE_H - SEAM_GAP)
 BW, BD = 85.0, 56.0
 HOLES = [(3.5, 3.5), (61.5, 3.5), (3.5, 52.5), (61.5, 52.5)]
-R_OUT = 3.0
+R_OUT = WALL       # outer corners = inner corners offset by WALL: same thickness all round
 SEG = 48
 
 
@@ -91,25 +94,32 @@ cut.append(cyl(35.9, 3.7, INNER_TOP - 1, H + 1, 3.0))
 for i in range(8):
     x = 19.0 + i * 5.0
     cut.append(rbox(x, x + 2.2, 14.0, 44.0, INNER_TOP - 1, H + 1, 1.0))
-# base floor: vent slots
+# base floor: vent slots, and under each one a channel to the front and back edges so air still
+# reaches them when the case stands on a table (2.2 mm bridge, no support)
+CHANNEL_H = 1.5
 for i in range(6):
     x = 20.0 + i * 6.0
     cut.append(rbox(x, x + 2.2, 14.0, 42.0, -1, FLOOR + 1, 1.0))
+    cut.append(box(x, x + 2.2, OY0 - 1, OY1 + 1, -1, CHANNEL_H))
 
 for c in cut:
     shell = shell - c
 
 # ---- split ----
-tongue_zone = box(IX0 - TONGUE / 2 - 0.5, IX1 + TONGUE / 2 + 0.5, IY0 - TONGUE / 2 - 0.5,
-                  IY1 + TONGUE / 2 + 0.5, SPLIT - 1, SPLIT + TONGUE) \
-    - box(IX0 - 0.01, IX1 + 0.01, IY0 - 0.01, IY1 + 0.01, 0, H)  # inner ~1 mm half of wall
-# (tongue = 0.75 mm + 0.5 mm overlap = inner 1.25 mm of the 2 mm wall)
-tz_grow = box(IX0 - TONGUE / 2 - 0.5 - CLR, IX1 + TONGUE / 2 + 0.5 + CLR, IY0 - TONGUE / 2 - 0.5 - CLR,
-              IY1 + TONGUE / 2 + 0.5 + CLR, SPLIT - 1, SPLIT + TONGUE + CLR)
-below = box(OX0 - 5, OX1 + 5, OY0 - 5, OY1 + 5, -5, SPLIT)
+def ring(d_out, d_in, z0, z1):   # band round the cavity, d_in..d_out outside the inner wall (round corners)
+    cav = CrossSection.square([IX1 - IX0, IY1 - IY0]).translate([IX0, IY0])
+    outer = cav.offset(d_out, JoinType.Round, circular_segments=SEG)
+    inner = cav.offset(d_in, JoinType.Round, circular_segments=SEG) if d_in > 0 else cav.offset(d_in, JoinType.Miter)
+    return (outer - inner).extrude(z1 - z0).translate([0, 0, z0])
 
-base = shell ^ (below + tongue_zone)
-lid = shell - below - tz_grow
+
+tongue = ring(TONGUE_W, 0, SPLIT - 1, SPLIT + TONGUE_H)
+groove = ring(TONGUE_W + CLR, -CLR, SPLIT - 1, SPLIT + TONGUE_H + CLR)   # a ring only: the posts inside stay whole
+below = box(OX0 - 5, OX1 + 5, OY0 - 5, OY1 + 5, -5, SPLIT)
+below_lid = box(OX0 - 5, OX1 + 5, OY0 - 5, OY1 + 5, -5, SPLIT + SEAM_GAP)
+
+base = shell ^ (below + tongue)
+lid = shell - below_lid - groove
 
 # ---- standoffs / posts / screw holes ----
 # Each post is joined to the nearest wall(s) by a web as wide as the post (2D hull of the
@@ -151,12 +161,12 @@ for (x, y) in HOLES:
     base = base + web.extrude(B - WEB_GAP_B - (FLOOR - 0.5)).translate([0, 0, FLOOR - 0.5])
     base = base + root_fillet(x, y, FLOOR, FLOOR + 1.0, 9.0)
     base = base - cyl(x, y, -1, B + 1, 2.9)            # M2.5 clearance
-    base = base - cyl(x, y, -1, 2.2, 5.4)              # screw head pocket (floor stays 0.8)
-    lid = lid + cyl(x, y, T, INNER_TOP + 0.5, POST_D)
+    base = base - cyl(x, y, -1, 2.8, 5.4)              # head pocket: socket cap 2.5 high + 0.3 (its ceiling is the post)
+    lid = lid + cyl(x, y, T, INNER_TOP + 0.5, POST_D)  # rests on the PCB top: clamps the board
     lid = lid + web.extrude(INNER_TOP + 0.5 - (T + WEB_GAP_T)).translate([0, 0, T + WEB_GAP_T])
     lid = lid + root_fillet(x, y, INNER_TOP, INNER_TOP - 4.0, 11.0)
     lid = lid - cyl(x, y, T - 1, T + 10.5, PILOT_D)    # pilot for self-tapping M2.5
-lid = lid - tz_grow                                    # keep the base tongue groove clear
+lid = lid - groove                                     # keep the base tongue groove clear (cuts webs only)
 
 # ---- board + parts (for clash check / preview only) ----
 def board_model():
@@ -171,6 +181,7 @@ def board_model():
     m += box(5.0, 80.0, 5.0, 50.0, B - 4.0, B)                  # bottom parts envelope (4 mm)
     for (x, y) in HOLES:
         m -= cyl(x, y, B - 5, T + 1, 2.7)
+        m -= cyl(x, y, B - 5, B, POST_D + 2 * CLR)              # assumed part keep-out round each hole (not measured)
     return m
 
 
