@@ -28,8 +28,11 @@ constexpr int DEMO_HOME_FLOOR = 12;
 enum Page { HOME, WEATHER, BOILER, CONTROL, CALLS, SETTINGS, PAGE_COUNT };
 const char* pageNames[] = {"홈", "날씨", "보일러", "제어", "방문 호출", "설정"};
 const IconId pageIcons[] = {ICON_HOME, ICON_CLOUD_SUN, ICON_FLAME, ICON_POWER, ICON_BELL, ICON_GEAR};
-const char* doorNames[] = {"현관", "1층 현관", "지하주차장 문"};
-const IconId doorIcons[] = {ICON_DOOR, ICON_BUILDING, ICON_PARKING};
+// Visit log kinds: 0..2 the doors of RING|<n> (shown on the home card), 3 a lobby door LANcap has no RING index for,
+// 4/5 car alerts from LANcap (CAR|in / CAR|?: logged only, no popup).
+enum { DOOR_HOME, DOOR_LOBBY, DOOR_PARKING, DOOR_LOBBY_OTHER, LOG_CAR_IN, LOG_CAR, LOG_KINDS };
+const char* doorNames[LOG_KINDS] = {"현관", "1층 현관", "지하주차장 문", "공동현관", "차량 입차", "차량 알림"};
+const IconId doorIcons[LOG_KINDS] = {ICON_DOOR, ICON_BUILDING, ICON_PARKING, ICON_BUILDING, ICON_PARKING, ICON_PARKING};
 const char* WEEKDAYS[7] = {"일", "월", "화", "수", "목", "금", "토"};
 
 struct Elevator { int floor=0, dir=0, callDir=0; bool calling=false, pending=false;   // callDir: direction of the call pressed (1 up, -1 down)
@@ -62,9 +65,10 @@ int navPages(int* out);
 bool controlVisible();
 uint32_t deviceSignature();
 struct Office { bool calling=false, pending=false; uint32_t requestedAt=0, startedAt=0, failedAt=0; } office;
-struct Ring { uint8_t door; uint64_t at; };
+struct Ring { uint8_t door; uint64_t at; char note[40]; };   // UTF-8 (Hangul 3 bytes), longest "다른 기기에서 문 열림" = 30. e.g. "1234 · 18:32", "월패드에서 받음"
 Ring rings[8];
 int ringCount = 0, activeRing = -1;
+bool activeFromLancap = false;   // the popup is a LANcap lobby call: it closes when the call is answered elsewhere or ends
 uint32_t totalRings = 0, seenRings = 0;   // all calls ever / calls the calls page has shown
 uint64_t activeRingAt = 0, lastRingAt[3] = {};
 
@@ -164,20 +168,61 @@ void setDemo(bool on) {
   Serial.println("SYNC");
   dirty = true;
 }
-void addRing(int door) {
+// New visit log entry (newest first, 8 kept); the calls page marks it unseen.
+void addLog(int kind, const char* note = "") {
   const int keep = std::min(ringCount, 7);
   std::move_backward(rings, rings+keep, rings+keep+1);
-  const uint64_t now = nowMs();
-  rings[0] = {uint8_t(door), now};
+  rings[0] = {uint8_t(kind), nowMs(), ""};
+  snprintf(rings[0].note, sizeof(rings[0].note), "%s", note);
   ringCount = std::min(ringCount+1, 8);
   ++totalRings;
-  lastRingAt[door] = now;
-  activeRing = door; activeRingAt = now;
-  pickerTouchReset = true;
-  panelBrightness(100);  // Wake the screen for a visitor call.
   dirty = true;
 }
-void dismissRing() { activeRing = -1; panelBrightness(brightness); dirty = true; pickerTouchReset = true; }
+void addRing(int door) {   // a door call: logged, popup, screen woken
+  addLog(door);
+  const uint64_t now = rings[0].at;
+  if(door < 3) lastRingAt[door] = now;
+  activeRing = door; activeRingAt = now; activeFromLancap = false;
+  pickerTouchReset = true;
+  panelBrightness(100);  // Wake the screen for a visitor call.
+}
+void dismissRing() { activeRing = -1; activeFromLancap = false; panelBrightness(brightness); dirty = true; pickerTouchReset = true; }
+
+// LANcap lobby door calls (receive only, stage 1): DOOR|ring|<station>, DOOR|talk|<station>|<by>,
+// DOOR|open|<station>|<by>, DOOR|end|<station>. A station LANcap knows also sends RING|<n> just before DOOR|ring:
+// that popup is this call. Only the device that answers keeps the call, so the popup closes when it is answered
+// elsewhere or ends; the log entry notes what happened.
+char doorStation[12] = "";   // station of the LANcap door call in progress
+void lancapDoor(const char* s) {
+  char what[8] = "", st[12] = "", by[12] = "";
+  if(sscanf(s, "%7[^|]|%11[^|]|%11s", what, st, by) < 2) return;
+  if(!strcmp(what, "ring")) {
+    snprintf(doorStation, sizeof(doorStation), "%s", st);
+    if(!(activeRing >= 0 && nowMs() - activeRingAt < 3000)) addRing(DOOR_LOBBY_OTHER);   // no RING index for it
+    activeFromLancap = true;
+    return;
+  }
+  if(strcmp(st, doorStation)) return;   // not the call shown
+  const bool callEntry = ringCount && rings[0].door <= DOOR_LOBBY_OTHER;
+  const bool wallpad = !strcmp(by, "wallpad");
+  if(!strcmp(what, "talk") || !strcmp(what, "open")) {
+    if(callEntry) snprintf(rings[0].note, sizeof(rings[0].note), "%s에서 %s", wallpad ? "월패드" : "다른 기기",
+                           what[0] == 't' ? "받음" : "문 열림");
+  } else if(!strcmp(what, "end")) {
+    if(callEntry && !rings[0].note[0]) snprintf(rings[0].note, sizeof(rings[0].note), "받지 않음");
+    doorStation[0] = 0;
+  } else return;
+  if(activeFromLancap && activeRing >= 0) dismissRing();
+  dirty = true;
+}
+// LANcap car alerts: CAR|in|<hh:mm>|<4 digits> (entering) or CAR|?|.. (a kind not seen before). Logged only.
+void lancapCar(const char* s) {
+  char kind[4] = "", hm[6] = "", plate[6] = "", extra;
+  if(sscanf(s, "%3[^|]|%5[^|]|%5[0-9]%c", kind, hm, plate, &extra) != 3 || strlen(plate) != 4 ||
+     strlen(hm) != 5 || hm[2] != ':') return;
+  char note[24]; snprintf(note, sizeof(note), "%s · %s", plate, hm);
+  addLog(strcmp(kind, "in") ? LOG_CAR : LOG_CAR_IN, note);
+}
 
 // ---------- commands (sent to bridge; state changes only on its reply) ----------
 // dir: 1 = up call, -1 = down call. Through LANcap (encrypted command "CALL|U"/"CALL|D"; the state changes only
@@ -1750,6 +1795,7 @@ void drawCalls() {
     circle(282, y+33, 24, WHITE, 30);
     iconCenter(doorIcons[rings[i].door], S32, 282, y+33, TEXT);
     text(322, y+20, doorNames[rings[i].door], TEXT);
+    if(rings[i].note[0]) text(322 + textWidth(doorNames[rings[i].door], FONT_BODY) + 14, y+24, rings[i].note, MUTED, FONT_CAPTION);
     char ago[24]; formatAgo(ago, sizeof(ago), rings[i].at);
     rightText(968, y+22, ago, MUTED, FONT_CAPTION);
   }
@@ -1836,8 +1882,8 @@ void drawRingOverlay() {
   iconCenter(doorIcons[activeRing], S56, 512, 178, ON_WARN);
   centerText(262, 252, 500, "방문 호출", WARN, FONT_CAPTION);
   centerText(262, 282, 500, doorNames[activeRing], TEXT, FONT_TITLE);
-  char ago[24], line[48]; formatAgo(ago, sizeof(ago), activeRingAt);
-  snprintf(line, sizeof(line), "일방 호출 · %s", ago);
+  char ago[24], line[96]; formatAgo(ago, sizeof(ago), activeRingAt);   // Hangul is 3 bytes a character
+  snprintf(line, sizeof(line), activeFromLancap ? "월패드에서 통화할 수 있습니다 · %s" : "일방 호출 · %s", ago);
   centerText(262, 330, 500, line, MUTED, FONT_CAPTION);
   button(382, 412, 260, 68, "확인", ACCENT, 256, ON_ACCENT, ICON_CHECK);
 }
@@ -2067,6 +2113,8 @@ void bridgeLine(const char* l, bool fromLancap) {
     office.calling = a; if(a) office.pending = false;
   } else if(is("OFFICEERR")) { office.pending = false; office.failedAt = millis(); }
   else if(sscanf(l, "RING|%d%c", &a, &extra)==1 && a>=0 && a<3) { addRing(a); return; }
+  else if(fromLancap && !strncmp(l, "DOOR|", 5)) { lancapDoor(l + 5); return; }
+  else if(fromLancap && !strncmp(l, "CAR|", 4)) { lancapCar(l + 4); return; }
   else return;
   if(memcmp(&elevBefore, &elev, sizeof(elev)) || memcmp(&officeBefore, &office, sizeof(office))) dirty = true;
 }

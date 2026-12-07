@@ -471,7 +471,8 @@ bool lancapEvent(const char* s) {
   return !strcmp(s, "PING") || !strcmp(s, "ELEVERR") || !strcmp(s, "OFFICEERR") ||
          !strncmp(s, "ELEV|", 5) || !strncmp(s, "RING|", 5) || !strncmp(s, "OFFICE|", 7) ||
          !strncmp(s, "WALLPAD|", 8) || !strncmp(s, "SET|", 4) ||
-         !strncmp(s, "WIFI|", 5);   // WIFI|<dBm>: LANcap's own Wi-Fi signal
+         !strncmp(s, "WIFI|", 5) ||                               // WIFI|<dBm>: LANcap's own Wi-Fi signal
+         !strncmp(s, "DOOR|", 5) || !strncmp(s, "CAR|", 4);       // lobby door calls, car alerts
 }
 void lancapSet(bool connected, uint32_t peer) {
   portENTER_CRITICAL(&lock);

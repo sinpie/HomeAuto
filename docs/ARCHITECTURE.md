@@ -24,7 +24,7 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
   출입문 호출을 전달. 현재 이 집에서는 엘리베이터·관리실·로비 호출이 월패드의 이더넷(단지 서버) 쪽이라 RS485로는 오지 않음.
 - **LANcap(선택)**: 월패드↔아파트 망 이더넷 탭. 패널이 UDP 비콘(8892)으로 찾아 TCP로 접속, 공유 키 HMAC 상호 인증 뒤
   암호화·인증된 줄을 받음(`wallpad_link.cpp`의 lancap 태스크 → 큐 → UI). 받는 줄: `PING`, `ELEV`, `RING`, `OFFICE`,
-  `WALLPAD`, `WIFI`(LANcap Wi-Fi 신호, 설정 화면 LANcap 칸), `SET`(공유 설정), `ELEVERR`, `OFFICEERR`. 나머지는 버림.
+  `WALLPAD`, `WIFI`(LANcap Wi-Fi 신호, 설정 화면 LANcap 칸), `DOOR`(공동현관 호출), `CAR`(차량 입차), `SET`(공유 설정), `ELEVERR`, `OFFICEERR`. 나머지는 버림.
   반대 방향은 엘리베이터 호출 명령(`CALL|D`/`CALL|U`)과 공유 설정(`SET|loc|위도|경도`): UI → 명령 큐(2칸) → 같은 세션으로
   암호화해 보냄, 끊기면 버림(공유 설정은 보낸 뒤 LANcap이 1초 넘게 지나 줄을 보낼 때까지 보관했다가, 그 전에 끊기면 새 링크에 다시 보냄).
 - **설정 공유**: 패널(P4·탭)에서 위치를 고르면 `SET|loc|위도|경도`를 보내고, LANcap 브로커가 최신 값을 저장(`SETTINGS_FILE`)해
