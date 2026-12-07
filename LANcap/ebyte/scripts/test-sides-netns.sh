@@ -143,6 +143,7 @@ echo "== 4. a link down/up drops the confirmation until frames confirm it again"
 ip -n lc_wp link set wp0 down; sleep 1; ip -n lc_wp link set wp0 up; sleep 3
 grep -q 'the link on lan0 went down or up' "$T/ev3.log" && pass "link change noticed" || fail "link change not noticed"
 ctl status | grep -q 'not confirmed yet' && pass "roles unconfirmed after the link change" || { fail "still confirmed"; ctl status | head -2; }
+sleep 3   # frames within 3 s of a link change do not vote (they may predate it)
 ip netns exec lc_wp python3 "$T/wallpad.py"
 sleep 3
 ctl status | grep -q 'ports: apartment wan0, wallpad lan0.*confirmed (the' && pass "confirmed again by the frames that arrive" || { fail "not confirmed again"; ctl status | head -2; }

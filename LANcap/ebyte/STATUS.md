@@ -1,4 +1,4 @@
-# LANcap 작업 기록 (2026-12-06 기준)
+# LANcap 작업 기록 (2026-12-07 기준)
 
 확인한 사실, 결정, 해결한 문제의 기록입니다. 빌드 절차는 [BUILD.md](BUILD.md), 엘리베이터 프로토콜은
 [ELEVATOR_PROTOCOL.md](ELEVATOR_PROTOCOL.md), 개요는 [README.md](README.md).
@@ -6,6 +6,7 @@
 ## 현재 상태 (2026-12-06 밤)
 
 - 보드(ECB41, RK3506G2)는 아파트 망(eth0)과 월패드(eth1) 사이에 투명 브리지로 설치되어 동작 중.
+  eth0/eth1 역할은 예상 기본값이고, 실행 중 들어오는 프레임으로 확인해 반대면 스스로 바꿈(`SIDES=auto`, [BROKER.md](BROKER.md) §8 "포트 방향").
 - 관리용 Wi-Fi(wlan0): **Archer T3U Plus**(88x2bu), 5 GHz, 링크 867 Mbit/s. 유선 두 포트는 주소 없음, ARP 꺼짐, IPv6 없음.
 - 서비스 4개 동작: `lancap-bridge`, `lancap-events`(패드 링크·이벤트·엘리베이터 조회/호출), `lancap-watch`, `lancap-elev-watch`.
   가동 1시간 넘게 실패 유닛 없음, MemAvailable 약 50 MB, `/run` 사용 2 MB(점검 2026-12-06).
@@ -45,17 +46,17 @@ CPU 배치: eth0 IRQ→CPU1, eth1 IRQ→CPU2, CPU0은 Wi-Fi·캡처·SSH. 검증
   15바이트 응답(층 = 14번째 바이트, 상태 = 15번째). 자세한 필드와 확인 정도는 ELEVATOR_PROTOCOL.md.
 - 층수는 월패드 화면과 대조해 15, 9, 1층으로 확인. 호출 방향 바이트는 실제 버튼 두 번으로 확인.
 - 월패드가 화면을 열어 둔 동안 약 9초 간격으로 스스로 조회함(관측 기준, 월패드 펌웨어로 확인한 것은 아님).
-- 우리 집 층: 월패드 IP의 세 번째 숫자로 추정(사용자 확인: 15층). 추정값임을 로그에 표시.
+- 우리 집 층: 월패드 IP의 세 번째 숫자로 추정(이 집에서는 실제 층과 같음을 사용자가 확인). 추정값임을 로그에 표시.
 - 호출 표시는 180초 뒤 해제.
 
 ## 패널 연동 프로토콜 (`lancap-events` ↔ HomePanel)
 
-- 발견: LANcap이 wlan0에서 UDP 브로드캐스트 `LANCAP|1|<port>`를 3초마다(연결 없을 때) 포트 8892로 전송. 패널이 보고 TCP 8891로 연결.
+- 발견: LANcap이 wlan0에서 UDP 브로드캐스트 `LANCAP|1|<port>`를 포트 8892로 전송(패널이 없으면 3초, 있으면 5초마다). 패널이 보고 TCP 8891로 연결.
 - 인증·암호화: 공유 키 `PANEL_KEY`(32바이트).
   `HELLO|LANcap|<nL>` → `AUTH|<nP>|<mac16>` → `OK|<mac16>`, 이후 `E|<seq>|<암호문>|<태그>` 프레임
-  (HMAC-SHA256 키스트림 XOR + 잘린 HMAC-SHA256 태그, 상수 시간 비교, 실패 시 지수 백오프).
+  (HMAC-SHA256 키스트림 XOR + 잘린 HMAC-SHA256 태그, 상수 시간 비교, 인증 실패 시 그 IP에서 다음 접속을 연속 실패 수 × 2초(최대 30초) 동안 받지 않음).
 - 패널 쪽 참고 구현: `tests/fake_pad.py`(시험 키만 사용; `--bad wrongkey|noauth|replay`, `--connect HOST`).
-- 이벤트: `WALLPAD|<ip>`, `ELEV|<층>|<방향>|<호출>`. 패널에 LANcap 주소와 월패드 주소를 모두 표시.
+- 이벤트(v1): `PING`, `WALLPAD|<ip>`, `ELEV|<층>|<방향>|<호출>`, `ELEVERR`, `WIFI|<dBm>`, `SET|<키>|<값>`(공유 설정). 패널에 LANcap 주소와 월패드 주소를 모두 표시.
 - 시험: 빌드 호스트 `lo`에서 정상·키 불일치·무인증 시간 초과 확인, 실제 패널로 인증·연결 확인.
 - `libdigest-sha-perl`을 `rootfs/packages.txt`에 추가(기본 이미지에는 `perl-base`만 있어 `Digest::SHA` 없음).
 
@@ -63,7 +64,8 @@ CPU 배치: eth0 IRQ→CPU1, eth1 IRQ→CPU2, CPU0은 Wi-Fi·캡처·SSH. 검증
 
 - 유선 포트로는 아무것도 내보내지 않음: 브리지에 주소·ARP·IPv6·STP·멀티캐스트 스누핑 없음, GRO/LRO 끔.
 - 브리지 MAC은 월패드 MAC으로 바꾸지 않음(자기 MAC 앞 프레임을 로컬로 처리해 서버→월패드 전달이 멈춤).
-- 루트 읽기 전용 + 로그는 RAM(`Storage=volatile`). SD에 쓰는 것은 없음.
+- 루트 읽기 전용 + 로그는 RAM(`Storage=volatile`). SD에 쓰는 것은 설정 파티션(`/var/lib/lancap`)의 `learned.conf`(학습값)와
+  `settings.conf`(공유 설정)뿐이며, 값이 바뀔 때만 짧게 rw로 바꿔 씀.
 - 비공개 값(`PANEL_KEY`, Wi-Fi 정보)은 `local.env`에만. 채팅·로그·커밋에 출력하지 않음.
 
 ## 앞으로 확인할 것
@@ -79,7 +81,8 @@ CPU 배치: eth0 IRQ→CPU1, eth1 IRQ→CPU2, CPU0은 Wi-Fi·캡처·SSH. 검증
 - 동작·안전장치·시험은 ELEVATOR_PROTOCOL.md "상태 조회(송신)" 절. 기본 꺼짐(`ELEV_POLL=0`), 커널 tc 옵션 5개와 응답 차단 필터가 있어야만 송신.
 - 학습값(월패드·서버 주소, 다음 홉 MAC, 상태 요청 13바이트)은 `/var/lib/lancap/learned.conf`에 저장(바뀔 때만, 저장하는 동안만 루트 rw). "SD에 쓰지 않는다"의 의도적 예외.
 - 패널 월패드 주소 문제: 패널은 첫 PING 전에 온 줄을 버림 → LANcap이 연결 직후 PING을 먼저 보냄. 패널은 주소가 60초 넘게 비면 재연결(`lancapRedial`).
-- 시험은 WSL 네임스페이스(`scripts/test-elev-poll-netns.sh`, 20개 통과)까지. **실제 보드·단지 서버, 읽기 전용 루트의 rw 전환 저장은 미시험.** 호출 송신은 미승인(코드 없음).
+- 시험은 WSL 네임스페이스(`scripts/test-elev-poll-netns.sh`)까지. **실제 보드·단지 서버, 읽기 전용 루트의 rw 전환 저장은 미시험.** 호출 송신은 미승인(코드 없음).
+  (이 항목을 쓴 시점 기준. 호출 송신은 같은 날 승인·구현됨: 아래 "엘리베이터 호출".)
 - 교훈: 이 파일(`lancap-events`)을 두 세션이 동시에 고쳐 한 번 덮어쓰기가 생김(`set_wallpad` 호출 유실, 복구함). 같은 파일은 한 세션씩.
 
 ## 엘리베이터 호출 (2026-12-06)
@@ -87,7 +90,7 @@ CPU 배치: eth0 IRQ→CPU1, eth1 IRQ→CPU2, CPU0은 Wi-Fi·캡처·SSH. 검증
   10초 안 재호출 거부, 자동 재시도 없음, 킬 스위치, 응답 차단 필터 필요. 접수는 응답 13바이트·인덱스 9=01로 판단, 아니면 `ELEVERR`.
 - netns 시험 통과. **실제 서버**: 2026-12-06 23:29 KST와 23:44 KST에 패드의 내림 호출이 접수됨(첫 실제 호출).
   23:29에는 엘리베이터가 우리 층에 상태 `01`로 서 있다 내려가서 도착을 놓침(패드가 180초 동안 "호출됨") → 도착 규칙에 "우리 층 4번 연속" 추가.
-  23:44에는 도착 `ELEV|15|0|2`를 보냄.
+  23:44에는 도착 `ELEV|<우리 층>|0|2`를 보냄.
 - 지하층 표기는 모름: 층 바이트가 0이거나 0x60 이상인 응답을 로그에 남김(`journalctl -u lancap-events | grep basement`).
 - 남은 일: 지하층 값 수집, 거절·고장 응답 관찰.
 

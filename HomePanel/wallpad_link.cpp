@@ -453,7 +453,7 @@ void linkTask(void*) {
 //   A command is sent only on a live, authenticated link and dropped at once if the link breaks: never later.
 namespace {
 constexpr int LANCAP_LINE = 64;               // plaintext event line, NUL included (<= 63 bytes)
-constexpr int LANCAP_FRAME = 128;             // framed line, NUL included (<= 127 bytes)
+constexpr int LANCAP_FRAME = 192;             // framed line, NUL included (<= 191 bytes; a 63-byte line frames to 172)
 constexpr uint32_t LANCAP_STEP_MS = 5000;     // HELLO and OK must each arrive within this
 constexpr uint32_t LANCAP_SILENT_MS = 30000;  // LANcap pings every 10 s: drop after 30 s without a frame
 constexpr uint32_t LANCAP_RETRY_MS = 5000;    // after a failed or dropped connection

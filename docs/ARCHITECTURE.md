@@ -23,12 +23,17 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
 - **USB 시리얼(선택)**: PC의 `tools/ha_bridge.py`가 Home Assistant와 연결해 엘리베이터 층, 관리실 호출,
   출입문 호출을 전달. 현재 이 집에서는 엘리베이터·관리실·로비 호출이 월패드의 이더넷(단지 서버) 쪽이라 RS485로는 오지 않음.
 - **LANcap(선택)**: 월패드↔아파트 망 이더넷 탭. 패널이 UDP 비콘(8892)으로 찾아 TCP로 접속, 공유 키 HMAC 상호 인증 뒤
-  암호화·인증된 줄로 엘리베이터 관측값·방문 호출·월패드 주소를 받음(`wallpad_link.cpp`의 lancap 태스크 → 큐 → UI).
-  반대 방향은 엘리베이터 호출 명령(`CALL|D`/`CALL|U`)뿐: UI → 명령 큐(2칸) → 같은 세션으로 암호화해 보냄, 끊기면 버림.
+  암호화·인증된 줄을 받음(`wallpad_link.cpp`의 lancap 태스크 → 큐 → UI). 받는 줄: `PING`, `ELEV`, `RING`, `OFFICE`,
+  `WALLPAD`, `WIFI`(LANcap Wi-Fi 신호, 설정 화면 LANcap 칸), `SET`(공유 설정), `ELEVERR`, `OFFICEERR`. 나머지는 버림.
+  반대 방향은 엘리베이터 호출 명령(`CALL|D`/`CALL|U`)과 공유 설정(`SET|loc|위도|경도`): UI → 명령 큐(2칸) → 같은 세션으로
+  암호화해 보냄, 끊기면 버림(공유 설정은 보낸 뒤 LANcap이 1초 넘게 지나 줄을 보낼 때까지 보관했다가, 그 전에 끊기면 새 링크에 다시 보냄).
+- **설정 공유**: 패널(P4·탭)에서 위치를 고르면 `SET|loc|위도|경도`를 보내고, LANcap 브로커가 최신 값을 저장(`SETTINGS_FILE`)해
+  다른 모든 패널에 전달, 나중에 연결한 패널에도 보냄. 받은 값은 적용만 하고 다시 보내지 않음. P4 → 탭, 탭 → P4 둘 다
+  실기기 확인. 실제 LANcap 보드와 패널 사이 인증·수신은 확인됨.
 - **안드로이드 탭(선택, `android/`)**: 같은 화면을 태블릿에서. EW11·LANcap에 P4와 나란히 접속(EW11은 두 클라이언트에
-  같은 버스 데이터를 줌, 실측). 설정 변경은 LANcap 세션으로 `SET|key|value`를 보내 다른 패널과 공유하려는 구조
-  (브로커 저장·전달과 P4 쪽은 미구현). 디버그는 127.0.0.1:8890 + `adb forward`. 자세한 것은 [android/README.md](../android/README.md).
-- **디버그**: 같은 USB 시리얼로 화면 캡처(`SHOT`), 터치 흉내(`TAP|x|y`), 상태 조회(`NET`, `DEV`, `ASSETS`).
+  같은 버스 데이터를 줌, 실측). 디버그는 127.0.0.1:8890 + `adb forward`. 자세한 것은 [android/README.md](../android/README.md).
+- **디버그**: 같은 USB 시리얼로 화면 캡처(`SHOT`), 터치 흉내(`TAP|x|y`), 상태 조회(`NET`, `DEV`, `ASSETS`),
+  측정(`PERF`, 지도 드래그 흉내 `PAN|dx|dy`).
 
 ## 펌웨어 모듈 (`HomePanel/`)
 
@@ -89,7 +94,7 @@ tools/upload_p4.py → 바뀌었을 때만 ffat 파티션(0x610000)에 기록 �
 
 | 서비스 | 보내는 것 | 비고 |
 |---|---|---|
-| ip-api.com (HTTP) | 공인 IP(요청 자체) | 위치를 지정하지 않았을 때만. 통신사 위치가 나오는 경우가 많음 |
+| ip-api.com (HTTP) | 공인 IP(요청 자체) | 위치를 지정하지 않았을 때, 그리고 위치 설정 지도를 열 때마다(`IP 위치` 버튼용). 통신사 위치가 나오는 경우가 많음 |
 | NTP (pool.ntp.org 등) | 없음 | 시간 동기화 |
 | api.open-meteo.com (HTTPS, 인증서 검증 생략) | 반올림 좌표 | 키 불필요, 30분마다 |
 | nominatim.openstreetmap.org (HTTPS) | 지도에서 고른 좌표, 검색어 | 위치를 바꿀 때 한 번(지역 이름), 검색할 때 |
@@ -98,4 +103,5 @@ tools/upload_p4.py → 바뀌었을 때만 ffat 파티션(0x610000)에 기록 �
 안드로이드 탭 앱도 같은 서비스를 같은 방식으로 씁니다. 비공개 값은 `tools/android_panel.py config`로 앱 전용 저장소에만 넣습니다.
 
 비공개 값(EW11 주소, WiFi 이름·비밀번호, 날씨 위치)은 `HomePanel/local_config.h`에만 두며 git에 올리지 않습니다.
-패널에서 고른 위치는 기기 플래시(NVS `location`)에만 저장됩니다.
+패널에서 고른 위치는 기기 플래시(NVS `location`)에 저장되고, LANcap(집 안 망)을 거쳐 다른 패널과 LANcap의
+`settings.conf`에도 갑니다(인터넷으로는 나가지 않음).

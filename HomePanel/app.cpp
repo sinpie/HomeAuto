@@ -91,12 +91,23 @@ bool online() { return usbBridge() || (lancapLive && millis()-lastLancap < 30000
 // connects). A value received is applied here and never sent back. Shared now: the weather location (loc: lat|lon;
 // each panel looks the place name up itself). A change made without a LANcap link is kept and sent when it comes up
 // (LANcap does not undo it with its older stored value: it skips keys a panel sends in its first 2 s).
-char pendingShare[64] = "";   // not sent yet (no LANcap link)
+// lancapSend only queues the line: it can still be dropped if the link breaks before it is written, or sit in a dead
+// link's buffer. So a share stays in pendingShare until LANcap sends a line more than SHARE_SETTLE_MS after it was
+// queued on the same link (it pings every 10 s); if the link drops first, it is sent again on the next link (LANcap
+// passes an unchanged value on to no one, so a repeat costs nothing).
+char pendingShare[64] = "";   // not confirmed sent yet
+uint32_t shareQueuedAt = 0, shareLink = 0;   // when it was queued, and on which link (peer | 1), 0 = not queued
+constexpr uint32_t SHARE_SETTLE_MS = 1000;
+uint32_t lancapLinkSig() { const LancapStatus s = lancapStatus(); return s.connected ? s.peer | 1u : 0; }
+void shareTry() {   // queue the pending share on the current link
+  if(!*pendingShare) return;
+  const uint32_t link = lancapLinkSig();
+  if(link && lancapSend(pendingShare)) { shareQueuedAt = millis(); shareLink = link; }
+  else shareLink = 0;
+}
 void shareSetting(const char* key, const char* value) {
-  char line[64];
-  snprintf(line, sizeof(line), "SET|%s|%s", key, value);
-  if(lancapSend(line)) pendingShare[0] = 0;
-  else snprintf(pendingShare, sizeof(pendingShare), "%s", line);
+  snprintf(pendingShare, sizeof(pendingShare), "SET|%s|%s", key, value);
+  shareTry();
 }
 void shareLocation(float la, float lo) {
   char v[40];
@@ -109,7 +120,7 @@ void applySetting(const char* l) {
   float cla, clo; char name[8];
   weatherLocation(cla, clo, name, sizeof(name));
   if(fabs(cla - la) < 1e-4 && fabs(clo - lo) < 1e-4) return;   // already here: nothing to do (weather is not fetched again)
-  if(!strncmp(pendingShare, "SET|loc|", 8)) pendingShare[0] = 0;   // a newer value came from another panel
+  if(!strncmp(pendingShare, "SET|loc|", 8)) { pendingShare[0] = 0; shareLink = 0; }   // a newer value came from another panel
   weatherSetLocation(float(la), float(lo));   // saved like a pick, but not shared again
   dirty = true;
 }
@@ -588,6 +599,7 @@ void drawFlash() {
 // Text that is not a UI literal (place names from the map lookup, typed addresses, search results): FONT_TEXT has every
 // Hangul syllable at the caption's size and weight, the UI fonts only the characters of the firmware's own text.
 const Font& textFont() { return FONT_TEXT.count ? FONT_TEXT : FONT_CAPTION; }
+void fitText(int x, int y, int w, const char* s, uint16_t c, const Font& f);
 void drawClockCard(int x,int y,int w,int h) {
   glass(x, y, w, h, 26);
   struct tm now;
@@ -605,7 +617,7 @@ void drawClockCard(int x,int y,int w,int h) {
   }
   if(*skyPlace) {
     icon(ICON_BUILDING, S24, x+22, y+h-42, FAINT);
-    text(x+52, y+h-42, skyPlace, FAINT, textFont());   // a looked-up place name: any Hangul syllable
+    fitText(x+52, y+h-42, w-70, skyPlace, FAINT, textFont());   // a looked-up place name: any Hangul syllable, kept in the card
   }
 }
 
@@ -1080,13 +1092,14 @@ void drawWeather() {
   else if(age < 48 * 60) snprintf(ago, sizeof(ago), "%lu시간 전", (unsigned long)(age / 60));
   else snprintf(ago, sizeof(ago), "%lu일 전", (unsigned long)(age / 1440));
   snprintf(line, sizeof(line), "%s · Open-Meteo · %s 갱신%s", weather.place, ago, *weatherError() ? " · 갱신 실패" : "");
-  text(224, 554, line, FAINT, FONT_CAPTION);
+  fitText(224, 554, 780, line, FAINT, textFont());   // has the looked-up place name: any Hangul syllable
 }
 
 // ---------- location picker (map) ----------
 int pickerMissing = 0;   // tiles not drawn yet (retried every 10 s by a redraw)
 void pickerNormalize();
-struct Picker { bool open = false, moved = false, waitIp = false; int zoom = 13; double cx = 0, cy = 0; uint32_t gen = 0; } picker;
+struct Picker { bool open = false, moved = false, waitIp = false; int zoom = 13; double cx = 0, cy = 0; uint32_t gen = 0;
+                float startLa = 0, startLo = 0; } picker;   // the saved location it opened at (0, 0 = none)
 // Keep the map centre inside the world: wrap east-west, clamp north-south (Mercator limit).
 void pickerNormalize() {
   const double world = ldexp(256.0, picker.zoom);
@@ -1105,7 +1118,7 @@ void openPicker() {
   picker = Picker();
   // Starts at the saved location (user rule 2026-12-07: the location is shared with every panel, so OK without moving
   // must keep it). Only with nothing saved does it move to the IP estimate once that arrives ("IP 위치" still works).
-  picker.open = true; picker.waitIp = false;
+  picker.open = true; picker.waitIp = false; picker.startLa = la; picker.startLo = lo;
   if(la == 0 && lo == 0) { la = 37.5665f; lo = 126.978f; picker.zoom = 11; picker.waitIp = true; }   // nothing known: Seoul, then IP
   pickerCenter(la, lo);
   weatherRequestIpLocation();
@@ -1369,10 +1382,10 @@ void pickerTap(int x, int y) {
   if(inside(x,y,756,26,112,56)) { flash(756,26,112,56); kb.open = true; return; }
   if(inside(x,y,24,26,120,56)) { flash(24,26,120,56); picker.open = false; return; }
   if(inside(x,y,880,26,120,56)) {
-    // The map centre still on the saved location (within a pixel or so): keep the saved value as it is. The centre is
-    // only pixel-exact, so saving it would move the location a little and share that with every panel.
-    float sla, slo; char sname[8];
-    weatherLocation(sla, slo, sname, sizeof(sname));
+    // The map centre still on the location the picker opened at (within a pixel or so): change nothing. The centre is
+    // only pixel-exact, so saving it would move the location a little and share that with every panel; and if another
+    // panel's location arrived meanwhile, OK must not put the old one back.
+    const float sla = picker.startLa, slo = picker.startLo;
     if(sla != 0 || slo != 0) {
       double sx, sy;
       mapWorldPixel(std::min(85.0, std::max(-85.0, double(sla))), slo, picker.zoom, sx, sy);
@@ -1402,7 +1415,7 @@ void pickerTap(int x, int y) {
     flash(196,520,160,56);
     float la, lo; char name[8];
     weatherLocation(la, lo, name, sizeof(name));
-    if(la != 0 || lo != 0) pickerCenter(la, lo);
+    if(la != 0 || lo != 0) { pickerCenter(la, lo); picker.startLa = la; picker.startLo = lo; }   // OK here: no change
     picker.moved = true; picker.waitIp = false;
   }
 }
@@ -2142,10 +2155,15 @@ void loop() {
       lancapShown = lcSig; wallpadAddr[0] = 0; lancapRssi = 0;
       if(page == SETTINGS) dirty = true;
     }
+    if(*pendingShare) {   // a change not yet confirmed sent (made offline, or its link broke): see shareSetting
+      if(lcSig != shareLink) shareTry();                                     // new link (or none): queue it again
+      else if(lcSig && int32_t(lcs.lastAt - shareQueuedAt) > int32_t(SHARE_SETTLE_MS)) {   // LANcap spoke well after it:
+        pendingShare[0] = 0; shareLink = 0;                                                  // the link was alive
+      }
+    }
     // The link to LANcap is gone: everything that came from it shows "-" at once (floor, call state, wallpad address),
     // not after the 30 s silence timeout.
     // Lines still queued from a link that is gone are dropped too (they would mark LANcap live again).
-    if(lcs.connected && *pendingShare && lancapSend(pendingShare)) pendingShare[0] = 0;   // a change made offline
     { char l[64]; for(int k = 0; k < 8 && lancapPop(l, sizeof(l)); ++k) if(lcs.connected) bridgeLine(l, true); }
     if(!demo && !lcs.connected && lancapLive) {
       lancapLive = false; wallpadAddr[0] = 0; lancapRssi = 0;

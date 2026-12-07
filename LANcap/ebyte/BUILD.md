@@ -98,9 +98,9 @@ README.md의 "빌드 순서"를 실제로 돌린 절차와 함정까지 합친 �
 
 ## 엘리베이터 상태 조회(`ELEV_POLL`)
 
-사용자가 2026-12-06 채팅에서 **읽기 전용 상태 조회만** 승인했습니다(호출 송신은 승인 전이라 코드 없음). 그래서 `lancap-events`·`lancap-bridge`·
+사용자가 2026-12-06 채팅에서 **읽기 전용 상태 조회만** 승인했습니다(호출 송신은 승인 전이라 코드 없음 — 쓴 시점 기준, 같은 날 승인·구현됨: 아래 "엘리베이터 호출"). 그래서 `lancap-events`·`lancap-bridge`·
 `lancap.conf`·`lancap.config`의 해당 코드는 이미지에 들어갑니다. 이미지 기본값은 `ELEV_POLL=0`(꺼짐)이고, 켜는 것은 보드의 `lancap.conf`에서 합니다.
-범위·안전장치는 `../../ELEVATOR_PROTOCOL.md`의 "상태 조회(송신)" 절.
+범위·안전장치는 [ELEVATOR_PROTOCOL.md](ELEVATOR_PROTOCOL.md)의 "상태 조회(송신)" 절.
 
 - 커널에 `NET_SCHED`·`NET_CLS_ACT`·`NET_SCH_INGRESS`·`NET_CLS_U32`·`NET_ACT_GACT`가 필요합니다(`lancap.config`). 이 항목이 들어간 이미지부터 포함됩니다.
 - 학습값은 `/var/lib/lancap/learned.conf`에 저장됩니다(월패드 요청이 바뀔 때만, 저장하는 동안만 루트를 잠깐 rw). 위 "동작 중 SD에 쓰지 않는다"의 의도적 예외입니다.
@@ -108,10 +108,12 @@ README.md의 "빌드 순서"를 실제로 돌린 절차와 함정까지 합친 �
   `make-rootfs.sh`와 같은 명령(`tar -C work/rootfs --numeric-owner -czpf work/sdk/ubuntu/ubuntu_24.04.3.tar.gz .`)으로 묶은 뒤 `sudo ./build.sh`.
   패키지·드라이버·root 비밀번호·`panel.conf`는 직전 `make-rootfs.sh` 결과 그대로입니다. 그 외 변경(패키지, 비밀번호, 키)은 정식 절차로.
 - 이전 이미지는 `work\sdcard\update.prev.img`로 남겨 두었습니다(되돌리기용).
-- 시험: `scripts/test-elev-poll-netns.sh`(WSL, 네임스페이스). 실제 보드·서버에서는 아직 시험하지 않았습니다.
+- 시험: `scripts/test-elev-poll-netns.sh`(WSL, 네임스페이스). 실제 보드·서버: 2026-12-06 밤 브로커 이전 코드로 상태 조회가 응답을 받고 호출이 접수되어
+  도착을 봤습니다([ELEVATOR_PROTOCOL.md](ELEVATOR_PROTOCOL.md)). 지금 코드의 실제 서버 동작은 미확인([BROKER.md](BROKER.md) §8 "아직 확인하지 못한 것").
 
 ### 엘리베이터 호출(`ELEV_CALL`) — 사용자 요청 2026-12-06
 - 이미지 기본값은 꺼짐(`ELEV_CALL=0`). 켜려면 보드의 `/etc/lancap/lancap.conf`에서 `ELEV_CALL=1`(그리고 `ELEV_POLL=1`) 후 `lancap-events` 재시작.
 - 패드→LANcap 명령 채널(`C|seq|ct|tag`)이 추가되어 패드 펌웨어도 같이 올려야 호출 버튼이 동작합니다.
-- 시험: `scripts/test-elev-call-netns.sh`(18개), `scripts/test-elev-poll-netns.sh`(20개). 두 스크립트는 netns 이름을 공유하므로 **순서대로** 실행.
-- 실제 단지 서버에서의 호출은 아직 시험하지 않았습니다(사용자가 있는 상태에서 한 번 눌러 확인할 것).
+- 시험: `scripts/test-elev-call-netns.sh`, `scripts/test-elev-poll-netns.sh`. 두 스크립트는 netns 이름을 공유하므로 **순서대로** 실행.
+- 실제 단지 서버: 2026-12-06 밤 브로커 이전 코드로 패드의 호출이 접수되고 도착을 봤습니다. 지금(브로커) 코드로는 실제 서버에서
+  미확인입니다([BROKER.md](BROKER.md) §8).

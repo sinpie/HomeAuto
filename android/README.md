@@ -26,7 +26,7 @@ adb shell am start -n com.homepanel.tab/.MainActivity
 
 - 탭에서: 설정 → 애플리케이션 → HomePanel → 다른 앱 위에 표시 → 허용
 - 또는 PC에서: `adb shell appops set com.homepanel.tab SYSTEM_ALERT_WINDOW allow`
-- 확인: `py -3 toolsndroid_panel.py cmd AUTOSTART` → `AUTOSTART|ready`
+- 확인: `py -3 tools\android_panel.py cmd AUTOSTART` → `AUTOSTART|ready`
 - 화면 잠금은 "없음"으로(PIN 등이 있으면 잠금을 풀어야 부팅 완료 알림이 옴). PIN이 없는 탭은 PC에서
   `adb shell locksettings set-disabled true`(되돌리기 `false`).
 - 실측(SM-T500): 삼성은 부팅 완료 알림을 일반 앱에 늦게 줌 → `adb reboot` 뒤 약 1분 30초에 패널 화면이 뜸.
@@ -56,17 +56,24 @@ py -3 tools\android_panel.py config
 ## LANcap 수신감도
 
 설정 화면의 `LANcap … WiFi -54dBm`은 LANcap이 보내는 `WIFI|<dBm>` 줄로 표시합니다(모르면 `-dBm`, 링크가 끊기면 지움).
-LANcap 쪽 송신과 P4 표시는 각각 LANcap·P4 세션에서 진행 중이며, 그 전까지는 `-dBm`입니다.
+LANcap은 연결 직후와 3 dB 이상 바뀔 때 보내고, P4도 같은 줄을 설정 화면 LANcap 칸에 표시합니다.
 
 ## 설정 공유 (다른 탭·P4와 실시간 동기)
 
 기기 고유 설정(밝기 등)을 뺀 모든 설정을 LANcap 연결로 주고받습니다. 지금 공유하는 설정은 **날씨 위치** 하나입니다.
 
-- 이 기기에서 바꾸면 `SET|loc|<lat>|<lon>`을 LANcap 세션(암호화·인증)으로 보냄. 연결이 없으면 보관했다가 연결되면 보냄.
+- 이 기기에서 바꾸면 `SET|loc|<lat>|<lon>`을 LANcap 세션(암호화·인증)으로 보냄. 보낸 뒤 LANcap이 1초 넘게 지나 줄을 하나
+  보낼 때까지(10초마다 PING) 보관하고, 그 전에 링크가 끊기면 새 링크로 다시 보냄(큐에 넣은 줄은 끊기면 사라지거나 죽은 링크에
+  남을 수 있음). 연결이 없으면 보관했다가 연결되면 보냄.
+- 위치 고르기에서 `OK`는 지금 저장된 값이 아니라 **지도를 연 위치**와 비교(그 사이 다른 패널 위치가 와도 `OK`가 옛 값으로 되돌리지 않음).
+- 위치 고르기 지도는 저장된 위치에서 열림. 저장된 위치가 없을 때만 IP 추정 위치로 이동(IP 위치는 `IP 위치` 버튼용으로 열 때마다 요청).
+  지도를 열린 위치에서 움직이지 않고 `OK`를 누르면 아무것도 바꾸거나 공유하지 않음(사용자 결정 2026-12-07).
 - 받은 `SET|` 줄은 적용만 하고 다시 보내지 않음(메아리 방지).
 - LANcap 브로커가 키마다 최신 값을 저장(재부팅 후 유지)하고 보낸 패널을 뺀 모든 패널에 전달, 새로 연결된 패널에는 1~2 s 뒤
   저장 값을 보냄(그 사이 그 패널이 보낸 키는 건너뜀: 연결 없을 때 바꾼 값이 옛 값으로 덮이지 않음). P4도 같은 줄을 주고받음
-  (위치를 고르면 보내고, 받으면 적용만). 규칙: [LANcap/ebyte/BROKER.md](../LANcap/ebyte/BROKER.md) §8.
+  (위치를 고르면 보내고, 받으면 적용만; 보관·재전송 규칙도 탭과 같음).
+  규칙: [LANcap/ebyte/BROKER.md](../LANcap/ebyte/BROKER.md) §8.
+- 실기기: P4 → 탭 확인(2026-12-07), PC 가짜 패널의 `SET|loc`도 탭 적용. 탭 → P4도 화면 조작으로 확인(2026-12-07).
 
 ## 디버그 포트 (P4의 USB 시리얼 대신)
 
@@ -80,7 +87,8 @@ py -3 tools\android_panel.py shot shot.png
 
 | 명령 | 응답 |
 |---|---|
-| `NET` / `DEV` / `ASSETS` | P4와 같은 형식 |
+| `NET` | `NET|mode|android`, `NET|lancap|…`, `NET|state|…`, `NET|ip|<탭 IP>|rssi|…|ew11|…`, `NET|done`. P4와 형식이 다름(`NET SCAN`·WiFi 끊김 이유·`NET|loc` 없음) |
+| `DEV` / `ASSETS` | P4와 같은 형식 |
 | `AUTOSTART` | `ready` 또는 `needs_overlay_permission` |
 | `PERF` | 그리기 시간(마지막·최대)·프레임 수·힙 |
 | `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts` |
@@ -128,4 +136,4 @@ py -3 tools\android_panel.py shot shot.png
 - 브리지 `PING`/`RING`, 지도(가로·세로): 끌기·확대(위성+글자)·검색·결과 선택·취소.
 - 실제 버스: 난방 설정 온도 ±1(위 참고). LANcap 전원 재시작 뒤 자동 재연결.
 - **확인 못 함(일부러)**: 실제 가스 잠그기(원격으로 못 엶), 실제 조명·콘센트·환기(이 집은 응답 없는 장치), 
-  엘리베이터 호출(수동 시험 항목), 다른 패널과의 설정 동기(브로커·P4 미구현).
+  엘리베이터 호출(수동 시험 항목). 설정 동기는 양방향 확인(위 "설정 공유").

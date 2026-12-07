@@ -44,7 +44,8 @@
 #   pad -> LANcap (commands): C|<seq>|<hex ciphertext>|<hex tag>, seq = 1, 2, 3.. per connection,
 #     tag = HMAC-SHA256(kmac, "P2L|" seq(4B,BE) ciphertext) cut to 16 bytes, keystream block b = HMAC-SHA256(kenc,
 #     "P" seq(4B,BE) b(4B,BE)). A bad line, tag or sequence drops the link.
-# Lines (plaintext, <= 63 bytes each; the framed line is <= 127 bytes).
+# Lines (plaintext, <= 63 bytes each; the framed line is then <= 2 + 10 + 1 + 126 + 1 + 32 = 172 bytes: panels accept
+# up to 191, this side up to 300).
 #   v1 (every panel until it sends SUB; the HomePanel firmware of 2026-12-06):
 #   PING                       every 10 s (the panel counts every line as a sign of life)
 #   ELEV|<floor>|<dir>|<call>  floor 0 = unknown; dir -1 down / 0 stopped / 1 up; call 1 = a call was made
@@ -463,6 +464,26 @@ sub set_wallpad {   # how: proven (the wallpad's own elevator request or the sav
 # up (the cables may have been moved). Roles the other way round: swap (SIDES=auto) or keep not sending (SIDES=fixed).
 my ($sides_ok, $sides_how, $sides_at, $sides_off) = (0, '', NEVER, undef);
 my ($sides_warned, $fixed_warned, %arp_t, %carrier) = (0, 0);   # "poll waits" logged / "SIDES=fixed, wrong cables" logged
+my $carrier_at = NEVER;   # last link change: frames captured before it may still be queued, so no votes just after it
+my %arrived;              # source MAC => [port it last ARRIVED on, time]: where a device really is (see payload)
+my %req_skip_logged;      # requests not taken as the wallpad's, logged once per MAC
+my @req_wait;             # requests whose sender's arrival port is not known yet: [payload args, smac, dmac, time]
+sub payload;
+sub req_retry {   # after the arrival captures were read: decide the waiting requests
+	my @w = @req_wait; @req_wait = ();
+	for my $r (@w) {
+		my ($args, $smac, $dmac, $t) = @$r;
+		if ($arrived{$smac}) {
+			my @save = ($cur_smac, $cur_dmac);
+			($cur_smac, $cur_dmac) = ($smac, $dmac); payload(@$args); ($cur_smac, $cur_dmac) = @save;
+		}
+		elsif (time - $t < 3) { push @req_wait, $r }
+		else {
+			logmsg("request from $smac not taken: that MAC was not seen arriving on $cfg{LAN_IF}")
+				unless $req_skip_logged{$smac}++ || keys(%req_skip_logged) > 32;
+		}
+	}
+}
 # Started again by a swap moments ago: the roles were just proven by the frames that caused it.
 if ($sides_auto && %sides_rec && ($sides_rec{AT} // '') =~ /^-?\d+$/ && time - $sides_rec{AT} < 15) {
 	($sides_ok, $sides_how, $sides_at) = (1, 'found just before this start', $sides_rec{AT} + 0);
@@ -492,6 +513,7 @@ sub sides_swap {
 }
 sub side_vote {   # $role ('wallpad' or 'apartment') was seen on port $if
 	my ($if, $role, $how) = @_;
+	return if time - $carrier_at < 3;   # may be a frame captured before the link change (old cable layout)
 	my $wall = $role eq 'wallpad' ? $if : other_if($if);
 	if ($wall eq $cfg{LAN_IF}) {
 		logmsg("ports confirmed: apartment $cfg{WAN_IF}, wallpad $cfg{LAN_IF} ($how)") unless $sides_ok;
@@ -506,6 +528,11 @@ sub side_line {   # one line of "tcpdump -e -Q in" on port $if
 	my ($if, $l) = @_;
 	return unless $l =~ /^\S+ ([0-9a-f]{2}(?::[0-9a-f]{2}){5}) > \S+ ethertype (\w+) \(0x[0-9a-f]+\), length \d+: (.*)$/;
 	my ($smac, $et, $rest) = ($1, $2, $3);
+	if (!$arrived{$smac} && keys(%arrived) >= 256) {   # bounded: drop the oldest
+		my ($old) = sort { $arrived{$a}[1] <=> $arrived{$b}[1] } keys %arrived;
+		delete $arrived{$old};
+	}
+	$arrived{$smac} = [$if, time];
 	if (defined $wp_mac && $smac eq $wp_mac) {
 		side_vote($if, 'wallpad', "the wallpad MAC arrives on $if");
 	} elsif (defined $hop_mac && $smac eq $hop_mac) {
@@ -534,7 +561,7 @@ sub carrier_tick {   # a link went down or up: the cables may have been moved, c
 		my $old = $carrier{$if};
 		$carrier{$if} = $v;
 		next if !defined $old || $old eq $v;
-		%arp_t = ();
+		%arp_t = (); %arrived = (); $carrier_at = time;
 		next unless $sides_ok;
 		$sides_ok = 0;
 		logmsg("ports: the link on $if went down or up; nothing is sent until the roles are confirmed again");
@@ -677,6 +704,20 @@ sub payload {
 	my @b = unpack('C*', $p);
 	my $hex = join(' ', map { sprintf '%02x', $_ } @b);
 	if ($dport == $port && @b == 13 && $b[0] == 0x2f) {   # wallpad -> server
+		# This capture sees LAN_IF in both directions, so a neighbour's request flooded from the apartment side (unknown
+		# unicast) looks the same. Only a request whose sender MAC ARRIVES on the wallpad port (LAN_IF: confirmed, or as
+		# configured before the first confirmation, which this very request provides) is the wallpad's: otherwise it must
+		# not prove an address, teach the poll, or start a call wait.
+		my $a = $arrived{$cur_smac};
+		if (!$a) {   # its arrival line (another capture) may not be read yet: decide when it is (req_retry), within 3 s
+			push @req_wait, [[@_], $cur_smac, $cur_dmac, time] if @req_wait < 8;
+			return;
+		}
+		if ($a->[0] ne $cfg{LAN_IF}) {
+			logmsg("request from $cur_smac not taken: that MAC arrives on $a->[0], not the wallpad port $cfg{LAN_IF}")
+				unless $req_skip_logged{$cur_smac}++ || keys(%req_skip_logged) > 32;
+			return;
+		}
 		$last_wp_conn = time;
 		set_wallpad($src, $cur_smac, 'proven');   # the request itself proves the wallpad's address (STATUS.md: also learned from the elevator query)
 		if ($poll_on && !$poll_off && $sport >= $pbase && $sport < $pbase + 64) {
@@ -808,6 +849,9 @@ sub inet_csum {
 sub tx_frame {   # one TCP segment from the wallpad's address to the server, out of the apartment port only
 	my ($flags, $seq, $ack, $data, $opts) = @_;
 	$data //= ''; $opts //= '';
+	# The last gate for every frame (request, ACK, FIN, RST of a poll or call already in progress): never with the port
+	# roles unconfirmed (a cable moved mid-poll: WAN_IF may now face the wallpad) or with the kill switch on.
+	return 0 unless sides_ready() && !-e '/run/lancap-poll-off';
 	unless ($txs) {
 		my $ix = do { open(my $f, '<', "/sys/class/net/$cfg{WAN_IF}/ifindex") or return 0; my $v = <$f>; chomp $v; $v };
 		socket(my $s, 17, 3, 0) or do { logmsg("poll: raw socket: $!"); return 0 };   # PF_PACKET, SOCK_RAW, send only
@@ -1175,6 +1219,7 @@ while (1) {
 		side_line($s->{if}, $1) while $s->{buf} =~ s/^([^\n]*)\n//;
 		$s->{buf} = '' if length $s->{buf} > 4096;
 	}
+	req_retry() if @req_wait;
 	if ($pcap && $ready{fileno $pcap}) {
 		my $n = sysread($pcap, my $d, 65536);
 		die "lancap-events: tcpdump (poll) ended\n" unless $n;

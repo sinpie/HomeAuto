@@ -420,13 +420,14 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     var pickerWaitIp = false
     var pickerStart: Triple<Double, Double, Int>? = null; private set   // lat, lon, zoom to open at
     var pickerGen = 0; private set
+    private var pickerOpenedOnNone = true   // opened with nothing saved (then any OK is a real pick)
     fun openPicker() {
         val (la, lo) = weatherSvc.location().let { it.first to it.second }
         val none = la == 0.0 && lo == 0.0
         pickerStart = if (none) Triple(37.5665, 126.978, 11) else Triple(la, lo, 13)   // nothing known: Seoul
         // Starts at the saved location (user rule 2026-12-07: the location is shared with every panel, so OK without
         // moving must keep it). Only with nothing saved does it move to the IP estimate once that arrives.
-        pickerWaitIp = none
+        pickerWaitIp = none; pickerOpenedOnNone = none
         pickerOpen = true; pickerGen++
         weatherSvc.requestIpLocation()
         searchState = SearchState.IDLE; searchResults = emptyList()
@@ -435,8 +436,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     fun closePicker() { pickerOpen = false; dirty = true }
     fun pickLocation(lat: Double, lon: Double) {
         val l = ((lon + 180) % 360 + 360) % 360 - 180
-        val (sla, slo) = weatherSvc.location().let { it.first to it.second }
-        if ((sla != 0.0 || slo != 0.0) && abs(sla - lat) < 1e-5 && abs(slo - l) < 1e-5) {   // OK without moving: keep it, share nothing
+        // OK with the map still on the location it opened at: change and share nothing. Compared with where it opened, not
+        // with the saved value now: if another panel's location arrived meanwhile, OK must not put the old one back.
+        val start = pickerStart
+        if (!pickerOpenedOnNone && start != null && abs(start.first - lat) < 1e-5 && abs(start.second - l) < 1e-5) {
             pickerOpen = false; dirty = true; return
         }
         weatherSvc.setLocation(lat, l)
@@ -449,10 +452,20 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     // a change made here is sent as SET|key|value; LANcap keeps the newest value and passes it to the other panels
     // (and to a panel when it connects). A value received is applied here and not sent back. Shared now: the weather
     // location ("loc": lat|lon; each panel looks the place name up itself).
-    var pendingShare: String? = null; private set   // not sent yet (no LANcap link): sent when it comes up
+    // lancap.send only queues the line: it is dropped if the link breaks first, or may sit in a dead link's buffer. So a
+    // share stays pending until LANcap sends a line more than 1 s after it was queued on the same link (it pings every
+    // 10 s); if the link drops first it is sent again on the next one (LANcap passes an unchanged value to no one).
+    var pendingShare: String? = null; private set   // not confirmed sent yet
+    private var shareQueuedAt = 0L
+    private var shareLink = ""   // the link it was queued on ("" = not queued)
+    private fun shareTry() {
+        val line = pendingShare ?: return
+        val s = lancap.status()
+        if (s.connected && lancap.send(line)) { shareQueuedAt = nowMs(); shareLink = s.peer } else shareLink = ""
+    }
     private fun shareSetting(key: String, value: String) {
-        val line = "SET|$key|$value"
-        pendingShare = if (lancap.send(line)) null else line
+        pendingShare = "SET|$key|$value"
+        shareTry()
     }
     private fun applySetting(l: String) {
         val p = l.split('|')
@@ -462,7 +475,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 if (la !in -90.0..90.0 || lo !in -180.0..180.0) return
                 val (cla, clo, _) = weatherSvc.location()
                 if (kotlin.math.abs(cla - la) < 1e-4 && kotlin.math.abs(clo - lo) < 1e-4) return
-                pendingShare = null   // the newest value is the one LANcap has
+                pendingShare = null; shareLink = ""   // the newest value is the one LANcap has
                 weatherSvc.setLocation(la, lo)
                 dirty = true
             }
@@ -688,7 +701,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         wallpad = wallpadLink.snapshot()
         val lcs = lancap.status(); lancapStatus = lcs
         val lcSig = if (lcs.connected) lcs.peer else ""
-        if (lcs.connected) pendingShare?.let { if (lancap.send(it)) pendingShare = null }
+        if (pendingShare != null) {   // a change not yet confirmed sent (made offline, or its link broke)
+            if (lcSig != shareLink) shareTry()   // new link (or none): queue it again
+            else if (lcSig.isNotEmpty() && lcs.lastAt - shareQueuedAt > 1000) { pendingShare = null; shareLink = "" }   // LANcap spoke after it
+        }
         if (lcSig != lancapShown) { lancapShown = lcSig; wallpadAddr = ""; lancapRssi = 0; if (page == Page.SETTINGS) dirty = true }   // new or lost link: an old address no longer holds
         // Lines still queued from a link that is gone are dropped too (they would mark LANcap live again).
         repeat(8) { val l = lancap.pop() ?: return@repeat; if (lcs.connected) bridgeLine(l, true) }

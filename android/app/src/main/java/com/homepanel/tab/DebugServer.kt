@@ -33,7 +33,12 @@ class DebugServer(private val port: Int, private val handler: (String) -> List<S
         }, "debug-port").apply { isDaemon = true; start() }
     }
 
-    fun broadcast(line: String) { for (w in clients) { w.print(line + "\n"); w.flush() } }
+    // Called on the main thread (elevator/office calls, SYNC): a socket write there throws NetworkOnMainThreadException
+    // (and a slow client would block the UI), so the lines go out on one writer thread, in order.
+    private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "debug-out").apply { isDaemon = true } }
+    fun broadcast(line: String) {
+        writer.execute { for (w in clients) synchronized(w) { w.print(line + "\n"); w.flush() } }
+    }
 
     private fun serve(s: Socket) {
         s.use {

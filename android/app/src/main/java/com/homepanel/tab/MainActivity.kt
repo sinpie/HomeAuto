@@ -92,7 +92,14 @@ class MainActivity : ComponentActivity(), PanelHost {
 
     override fun onResume() { super.onResume(); controller.resumed(); loop.removeCallbacks(tick); loop.post(tick) }
     override fun onPause() { loop.removeCallbacks(tick); super.onPause() }
-    override fun onDestroy() { multicast?.release(); wifiLock?.release(); super.onDestroy() }
+    override fun onDestroy() {
+        multicast?.release(); wifiLock?.release(); super.onDestroy()
+        // The links, the weather and the debug port run on threads that have no stop. Finished for good (Back on this
+        // root screen): end the process, so a relaunch does not start a second LANcap link (the two would replace each
+        // other at LANcap over and over), a second EW11 connection and a debug port that cannot bind.
+        // (Configuration changes do not recreate this activity: see configChanges in the manifest.)
+        if (isFinishing) android.os.Process.killProcess(android.os.Process.myPid())
+    }
 
     override fun setBrightness(percent: Int) {
         // 0 = the backlight's minimum. Never 0.0f: some devices switch the backlight off at 0.

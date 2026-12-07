@@ -121,7 +121,7 @@ py -3 tools\lancap_rx.py COMx --wireshark --out cap.pcapng
 콘솔 출력 예:
 
 ```
-A-onboard> 02:..:55 > ff:..:ff ARP who-has 192.168.0.1 tell 192.168.0.10 (60 B)
+A-onboard> 02:..:55 > ff:..:ff ARP who-has <gw> tell <host> (60 B)
 STAT A-onboard link=up rx=120 bytes=... fwd=120 fail=0 nolink=0
 ```
 

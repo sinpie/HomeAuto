@@ -1,16 +1,16 @@
-# LANcap 전체 이미지 OTA (2026-12-06, 구현됨·호스트 시험 통과·보드 미시험)
+# LANcap 전체 이미지 OTA (2026-12-06, 구현됨·호스트 시험 통과·보드에서 끝까지 확인)
 
 요구: 커널·rootfs까지 무선으로 교체. **허가받은 사람만**: OTA 전용 PC 앱 + 암호 입력. 실패하면 SD를 직접 다시 씀(사용자 승인).
 
-## 현재 구조 (확인됨)
+## OTA 도입 전 구조 (확인됨)
 - SD GPT: uboot(0x2000, 4MB) / boot(0x4000, 12MB, 커널 zboot.img) / rootfs(0x10000~끝, 첫 부팅에 `grow`).
 - 커널 명령행은 DTB에 고정: `root=/dev/mmcblk0p3 rootfstype=ext4 rootwait`. 루트는 읽기 전용 ext4(`ro,noatime`).
 - rootfs.ext4 229MB, update.img 239MB. 커널에 `BLK_DEV_INITRD=y`, `INITRAMFS_SOURCE=""`(initramfs 없음).
-- 보드 RAM, 이미지 크기 대비 여유 공간: **아직 확인하지 않음**(보드 접속 필요).
+- 보드 RAM, 이미지 크기 대비 여유 공간: 설계 당시 미확인. 이후 보드에서 OTA가 여러 번 끝까지 동작함을 확인([STATUS.md](STATUS.md)).
 
 ## 방식: 스테이징 파티션 + initramfs 플래셔
 돌고 있는 루트는 자기 자신을 덮어쓸 수 없으므로:
-1. SD를 **한 번** 새 배치로 기록: uboot / boot / rootfs(고정 크기, 예: 512MB) / **ota**(나머지, ext4, 평소 마운트 안 함).
+1. SD를 **한 번** 새 배치로 기록: uboot / boot / rootfs(고정 512MB) / config(64MB, `/var/lib/lancap`, OTA 뒤에도 유지) / **ota**(나머지 = p5, ext4, 평소 마운트 안 함).
 2. 갱신: PC 앱이 암호화된 이미지를 Wi-Fi로 보드의 ota 파티션에 올림 → 보드가 검증 → 표식 파일 기록 → 재부팅.
 3. 커널에 내장한 **initramfs**가 루트를 마운트하기 전에 ota 표식을 보고, 이미지를 복호·검증해 rootfs(p3)와 boot(p2)에 씀(rootfs 먼저, boot는 마지막), 표식 삭제 후 정상 부팅.
    전원이 끊겨도 표식이 남아 있어 다음 부팅에 처음부터 다시 씀(rootfs 쓰는 도중 중단은 복구됨).
@@ -40,9 +40,9 @@
 | `ota/lancap-ota.c` | 보드: `stage`(암호를 shadow의 root 해시와 대조 → 복호·검증 → ota 파티션에 저장), `status`, `cancel`. 5회 실패 10분 잠금 |
 | `ota/ota-init.c` | initramfs `/init`(정적): 저장된 이미지를 다시 검증해 rootfs → boot 순으로 쓰고 재부팅, 없으면 루트를 마운트해 `/sbin/init` |
 | `scripts/build-ota.sh` | 위 두 바이너리를 SDK 툴체인으로 빌드, initramfs 목록 생성(`work/ota-build/`) |
-| `sdk-overlay/.../parameter-lancap-sdmmc.txt` | SD 배치: uboot / boot / rootfs(512MB 고정) / ota(나머지) |
+| `sdk-overlay/.../parameter-lancap-sdmmc.txt` | SD 배치: uboot / boot / rootfs(512MB 고정) / config(64MB) / ota(나머지) |
 | `rootfs/overlay/etc/systemd/system/lancap-ota-format.service` | 첫 부팅에 ota 파티션을 ext4로 포맷(없을 때만) |
-| `ota/test-ota.sh` | 호스트 시험(46개): 암호, 변조, 잘림, 순서 바뀜, 버전, 잠금, 플래셔 |
+| `ota/test-ota.sh` | 호스트 시험: 암호, 변조, 잘림, 순서 바뀜, 버전, 잠금, 플래셔 |
 
 ## 쓰는 법
 1. 새 이미지를 만든 뒤 `work/` 에 `update.img`(SD용)와 `ota-version`이 생김. OTA 패키지는 같은 빌드의 `boot.img`/`rootfs.img`로 만듦:
@@ -51,11 +51,12 @@
 2. `py ota/lancap_ota.py push lancap.lota --host <보드 주소> --apply` (root 암호 입력)
 3. 보드가 재부팅하며 initramfs가 씀(1~2분, 전원 끄지 말 것). 끝나면 새 이미지로 부팅.
    버전은 설치된 것보다 커야 함(이미지 빌드 시각이 자동으로 들어감).
+- 한 번에: `py ota/lancap_ota.py update --host <보드 주소>`(암호화·업로드·적용·확인, `--no-apply`면 올리기만).
 
 ## 한계·주의
 - **처음 한 번은 SD를 새로 써야 함**(새 배치 + initramfs 커널). 그 뒤부터 무선.
 - boot(커널)를 쓰는 짧은 순간(12MB)에 전원이 끊기면 SD 재기록이 필요.
-- 보드에서의 실제 동작(포맷 서비스, 마운트, 플래시, 재부팅)은 **아직 시험하지 않았음**. 호스트 시험은 파일/가짜 장치로만 함.
+- 보드에서 여러 번 끝까지 동작함을 확인(업로드 → 플래시 → 재부팅, 설정 파티션 유지: [STATUS.md](STATUS.md)). 호스트 시험은 파일/가짜 장치로 함.
 - 암호 보호 범위는 네트워크 경로. SD를 물리적으로 만지면 막지 못함.
 
 ## 스크립트·설정만 바꿀 때: OTA 없이 `lancap_deploy.py`

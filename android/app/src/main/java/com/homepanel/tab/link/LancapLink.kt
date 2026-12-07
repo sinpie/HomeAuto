@@ -30,7 +30,7 @@ data class LancapStatus(val enabled: Boolean = false, val connected: Boolean = f
 class LancapLink(private val net: NetworkInfo) {
     companion object {
         const val LINE = 64           // plaintext event line, <= 63 bytes
-        const val FRAME = 128         // framed line, <= 127 bytes
+        const val FRAME = 192         // framed line, <= 191 bytes (a 63-byte line frames to 172)
         const val STEP_MS = 5000L     // HELLO and OK must each arrive within this
         const val SILENT_MS = 30000L  // LANcap pings every 10 s: drop after 30 s without a frame
         const val RETRY_MS = 5000L    // after a failed or dropped connection

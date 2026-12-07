@@ -9,6 +9,9 @@
                        └── HomePanel (최대 8대, ebyte/BROKER.md)
 ```
 
+eth0(아파트)/eth1(월패드)은 예상 기본값입니다. 실행 중 들어오는 프레임으로 확인하고, 반대로 꽂혔으면 스스로 바꿉니다
+(`SIDES=auto`, [ebyte/BROKER.md](ebyte/BROKER.md) §8 "포트 방향"). 확인 전에는 유선으로 아무것도 보내지 않습니다.
+
 ## 폴더
 
 | 폴더 | 내용 | 상태 |
