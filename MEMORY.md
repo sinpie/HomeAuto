@@ -42,6 +42,8 @@
 - 앱을 다시 설치한 뒤 LANcap 재연결에 약 2분 걸린 적이 있음(그동안 PC에서도 비콘 20초간 안 들림). 원인 미확인.
   LANcap 전원 재시작 뒤에는 바로 재연결.
 - 탭 화면이 꺼져(doze) 있으면 screencap이 흰 화면 → `adb shell input keyevent KEYCODE_WAKEUP`.
+- 탭에 H.263 디코더 있음(`c2.android.h263.decoder` 등, 352×288까지). 가짜 영상 서버로 CIF 15fps 디코딩·표시 확인(2026-12-07).
+- 탭은 기본 방향이 세로: `user_rotation 0` = 세로, `1` = 가로(자동 회전 끈 상태에서).
 
 ### 인터넷
 - IP 위치(ip-api.com)는 통신사 위치를 줌(실제와 다른 도시로 나옴) → 위치는 설정값으로.

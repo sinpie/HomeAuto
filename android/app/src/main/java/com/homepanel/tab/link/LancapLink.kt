@@ -37,6 +37,7 @@ class LancapLink(private val net: NetworkInfo) {
 
         fun lancapEvent(s: String) = s == "PING" || s == "ELEVERR" || s == "OFFICEERR" ||
             s.startsWith("ELEV|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") || s.startsWith("WIFI|") ||
+            s.startsWith("DOOR|") || s.startsWith("CAR|") ||   // lobby door calls and car arrivals (receive only)
             s.startsWith("SET|")   // shared settings relayed by LANcap from another panel
 
         fun hmac(key: ByteArray, data: ByteArray): ByteArray =

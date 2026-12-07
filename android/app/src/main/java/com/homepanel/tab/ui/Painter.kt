@@ -128,6 +128,11 @@ class Painter(res: Resources, val measurer: TextMeasurer, val moon: MoonRender) 
         if (clipY < 1e8f) d.clipRect(0f, 0f, d.size.width, py(clipY)) { drawCircle(color(c, alpha), r * u, Offset(px(cx), py(cy))) }
         else d.drawCircle(color(c, alpha), r * u, Offset(px(cx), py(cy)))
     }
+    /** A picture stretched into the box (x, y, w, h). */
+    fun image(b: ImageBitmap, x: Number, y: Number, w: Number, h: Number) {
+        d.drawImage(b, IntOffset.Zero, IntSize(b.width, b.height), IntOffset(px(x.toFloat()).roundToInt(), py(y.toFloat()).roundToInt()),
+            IntSize((w.toFloat() * u).roundToInt(), (h.toFloat() * u).roundToInt()), filterQuality = androidx.compose.ui.graphics.FilterQuality.Low)
+    }
     fun span(x: Number, y: Number, w: Number, c: Int, alpha: Int) = shape(x, y, w, 1, 0, c, alpha)
     fun divider(x: Number, y: Number, w: Number) = span(x, y, w, WHITE, 28)
     fun dim() = d.drawRect(Color(0f, 0f, 0f, 0.625f))

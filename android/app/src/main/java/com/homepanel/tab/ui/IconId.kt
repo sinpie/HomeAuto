@@ -55,4 +55,5 @@ enum class IconId(val res: Int) {
     SEARCH(R.drawable.ic_search),
     BACKSPACE(R.drawable.ic_backspace),
     SHIFT(R.drawable.ic_shift),
+    CAR(R.drawable.ic_car),
 }

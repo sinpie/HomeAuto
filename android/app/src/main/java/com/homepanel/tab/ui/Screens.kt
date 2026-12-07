@@ -5,6 +5,7 @@ import com.homepanel.tab.astro.Eclipse
 import com.homepanel.tab.astro.SkyPass
 import com.homepanel.tab.astro.moonPhaseName
 import com.homepanel.tab.astro.Astro
+import com.homepanel.tab.core.CallEntry
 import com.homepanel.tab.core.CardKind
 import com.homepanel.tab.core.ControlCard
 import com.homepanel.tab.core.DOOR_NAMES
@@ -18,6 +19,10 @@ import com.homepanel.tab.link.CommandKind
 import com.homepanel.tab.link.CommandState
 import com.homepanel.tab.link.IntercomPhase
 import com.homepanel.tab.link.LinkState
+import com.homepanel.tab.link.VideoLink
+import android.graphics.Bitmap
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import com.homepanel.tab.link.nowMs
 import java.util.Calendar
 import kotlin.math.abs
@@ -41,7 +46,25 @@ class Screens(private val p: Painter, private val c: PanelController, private va
 
     private val pageIcons = mapOf(Page.HOME to IconId.HOME, Page.WEATHER to IconId.CLOUD_SUN, Page.BOILER to IconId.FLAME,
         Page.CONTROL to IconId.POWER, Page.CALLS to IconId.BELL, Page.SETTINGS to IconId.GEAR)
-    private val doorIcons = listOf(IconId.DOOR, IconId.BUILDING, IconId.PARKING)
+    private val doorIcons = listOf(IconId.DOOR, IconId.BUILDING, IconId.PARKING, IconId.BUILDING)
+    // calls page: which page of the history, and the photo shown large ("" = none)
+    private var callsPage = 0
+    private var photoOpen = ""
+    private val photos = LinkedHashMap<String, ImageBitmap>()
+    private var frameSrc: Bitmap? = null; private var frameImg: ImageBitmap? = null
+    private fun photo(name: String): ImageBitmap? {
+        if (name.isEmpty()) return null
+        photos[name]?.let { return it }
+        val b = c.calls.loadPhoto(name)?.asImageBitmap() ?: return null   // not written yet: tried again next time
+        photos[name] = b
+        while (photos.size > 24) photos.remove(photos.keys.first())
+        return b
+    }
+    private fun videoFrame(): ImageBitmap? {
+        val f = c.video.frame ?: return null
+        if (f !== frameSrc) { frameSrc = f; frameImg = f.asImageBitmap() }
+        return frameImg
+    }
 
     fun draw() {
         drawPage()
@@ -63,6 +86,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         drawNotice()
         if (c.gasConfirm) drawGasConfirm()
         if (c.activeRing >= 0) drawRingOverlay()
+        else if (photoOpen.isNotEmpty()) drawPhoto()
         p.drawFlash()
     }
 
@@ -723,6 +747,19 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     }
 
     // ---------- calls ----------
+    private fun dayText(at: Long, clock: String = ""): String {
+        val t = Calendar.getInstance().apply { timeInMillis = at }
+        val now = Calendar.getInstance()
+        val hm = clock.ifEmpty { "%02d:%02d".format(t.get(Calendar.HOUR_OF_DAY), t.get(Calendar.MINUTE)) }
+        val today = t.get(Calendar.YEAR) == now.get(Calendar.YEAR) && t.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
+        return if (today) hm else "${t.get(Calendar.MONTH) + 1}/${t.get(Calendar.DAY_OF_MONTH)} $hm"
+    }
+    private fun outcomeText(e: CallEntry) = when {
+        e.car -> if (e.kind == "in") "번호 끝 ${e.plate}" else "번호 끝 ${e.plate} · 알 수 없는 알림"
+        e.outcome == "open" -> "월패드에서 문 열림"
+        e.outcome == "talk" -> "월패드에서 받음"
+        else -> ""
+    }
     private fun drawCalls() {
         c.seeCalls()
         val h = if (portrait) 640f else 406f
@@ -730,24 +767,48 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         val x = contentX; val w = contentW
         p.glass(x, y0, w, h, 26)
         p.icon(IconId.BELL, S24, x + 32, y0 + 24, MUTED)
-        p.text(x + 66, y0 + 22, "출입문 호출 기록", TEXT)
-        val ic = c.devices().intercom
+        p.text(x + 66, y0 + 22, "방문 호출 · 차량 입차", TEXT)
+        val list = c.callEntries()
         val max = if (portrait) 8 else 5
+        val pages = maxOf(1, (list.size + max - 1) / max)
+        if (callsPage >= pages) callsPage = pages - 1
+        var right = x + w - 32
+        if (pages > 1) {   // page buttons (44 px targets)
+            p.iconCenter(IconId.DOWN, S24, right - 22, y0 + 34, if (callsPage < pages - 1) TEXT else FAINT)
+            p.hit(right - 44, y0 + 12, 44, 44) { _, _ -> if (callsPage < pages - 1) callsPage++ }
+            p.iconCenter(IconId.UP, S24, right - 74, y0 + 34, if (callsPage > 0) TEXT else FAINT)
+            p.hit(right - 96, y0 + 12, 44, 44) { _, _ -> if (callsPage > 0) callsPage-- }
+            p.rightText(right - 104, y0 + 24, "${callsPage + 1}/$pages", MUTED, Font.CAPTION)
+            right -= 104 + p.textWidth("${callsPage + 1}/$pages", Font.CAPTION) + 16
+        }
+        val ic = c.devices().intercom
         val phase = when (ic.phase) {
             IntercomPhase.RINGING -> if (ic.ringDoor == 1) "현관 벨 울리는 중" else "1층 현관 벨 울리는 중"
             IntercomPhase.CALL -> "인터폰 통화 중"; IntercomPhase.BUSY -> "다른 인터폰 사용 중"
-            else -> "일방 호출 · 최근 ${max}건"
+            else -> ""
         }
-        p.rightText(x + w - 32, y0 + 24, phase, if (ic.phase == IntercomPhase.IDLE) FAINT else WARN, Font.CAPTION)
-        if (c.rings.isEmpty()) { p.centerText(x, y0 + h / 2 - 14, w, "호출 기록이 없습니다", FAINT); return }
-        for (i in 0 until min(c.rings.size, max)) {
-            val r = c.rings[i]
+        if (phase.isNotEmpty()) p.rightText(right, y0 + 24, phase, WARN, Font.CAPTION)
+        if (list.isEmpty()) { p.centerText(x, y0 + h / 2 - 14, w, "호출 기록이 없습니다", FAINT); return }
+        for (i in 0 until min(list.size - callsPage * max, max)) {
+            val e = list[callsPage * max + i]
             val y = y0 + 66 + i * 66
             p.divider(x + 32, y, w - 64)
             p.circle(x + 58, y + 33, 24, WHITE, 30)
-            p.iconCenter(doorIcons[r.door], S32, x + 58, y + 33, TEXT)
-            p.text(x + 98, y + 20, DOOR_NAMES[r.door], TEXT)
-            p.rightText(x + w - 32, y + 22, c.formatAgo(r.at), MUTED, Font.CAPTION)
+            p.iconCenter(if (e.car) IconId.CAR else doorIcons[e.door], S32, x + 58, y + 33, TEXT)
+            val title = if (e.car) "차량 입차" else DOOR_NAMES[e.door]
+            val sub = outcomeText(e)
+            if (sub.isEmpty()) p.text(x + 98, y + 20, title, TEXT)
+            else { p.text(x + 98, y + 8, title, TEXT); p.text(x + 98, y + 36, sub, MUTED, Font.CAPTION) }
+            val day = dayText(e.at, if (e.car) e.time else "")
+            p.rightText(x + w - 32, y + 22, day, MUTED, Font.CAPTION)
+            val img = if (e.car) null else photo(e.photo)
+            if (img != null) {   // the caller's picture: tap to see it large
+                val tx = x + w - 32 - p.textWidth(day, Font.CAPTION) - 16 - 76
+                p.image(img, tx, y + 6, 72, 54)
+                p.shape(tx, y + 6, 72, 54, 6, WHITE, 60, 1f)
+                val name = e.photo
+                p.hit(x + 32, y + 1, w - 64, 64, flash = false) { _, _ -> photoOpen = name }
+            }
         }
     }
 
@@ -836,6 +897,45 @@ class Screens(private val p: Painter, private val c: PanelController, private va
 
     // ---------- overlays ----------
     private fun drawRingOverlay() {
+        if (c.ringStation.isEmpty()) { drawRingCompact(); return }
+        // A lobby call from LANcap: the caller's video (all panels see it while it rings) and the call's details.
+        // Answering and the door button come with LANcap's stage 2; until then the call is taken on the wallpad.
+        p.dim(); p.modal()
+        val pw = if (portrait) 560f else 860f; val ph = if (portrait) 780f else 440f
+        val x = designW / 2 - pw / 2; val y = designH / 2 - ph / 2
+        p.shape(x, y, pw, ph, 34, GLASS, 236)
+        p.shape(x, y, pw, ph, 34, WARN, 200, 2f)
+        val vw = if (portrait) 512f else 528f; val vh = vw * 3 / 4
+        val vx = x + 24; val vy = y + 24
+        p.shape(vx, vy, vw, vh, 18, BLACK, 200)
+        val img = videoFrame()
+        if (img != null && c.ringVideo) p.image(img, vx, vy, vw, vh)
+        else {
+            val st = c.video.state
+            val msg = when {
+                !c.ringVideo -> "영상 없음 · LANcap 연결 필요"
+                st == VideoLink.State.CONNECTING || (st == VideoLink.State.LIVE) -> "영상 연결 중"
+                st == VideoLink.State.FAILED -> "영상을 받을 수 없습니다"
+                else -> "영상이 끝났습니다"
+            }
+            p.centerText(vx, vy + vh / 2 - 14, vw, msg, FAINT)
+        }
+        p.shape(vx, vy, vw, vh, 18, WHITE, 50, 1.2f)
+        val ix = if (portrait) x else vx + vw; val iw = if (portrait) pw else pw - (vw + 24)
+        val iy = if (portrait) vy + vh + 12 else y + 20
+        p.circle(ix + iw / 2, iy + 64, 44, WARN, 40)
+        p.circle(ix + iw / 2, iy + 64, 34, WARN)
+        p.iconCenter(doorIcons[c.activeRing], S56, ix + iw / 2, iy + 64, ON_WARN)
+        p.centerText(ix, iy + 124, iw, "방문 호출", WARN, Font.CAPTION)
+        p.centerText(ix, iy + 152, iw, DOOR_NAMES[c.activeRing], TEXT, Font.TITLE)
+        p.centerText(ix, iy + 196, iw, c.formatAgo(c.activeRingAt), MUTED, Font.CAPTION)
+        p.centerText(ix, iy + 222, iw, "통화·문 열림은 월패드에서", FAINT, Font.CAPTION)
+        val bw = if (portrait) 260f else iw - 48
+        val bx = ix + iw / 2 - bw / 2; val by = y + ph - 24 - 68
+        p.button(bx, by, bw, 68, "닫기", ACCENT, 256, ON_ACCENT, IconId.CHECK)
+        p.hit(bx, by, bw, 68) { _, _ -> c.dismissRing() }
+    }
+    private fun drawRingCompact() {
         p.dim(); p.modal()
         val x = designW / 2 - 250; val y = designH / 2 - 212
         p.shape(x, y, 500, 424, 34, GLASS, 236)
@@ -848,5 +948,18 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         p.centerText(x, y + 242, 500, "일방 호출 · ${c.formatAgo(c.activeRingAt)}", MUTED, Font.CAPTION)
         p.button(x + 120, y + 324, 260, 68, "확인", ACCENT, 256, ON_ACCENT, IconId.CHECK)
         p.hit(x + 120, y + 324, 260, 68) { _, _ -> c.dismissRing() }
+    }
+    private fun drawPhoto() {
+        val img = photo(photoOpen) ?: run { photoOpen = ""; return }
+        p.dim(); p.modal()
+        val ih = min(512f * 3 / 4, designH - 40 - 48 - 92)   // 4:3, fits the screen with the close button
+        val pw = ih * 4 / 3 + 48
+        val ph = ih + 48 + 92
+        val x = designW / 2 - pw / 2; val y = designH / 2 - ph / 2
+        p.shape(x, y, pw, ph, 34, GLASS, 236)
+        p.shape(x, y, pw, ph, 34, WHITE, 60, 1.2f)
+        p.image(img, x + 24, y + 24, pw - 48, ih)
+        p.button(x + pw / 2 - 130, y + ph - 24 - 68, 260, 68, "닫기", ACCENT, 256, ON_ACCENT, IconId.CHECK)
+        p.hit(x + pw / 2 - 130, y + ph - 24 - 68, 260, 68) { _, _ -> photoOpen = "" }
     }
 }

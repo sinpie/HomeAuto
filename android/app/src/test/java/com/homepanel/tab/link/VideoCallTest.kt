@@ -1,0 +1,63 @@
+package com.homepanel.tab.link
+
+import com.homepanel.tab.core.CallEntry
+import com.homepanel.tab.core.CallFormat
+import com.homepanel.tab.link.LancapLink.Companion.fromHex
+import com.homepanel.tab.link.LancapLink.Companion.hmac
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class VideoCallTest {
+    // Test key of LANcap/ebyte/tests/fake_viewer.py (never the real PANEL_KEY); nonces fixed for the vector.
+    private val key = fromHex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")!!
+    private val nl = fromHex("0102030405060708")!!
+    private val np = fromHex("1112131415161718")!!
+    private val kenc = hmac(key, "venc|".toByteArray() + nl + np)
+    private val kmac = hmac(key, "vmac|".toByteArray() + nl + np)
+    // seq 1, plaintext "S8003" + 40 x "x" (two keystream blocks), made with the algorithm of fake_viewer.py
+    private val body = fromHex("0000000151cb8c13fbc5086fdcf14b5773d8e828339ce88330335f886cf01da5cfa8eaaa77c48c9127936d62c3a0cbd3d242aec6adba6cbccbc5192ff803b33a20")!!
+
+    @Test fun recordOpensLikeTheReferenceViewer() {
+        val pt = VideoLink.openRecord(body, 1, kenc, kmac)
+        assertArrayEquals(("S8003" + "x".repeat(40)).toByteArray(), pt)
+    }
+    @Test fun recordWithWrongSeqOrTagIsRefused() {
+        assertNull(VideoLink.openRecord(body, 2, kenc, kmac))
+        val bad = body.copyOf(); bad[bad.size - 1] = (bad[bad.size - 1].toInt() xor 1).toByte()
+        assertNull(VideoLink.openRecord(bad, 1, kenc, kmac))
+        val flipped = body.copyOf(); flipped[6] = (flipped[6].toInt() xor 1).toByte()
+        assertNull(VideoLink.openRecord(flipped, 1, kenc, kmac))
+        assertNull(VideoLink.openRecord(body.copyOf(20), 1, kenc, kmac))
+    }
+    @Test fun h263PictureSize() {
+        // first bytes of a CIF picture (ffmpeg's H.263 encoder): PSC, TR, PTYPE source format 3
+        assertEquals(352 to 288, VideoLink.h263Size(fromHex("000080020c042692")!!))
+        assertEquals(176 to 144, VideoLink.h263Size(fromHex("0000800208")!!))
+        assertNull(VideoLink.h263Size(fromHex("000084020c")!!))   // not a picture start code
+        assertNull(VideoLink.h263Size(fromHex("000080021c")!!))   // format 7: extended PTYPE
+    }
+    @Test fun yuvGreyAndColour() {
+        val out = IntArray(4)
+        VideoLink.yuvToArgb(ByteArray(4) { 235.toByte() }, 2, byteArrayOf(128.toByte()), byteArrayOf(128.toByte()), 1, 1, 2, 2, out)
+        assertTrue(out.all { (it ushr 24) == 0xFF && ((it shr 16) and 0xFF) >= 253 && ((it shr 8) and 0xFF) >= 253 && (it and 0xFF) >= 253 })
+        VideoLink.yuvToArgb(ByteArray(4) { 81 }, 2, byteArrayOf(90), byteArrayOf(240.toByte()), 1, 1, 2, 2, out)   // BT.601 red
+        val r = (out[0] shr 16) and 0xFF; val g = (out[0] shr 8) and 0xFF; val b = out[0] and 0xFF
+        assertTrue("red $r $g $b", r > 240 && g < 10 && b < 10)
+    }
+    @Test fun lancapAcceptsDoorAndCarLines() {
+        assertTrue(LancapLink.lancapEvent("DOOR|ring|8003"))
+        assertTrue(LancapLink.lancapEvent("CAR|in|18:32|1234"))
+    }
+    @Test fun callHistoryLinesRoundTrip() {
+        val v = CallEntry(false, 1765100000000, 1, "8003", "talk", "v1765100000000.jpg")
+        val c = CallEntry(true, 1765100100000, time = "18:32", plate = "1234", kind = "in")
+        assertEquals(v, CallFormat.parse(CallFormat.line(v)))
+        assertEquals(c, CallFormat.parse(CallFormat.line(c)))
+        assertNull(CallFormat.parse("V\tx\t1\t\t\t"))
+        assertNull(CallFormat.parse("V\t1\t9\t\t\t"))   // no such door
+        assertNull(CallFormat.parse("garbage"))
+    }
+}

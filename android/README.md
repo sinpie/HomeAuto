@@ -75,6 +75,23 @@ LANcap은 연결 직후와 3 dB 이상 바뀔 때 보내고, P4도 같은 줄을
   규칙: [LANcap/ebyte/BROKER.md](../LANcap/ebyte/BROKER.md) §8.
 - 실기기: P4 → 탭 확인(2026-12-07), PC 가짜 패널의 `SET|loc`도 탭 적용. 탭 → P4도 화면 조작으로 확인(2026-12-07).
 
+## 공동현관 호출·차량 입차 (LANcap 1단계: 수신만, 2026-12-07)
+
+LANcap이 공동현관 통화(H.323)와 단지 서버의 입차 알림을 보고 알려 줍니다. 형식: `lancap-events` 머리말 "Intercom", "Video".
+
+- `RING|1`(1층 공동현관) 다음 `DOOR|ring|<장치>`: 화면이 밝아지고 가운데 호출 팝업. LANcap 목록에 없는 장치는 `DOOR|ring`만
+  오며 "공동현관"으로 표시.
+- 팝업 왼쪽(세로 화면은 위)에 호출 영상: LANcap TCP 8893에 패널 링크와 같은 키로 인증(이름표 `VP|`/`VL|`, 키 `venc|`/`vmac|`),
+  암호화 레코드의 H.263 그림을 플랫폼 디코더(`video/3gpp`)로 풀어 그림. 울리는 동안만 연결, 아무것도 보내지 않음(AUTH 뒤).
+- 첫 그림은 그 호출의 사진으로 저장(`files/calls/v<시각>.jpg`). 팝업을 먼저 닫아도 첫 그림까지는(최대 20초) 받음.
+- `DOOR|talk|<장치>|wallpad`(월패드가 받음)·`DOOR|open|…`(문 열림): 팝업을 닫고 알림. `DOOR|end`: 팝업 닫기.
+- `CAR|in|<hh:mm>|<번호 끝 4자리>`: 기록에 "차량 입차"로 추가(팝업 없음, 메뉴 점 표시).
+- "방문 호출" 페이지: 방문 호출·차량 입차를 최신순으로 쌓음(앱 재시작 뒤에도 유지, 최대 100개, 페이지 넘김).
+  사진이 있는 줄을 누르면 크게 봄. 월패드에서 받음/문 열림이면 줄에 표시.
+- **아직 없음(LANcap 2단계)**: 탭에서 받기·문 열기·음성(G.723.1). 그 전까지 통화·문열림 버튼은 숨김("통화·문 열림은 월패드에서").
+- 실기기 확인(2026-12-07): PC 가짜 영상 서버(시험 H.263 CIF 15fps, `adb reverse`)로 팝업 영상(6초 144장)·사진 저장·
+  `DOOR|talk` 팝업 닫기·`CAR|in` 기록·사진 크게 보기·재설치 뒤 기록 유지, 가로·세로. **실제 공동현관 호출로는 아직 확인 못 함.**
+
 ## 디버그 포트 (P4의 USB 시리얼 대신)
 
 앱은 **127.0.0.1:8890에서만** 듣습니다(네트워크에서는 접속 불가). PC에서 `adb forward`로 연결합니다.
@@ -91,12 +108,14 @@ py -3 tools\android_panel.py shot shot.png
 | `DEV` / `ASSETS` | P4와 같은 형식 |
 | `AUTOSTART` | `ready` 또는 `needs_overlay_permission` |
 | `PERF` | 그리기 시간(마지막·최대)·프레임 수·힙 |
-| `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts` |
+| `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts`·`ring_station`·`video`(IDLE/CONNECTING/LIVE/ENDED/FAILED)·`frames`·`photo`·`calls` |
+| `CALLS` | 최근 기록 8개(`CALLS|V|<epoch ms>|<문>|<장치>|<talk/open>|<사진>`, `CALLS|C|<epoch ms>|in|<hh:mm>|<4자리>`)와 영상 상태 |
+| `VIDEOHOST|host:port` | 시험용: 영상 접속 주소를 바꿈(빈 값 = LANcap). 앱을 다시 시작하면 사라짐 |
 | `PAGE|HOME` 등 | 페이지 이동 |
 | `TAP|x|y` | 설계 좌표 터치(손가락과 같이 깨우기·고스트 규칙을 거침), `TAP|done`/`TAP|ignored` |
 | `PAN|dx|dy` | 지도 끌기 |
 | `CONFIG|ew11|host|port`, `CONFIG|lancap|<64hex>|port`, `CONFIG|place|이름|lat|lon`, `CONFIG|dim|<0..100>`, `CONFIG|show` | 설정 |
-| `PING`, `ELEV|…`, `RING|…`, `OFFICE|…` | `tools/ha_bridge.py`와 같은 브리지 줄 |
+| `PING`, `ELEV|…`, `RING|…`, `OFFICE|…`, `DOOR|…`, `CAR|…` | `tools/ha_bridge.py`와 같은 브리지 줄(`DOOR`·`CAR`는 시험용) |
 | `SHOT` | 대신 `adb exec-out screencap -p` |
 
 ## 구조 (`app/src/main/java/com/homepanel/tab/`)
@@ -106,6 +125,8 @@ py -3 tools\android_panel.py shot shot.png
 | `core/PanelController.kt` | 화면 상태·동작·밝기 규칙·디버그 명령 (`app.cpp`) |
 | `link/WallpadLink.kt` | EW11 버스 수신·명령 빌더·대기열·응답 확인 (`wallpad_link.cpp`). 버스 송신은 이 파일에만 |
 | `link/LancapLink.kt` | LANcap 비콘·HMAC 인증·암호화 줄 (`wallpad_link.cpp`의 lancap) |
+| `link/VideoLink.kt` | LANcap 호출 영상(TCP 8893, 수신만)·H.263 디코딩 |
+| `core/CallLog.kt` | 방문 호출·차량 입차 기록(파일, 사진) |
 | `weather/Weather.kt`, `weather/MapTiles.kt` | Open-Meteo·IP 위치·지명 검색, Esri 지도 타일 (`weather.cpp`, `geo_map.cpp`) |
 | `astro/` | 해·달·행성·식 계산 (`astro.cpp`) |
 | `ui/Painter.kt`, `ui/Screens.kt`, `ui/MapView.kt`, `ui/MoonRender.kt` | 그리기 (`gfx.cpp`, 화면 함수들) |

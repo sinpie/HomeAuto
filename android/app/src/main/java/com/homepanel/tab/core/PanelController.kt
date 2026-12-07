@@ -18,6 +18,7 @@ import com.homepanel.tab.link.EntranceState
 import com.homepanel.tab.link.GasState
 import com.homepanel.tab.link.HeatZone
 import com.homepanel.tab.link.LancapLink
+import com.homepanel.tab.link.VideoLink
 import com.homepanel.tab.link.LightGroup
 import com.homepanel.tab.link.LinkState
 import com.homepanel.tab.link.OutletState
@@ -42,7 +43,8 @@ import kotlin.math.roundToLong
 
 enum class Page(val title: String) { HOME("홈"), WEATHER("날씨"), BOILER("보일러"), CONTROL("제어"), CALLS("방문 호출"), SETTINGS("설정") }
 
-val DOOR_NAMES = listOf("현관", "1층 현관", "지하주차장 문")
+// 0..2 = the panels' RING|<n> doors; 3 = a lobby station LANcap has no index for (INTERCOM_DOORS)
+val DOOR_NAMES = listOf("현관", "1층 현관", "지하주차장 문", "공동현관")
 // Heating rooms = wallpad heating groups 1..4 (group 1 living room confirmed by a set-temperature sweep; 2-4 named by the owner).
 val ROOM_NAMES = listOf("거실", "안방", "컴퓨터방", "아이방")
 val WEEKDAYS = listOf("일", "월", "화", "수", "목", "금", "토")
@@ -77,13 +79,15 @@ interface PanelHost {
 }
 
 class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val weatherSvc: Weather, val sky: SkyCache,
-                      val config: Config, private val host: PanelHost) {
+                      val config: Config, private val host: PanelHost, val calls: CallLog, val video: VideoLink) {
     companion object {
         const val IDLE_DIM_MS = 60_000L
         const val GHOST_MS = 3_000L
         const val DIM_SHADE = 0.88f     // black over the picture while dark
         const val GHOST_RADIUS = 40f    // design px
         const val REPLY_TIMEOUT_MS = 6000L; const val NOTICE_MS = 4000L; const val RING_SHOW_MS = 60000L
+        const val VIDEO_RING_SHOW_MS = 180000L   // a lobby call: LANcap ends it (DOOR|end); LANcap's own limit is 180 s
+        const val CAPTURE_WAIT_MS = 20000L       // after the popup is closed the video runs on only for the photo
         const val DEMO_HOME_FLOOR = 12
         const val SNAPSHOT_FRESH_MS = 30000L
         const val ZONE_STALE_MS = 15000L
@@ -141,7 +145,18 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     var activeRing = -1; private set
     var activeRingAt = 0L; private set
     var totalRings = 0; var seenRings = 0
-    val lastRingAt = LongArray(3)
+    val lastRingAt = LongArray(4)
+    // The call on screen, when LANcap told its lobby station (DOOR|ring|<station>): video and the history entry.
+    var ringStation = ""; private set
+    var ringVideo = false; private set          // LANcap video was asked for this call
+    var ringPhoto = false; private set          // the call's entry has its picture
+    private var ringEntry: CallEntry? = null    // history entry of the call on screen (or of the video still running)
+    private var videoEntry: CallEntry? = null   // the entry the running video's first picture goes to
+    private var videoStartedAt = 0L
+    private var seenCapture = 0
+    var videoHost = ""                          // debug override for the video address (host:port), "" = LANcap
+    private val demoCalls = ArrayList<CallEntry>()
+    fun callEntries(): List<CallEntry> = if (demo) demoCalls else calls.entries
     var page = Page.HOME; private set
     var brightness = 80; private set
     var gasConfirm = false; private set
@@ -187,7 +202,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     private var saved: Triple<List<Ring>, LongArray, Pair<Int, Int>>? = null
     fun setDemo(on: Boolean) {
         // the call history while in demo is the demo's own: restored afterwards
-        if (on && !demo) saved = Triple(rings.toList(), lastRingAt.copyOf(), totalRings to seenRings)
+        if (on && !demo) { saved = Triple(rings.toList(), lastRingAt.copyOf(), totalRings to seenRings); demoCalls.clear() }
+        if (on != demo) { stopCallVideo(); ringEntry = null }
         else if (!on && demo) saved?.let { rings.clear(); rings.addAll(it.first); it.second.copyInto(lastRingAt); totalRings = it.third.first; seenRings = it.third.second; activeRing = -1 }
         demo = on; bridge = false; lancapLive = false; clearLiveState()
         if (demo) { elev.floor = 1; demoDevices = demoSample(); demoRooms.clear(); demoRooms.addAll(listOf(RoomView(true, true, 24, 22), RoomView(true, false, 18, 25), RoomView(true, false, 23, 23), RoomView(true, true, 27, 23))) }
@@ -205,7 +221,11 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         entrance = EntranceState(true, 1, 0, 0, 1))
     fun devices(): WallpadSnapshot = if (demo) demoDevices else wallpad
 
-    fun addRing(door: Int) {
+    fun addRing(door: Int, station: String = "") {
+        stopCallVideo()
+        val e = CallEntry(false, System.currentTimeMillis(), door, station)
+        if (demo) demoCalls.add(0, e) else calls.add(e)
+        ringEntry = e; ringStation = station; ringVideo = false; ringPhoto = false
         rings.add(0, Ring(door, nowMs()))
         while (rings.size > 8) rings.removeAt(rings.size - 1)
         ++totalRings
@@ -215,8 +235,77 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         host.setBrightness(100)   // wake the screen for a visitor call
         dirty = true
     }
-    fun dismissRing() { activeRing = -1; lastTouchAt = nowMs(); if (!dimmed) host.setBrightness(brightness); dirty = true }
+    fun dismissRing() {
+        activeRing = -1; ringStation = ""; ringEntry = null
+        lastTouchAt = nowMs(); if (!dimmed) host.setBrightness(brightness); dirty = true
+        if (video.capture != null || videoEntry == null) stopCallVideo()   // else it runs on until the first picture (the photo)
+    }
     fun testRing() { if (demo) addRing(totalRings % 3) }
+
+    // ---------- lobby calls and car arrivals from LANcap (receive only) ----------
+    private fun startCallVideo() {
+        val e = ringEntry ?: return
+        if (videoEntry === e && video.active()) return   // the same call again
+        val override = videoHost.split(':')
+        val host = if (videoHost.isNotEmpty()) override[0] else if (lancapStatus.connected) lancapStatus.peer else ""
+        val port = if (videoHost.isNotEmpty()) override.getOrNull(1)?.toIntOrNull() ?: VideoLink.PORT else VideoLink.PORT
+        if (host.isEmpty() || config.lancapKey.length != 64) return
+        video.start(host, port, config.lancapKey)
+        videoEntry = e; videoStartedAt = nowMs(); seenCapture = video.captureSerial; ringVideo = true; dirty = true
+    }
+    private fun stopCallVideo() { if (videoEntry != null || video.active()) { video.stop(); videoEntry = null; dirty = true } }
+    private fun updateEntry(e: CallEntry?, change: (CallEntry) -> CallEntry): CallEntry? {
+        if (e == null) return null
+        val n = change(e)
+        if (demo) { val i = demoCalls.indexOfFirst { it === e }; if (i >= 0) demoCalls[i] = n } else calls.replace(e, n)
+        if (ringEntry === e) ringEntry = n
+        if (videoEntry === e) videoEntry = n
+        return n
+    }
+    private fun doorLine(l: String) {
+        val f = l.split('|')
+        val st = f.getOrNull(2)?.takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) } ?: return
+        val by = f.getOrNull(3) ?: ""
+        when (f[1]) {
+            "ring" -> {
+                // LANcap sends RING|<n> (a listed station) just before DOOR|ring: that call gets the station
+                if (activeRing >= 0 && ringStation.isEmpty() && nowMs() - activeRingAt < 3000 && ringEntry?.car == false) {
+                    ringStation = st; updateEntry(ringEntry) { it.copy(station = st) }
+                } else if (!(activeRing >= 0 && ringStation == st)) addRing(3, st)
+                startCallVideo()
+            }
+            "talk", "open" -> {
+                val mine = if (ringStation == st) ringEntry else calls.entries.firstOrNull { !it.car && it.station == st && System.currentTimeMillis() - it.at < 600000 }
+                updateEntry(mine) { it.copy(outcome = if (f[1] == "open" || it.outcome == "open") "open" else "talk") }
+                if (activeRing >= 0 && ringStation == st) {   // answered elsewhere: the call is that device's now
+                    dismissRing()
+                    notice(if (by == "wallpad") (if (f[1] == "open") "월패드에서 문을 열었습니다" else "월패드에서 호출을 받았습니다") else "다른 단말에서 호출을 받았습니다")
+                }
+            }
+            "end" -> if (activeRing >= 0 && ringStation == st) dismissRing()
+        }
+        dirty = true
+    }
+    private fun carLine(l: String) {
+        val m = Regex("""CAR\|(in|\?)\|(\d{2}:\d{2})\|(\d{4})""").matchEntire(l) ?: return
+        calls.add(CallEntry(true, System.currentTimeMillis(), time = m.groupValues[2], plate = m.groupValues[3], kind = m.groupValues[1]))
+        ++totalRings; dirty = true
+    }
+    private fun checkCallVideo() {
+        if (video.captureSerial != seenCapture) {
+            seenCapture = video.captureSerial
+            val bmp = video.capture
+            val e = videoEntry
+            if (bmp != null && e != null && e.photo.isEmpty() && !demo) {
+                val n = calls.attachPhoto(e, bmp)
+                if (ringEntry === e) ringEntry = n
+                videoEntry = n
+                if (ringEntry === n) ringPhoto = true
+            }
+            dirty = true
+        }
+        if (videoEntry != null && activeRing < 0 && (video.capture != null || !video.active() || nowMs() - videoStartedAt > CAPTURE_WAIT_MS)) stopCallVideo()
+    }
 
     // ---------- navigation ----------
     fun navPages(): List<Page> = Page.entries.filter { it != Page.CONTROL || controlVisible() }
@@ -637,6 +726,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             }
             l == "OFFICEERR" -> { office.pending = false; office.failedAt = nowMs() }
             Regex("""RING\|([0-2])""").matches(l) -> { addRing(l.last() - '0'); return }
+            l.startsWith("DOOR|") -> { doorLine(l); return }
+            l.startsWith("CAR|") -> { carLine(l); return }
             else -> return
         }
         if (!before.same(elev) || officeBefore != listOf(office.calling, office.pending, office.failedAt)) dirty = true
@@ -671,7 +762,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         }
         val ageMin = if (elev.snapshot) (nowMs() - elev.changedAt) / 60000 else 0
         if (elevStale() != staleShown || ageMin != ageShown) { staleShown = elevStale(); ageShown = ageMin; dirty = true }
-        if (activeRing >= 0 && nowMs() - activeRingAt > RING_SHOW_MS) dismissRing()
+        if (activeRing >= 0 && nowMs() - activeRingAt > (if (ringStation.isNotEmpty()) VIDEO_RING_SHOW_MS else RING_SHOW_MS)) dismissRing()
+        checkCallVideo()
         if (noticeAt != 0L && now - noticeAt > 3000) { noticeAt = 0; dirty = true }
         if ((bridge || lancapLive) && !online()) { bridge = false; lancapLive = false; clearLiveState(); dirty = true }
         else {
@@ -805,7 +897,12 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 out += "DEV|done"
             }
             line == "ASSETS" -> out += "ASSETS|ok"
-            line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|lancap_rssi|$lancapRssi|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches"
+            line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|lancap_rssi|$lancapRssi|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches|ring_station|${ringStation.ifEmpty { "-" }}|video|${video.state}|frames|${video.frames}|photo|$ringPhoto|calls|${callEntries().size}"
+            line.startsWith("VIDEOHOST|") -> { videoHost = line.substring(10).trim(); out += "VIDEOHOST|${videoHost.ifEmpty { "lancap" }}" }
+            line == "CALLS" -> {
+                for (e in callEntries().take(8)) out += "CALLS|" + CallFormat.line(e).replace('\t', '|')
+                out += "CALLS|video|${video.state}|records|${video.records}|rejected|${video.rejected}|end|${video.endReason.ifEmpty { "-" }}"
+            }
             line.startsWith("PAGE|") -> Page.entries.firstOrNull { it.name == line.substring(5) }?.let { go(it); out += "OK" }
             line.startsWith("CONFIG|") -> out += configLine(line)
             else -> bridgeLine(line, false)

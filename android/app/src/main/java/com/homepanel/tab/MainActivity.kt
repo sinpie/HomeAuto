@@ -12,11 +12,13 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.homepanel.tab.core.CallLog
 import com.homepanel.tab.core.Config
 import com.homepanel.tab.core.PanelController
 import com.homepanel.tab.core.PanelHost
 import com.homepanel.tab.core.SkyCache
 import com.homepanel.tab.link.LancapLink
+import com.homepanel.tab.link.VideoLink
 import com.homepanel.tab.link.WallpadLink
 import com.homepanel.tab.ui.DrawStats
 import com.homepanel.tab.ui.MapView
@@ -39,6 +41,7 @@ class MainActivity : ComponentActivity(), PanelHost {
     private var multicast: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var ticks = 0
+    private val framePosted = java.util.concurrent.atomic.AtomicBoolean(false)
     private val tick = object : Runnable { override fun run() {
         controller.tick()
         if (++ticks % 8 == 0 && !(controller.pickerOpen && map.searchOpen)) hideBars()   // the keyboard brings the bars back
@@ -75,7 +78,10 @@ class MainActivity : ComponentActivity(), PanelHost {
         val weather = Weather(net, config)
         val tiles = MapTiles { controller.invalidate() }
         map = MapView(tiles)
-        controller = PanelController(WallpadLink(net), LancapLink(net), weather, SkyCache(), config, this)
+        val calls = CallLog(java.io.File(filesDir, "calls").apply { mkdirs() }).apply { load() }
+        // a new video picture: redraw on the main thread at once (at most one redraw waiting)
+        val video = VideoLink { if (framePosted.compareAndSet(false, true)) loop.post { framePosted.set(false); controller.refresh() } }
+        controller = PanelController(WallpadLink(net), LancapLink(net), weather, SkyCache(), config, this, calls, video)
         debug = DebugServer(config.debugPort) { line -> debugLine(line) }
         debug.start()
         controller.start()
