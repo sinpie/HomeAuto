@@ -3,7 +3,8 @@
 #
 # Receive side: tcpdump on LAN_IF (the wallpad port), text mode, nothing stored. The bridge has no address and
 # LANcap never uses its own address on the wired ports. The ONLY frames it ever originates there are the optional
-# elevator STATUS polls and the pad's elevator CALLs (user approval 2026-12-06): see "Elevator status poll" below.
+# elevator STATUS polls and the pad's elevator CALLs (user approval 2026-12-06): see "Elevator status poll" below; and,
+# only with INTERCOM_RELAY=1, the frames of a lobby door call a panel answered ("Intercom relay").
 # Everything else goes over Wi-Fi (wlan0) only. Which port faces the wallpad is checked from the frames that arrive on
 # each port, and nothing is sent until that is confirmed; cables plugged the other way round are handled ("port roles").
 #
@@ -74,6 +75,75 @@
 #                  connect) is newer than the stored one and must not be undone. A panel applies it, never sends it back.
 #   Keys: loc = <lat>|<lon>, decimal degrees (weather location; each panel looks the place name up itself).
 # Format of v1 agreed with the HomePanel session (2026-12-06).
+#
+# Intercom (user request 2026-12-07, stage 1 = RECEIVE ONLY: nothing is sent on the wired side for it). Seen on the
+# wire 2026-12-07: the lobby door station calls the wallpad over H.323: TCP to the wallpad port 1720 (TPKT + Q.931,
+# H.245 tunnelled), then RTP: video H.263 (payload type 34, RFC 2190) from the caller, audio G.723.1 both ways.
+#   Q.931 SETUP from the caller        -> it rings. Calling party number "<building>*<station>#": only the station is
+#                                         used (the building number stays private). The wallpad answers Q.931 CONNECT
+#                                         at once (video starts while it rings), so that is not "answered".
+#   INFORMATION from the wallpad with the text CONNECT -> answered on the wallpad; with OPEN -> door opened there
+#                                         (both seen for the 1F lobby call of 20:59, user confirmed).
+#   RELEASE COMPLETE, FIN/RST, or no signalling for INTERCOM_MAX (180) s -> the call is over.
+#   v1 lines:  RING|<0..2>  (only for a station listed in INTERCOM_DOORS=<station>:<index>,..: the panels' existing
+#                           door alert, 0 home door, 1 lobby 1F, 2 parking-level door)
+#              DOOR|ring|<station>   DOOR|talk|<station>|wallpad   DOOR|open|<station>|wallpad   DOOR|end|<station>
+#   v2 topic door = idle | ring,<station> | talk,<station>,<by> | open,<station>,<by>
+#   Rule (user 2026-12-07): every device rings; only the device that answers gets the call (video, door button). A call
+#   answered on the wallpad therefore ends the video for the panels. Answering and opening from a panel is stage 2.
+# Car alerts (receive only): the complex server opens TCP to the wallpad port 7001 and sends 32 bytes: 16 header bytes
+#   + ASCII YYYYMMDDhhmm + the plate's last 4 digits. One header seen, with the user's car entering (18:32 2026-12-07);
+#   leaving sent nothing. v1 CAR|in|<hh:mm>|<4 digits> (kind "?" for a header not seen before), v2 topic
+#   car = <in|?>,<YYYY-MM-DD>T<hh:mm>,<4 digits> (pushed for every alert, also the same value again).
+# Video (VIDEO=1 default, tcp VIDEO_PORT 8893, panels' Wi-Fi only): the caller's H.263 pictures while it rings.
+#   Handshake as the panel link with other labels: LANcap HELLO|LANcap|<nL>; panel AUTH|<nP>|<mac("VP|" nL nP)>;
+#   LANcap OK|<mac("VL|" nP nL)>. Keys kenc = HMAC(key, "venc|" nL nP), kmac = HMAC(key, "vmac|" nL nP).
+#   Then LANcap -> panel binary records: length(4 B, BE: of what follows) seq(4 B, BE, 1, 2, 3..) ciphertext tag(16 B)
+#   ciphertext = plaintext XOR keystream, block b = HMAC-SHA256(kenc, "V" seq(4B) b(4B)); tag = HMAC-SHA256(kmac,
+#   "VID|" seq(4B) ciphertext) cut to 16 bytes. Plaintext:
+#     S<station>                 a call rings (also right after connecting while one rings)
+#     F<flags 1 B><rtp ts 4 B><picture>   one whole H.263 picture (RTP and RFC 2190 headers removed, start code
+#                                first); flags bit 0 = intra. A viewer gets intra first (after connecting or after
+#                                pictures were skipped because it was behind by more than 256 KiB)
+#     E<reason>                  no more pictures for this call (answered elsewhere, call over)
+#     K                          keepalive, every 10 s
+#   The video capture runs only from the ring to the end/answer of a call.
+#
+# Intercom relay (stage 2, design LANcap/ebyte/INTERCOM_RELAY.md, way A approved by the user 2026-12-07). OFF unless
+# INTERCOM_RELAY=1 (default 0: then nothing at all is sent for the intercom, as in stage 1). Every device rings; the
+# FIRST to answer gets the call. While a call only rings, nothing is sent. A panel that answers first makes LANcap take
+# that one call over on the wire: tc drops the caller <-> wallpad frames where they arrive (both ports, priority 10),
+# then LANcap sends, as the wallpad, the wallpad's own INFORMATION "CONNECT" to the caller (continuing the wallpad's TCP
+# connection: its sequence numbers, timestamps, unacknowledged bytes) and, as the caller, RELEASE COMPLETE + FIN to the
+# wallpad (it stops ringing). The caller's pictures and voice then go to that panel only; its voice goes to the caller
+# as the wallpad's RTP stream. Messages are learned templates (TPL_* in INTERCOM_FILE, /var/lib/lancap/intercom.conf,
+# private: holds a call's SETUP) filled with this call's values; a template is used only after it predicted a real
+# later message byte for byte (learned and checked from every call, also with the relay off). Filters go when the call
+# ends, at INTERCOM_MAX, and at every start. Kill switch /run/lancap-poll-off and unconfirmed port roles stop all of it.
+#   pad -> LANcap  ANSWER|<station>   take the call (station as in DOOR|ring)
+#                  OPEN               open the lobby door (only the panel that has the call; only stations with RING index
+#                                     1 or 2 in INTERCOM_DOORS)
+#                  HANGUP             end the call
+#   LANcap -> pad  RES|ANSWER|OK                     the caller acknowledged the wallpad's CONNECT sent for this panel
+#                  RES|ANSWER|LOST|<wallpad|panel>   another device answered first (nothing was sent)
+#                  RES|ANSWER|FAIL|<reason>          off nocall kill sides wallpad (not the proven wallpad's call)
+#                                                    novideo (no video link from that panel: voice goes there) notseen
+#                                                    notlearned format filter busy over gone timeout
+#   A second call while a panel talks rings on the wallpad only (the panel's call is kept). The kill switch or lost
+#   port roles during a call take the filters off at once (caller and wallpad joined again; the panel's call ends).
+#   A panel whose link drops during its call has 5 s to connect again from the same address: the call is kept and the
+#   new link gets RES|ANSWER|OK again (a call still being taken over is cancelled at once). The panel's voice continues
+#   the wallpad's RTP sequence numbers and 8 kHz timestamps (wallpad packets dropped meanwhile look like loss).
+#                  RES|OPEN|SENT                    the caller's TCP acknowledged OPEN (whether the door opened is NOT known)
+#                  RES|OPEN|DENY|<reason>            nocall station toosoon notlearned format notseen
+#   To the OTHER panels: DOOR|talk|<station>|panel (and DOOR|open|<station>|panel); DOOR|end|<station> to all at the end.
+#   Video link: the other panels' viewers get E (answered on another panel); the answering panel's viewers (same address
+#   as its panel link) keep the pictures and also get
+#     A<G.723.1 payload>         the caller's voice, an RTP payload as it came (one or more 30 ms frames)
+#   and send (panel -> LANcap records, same framing; keystream block b = HMAC-SHA256(kenc, "U" seq(4B) b(4B)), tag =
+#   HMAC-SHA256(kmac, "VUP|" seq(4B) ciphertext) cut to 16 bytes, seq 1, 2, 3.. of its own; length 21..516; a bad tag
+#   or sequence drops the video link):
+#     A<G.723.1 frames>          the panel's voice, normally one 30 ms frame per record (LANcap does not transcode)
 #
 # Local control (root only): unix socket /run/lancap-events.sock, used by lancap-ctl (status, get TOPIC). SIGUSR1 writes
 # the same status to the journal.
@@ -150,10 +220,20 @@ my $started = time;
 
 sub logmsg { print STDERR "lancap-events: @_\n" }
 sub cfg_int { my ($n, $def, $min) = @_; (($cfg{$n} // '') =~ /^\d+$/ && $cfg{$n} >= $min) ? $cfg{$n} + 0 : $def }
+my $h323_port = cfg_int('INTERCOM_PORT', 1720, 1);   # lobby door calls (H.323 call signalling to the wallpad)
+my $car_port = cfg_int('CAR_PORT', 7001, 1);         # the complex server's car alerts to the wallpad
+# Stage 2 of the intercom (a panel answers, opens, talks; "Intercom relay" in the header): OFF unless INTERCOM_RELAY=1.
+my $relay_on = ($cfg{INTERCOM_RELAY} // '0') eq '1';
+sub now { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) }   # fractions of a second (relay timers)
 
 # ---- capture (receive only) ----
-my $filter = "tcp port $port and (tcp[tcpflags] & tcp-push != 0)";
-my $tpid = open(my $cap, '-|', 'tcpdump', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{LAN_IF}, $filter)
+# With the relay on, every segment of the call signalling is read (the relay must know both sides' sequence numbers).
+my $filter = "(tcp port $port and (tcp[tcpflags] & tcp-push != 0))"
+	. ($relay_on ? " or (tcp port $h323_port)" : " or (tcp port $h323_port and (tcp[tcpflags] & (tcp-push|tcp-fin|tcp-rst) != 0))")
+	. " or (tcp dst port $car_port and (tcp[tcpflags] & tcp-push != 0))";
+# --immediate-mode: without it libpcap hands frames over in blocks, up to 1 s late. The relay decides a takeover from the
+# latest signalling bytes (a wallpad message not read yet would be overwritten on the caller's TCP), so they must be prompt.
+my $tpid = open(my $cap, '-|', 'tcpdump', '--immediate-mode', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{LAN_IF}, $filter)
 	or die "lancap-events: tcpdump: $!\n";
 logmsg("watching $cfg{LAN_IF} ($filter); pad link: tcp $cfg{PANEL_PORT}, beacon udp $cfg{BEACON_PORT} on $cfg{WLAN_IF}");
 # Port roles and the wallpad address: what ARRIVES on each port (-Q in), with Ethernet addresses (-e).
@@ -169,14 +249,61 @@ my $wallpad;
 my ($wallpad_src, $wallpad_mac) = ('', '');   # proven | seen; Ethernet source of the shown address ('' = unknown)
 my %not_wallpad;   # addresses the wallpad asked for (ARP who-has): its gateway, servers, ... never the wallpad itself
 my %seen_logged;   # "ip mac" pairs already logged as ignored (logged once each)
+# Lobby door calls and car alerts ("Intercom" in the header). The video capture runs only during a ringing call.
+my $door;          # the call now: { ck (the caller's end of the signalling connection), peer, wp, station, state, by, at, last }
+my ($vcap, $vpid, $vbuf, $vfmt) = (undef, 0, '', undef);   # capture of the caller's UDP to the wallpad (pcap stream)
+my %vconns;        # fileno => authenticated video connection: sock fd peer kenc kmac seq out sync since frames dropped
+my @gop; my $gop_bytes = 0;   # pictures since the last intra picture: a viewer that connects mid-call starts there
+my %h_flow;        # signalling byte streams: "src:port>dst:port" => { buf, next (expected TCP sequence number) }
+my %car_seen;      # car alerts already passed on => when (a TCP retransmission is not a new car)
+my %door_idx;      # caller station => RING index for the panels (0 home door, 1 lobby 1F, 2 parking-level door)
+for (split /,/, $cfg{INTERCOM_DOORS} // '') { $door_idx{$1} = $2 if /^(\w{1,16}):([0-2])$/ }
+my $door_max = cfg_int('INTERCOM_MAX', 180, 30);    # a call with no signalling for this long is over
+my $video_on = ($cfg{VIDEO} // '1') ne '0';
+my $video_port = cfg_int('VIDEO_PORT', 8893, 1);
+my ($vls, $v_ka) = (undef, NEVER);   # video listening socket, last keepalive
+# Intercom relay (stage 2). One call at a time. $rl->{state}: watch (ringing, nothing sent) | taking (filters on, about to
+# send) | relay (a panel has the call) | closing (ending, filters still on). Per signalling connection, both directions:
+my %h323_tcp;      # caller end "ip:port" => { c => {..}, w => {..} (see relay_track), setup, wconn (Q.931 messages) }
+my $rl;            # the relay state of the call now
+my %itpl;          # learned message templates (INTERCOM_FILE): KIND => { tpl, ref, conf }
+my $itpl_file = $cfg{INTERCOM_FILE} // '/var/lib/lancap/intercom.conf';
+my ($wcap, $wcap_pid, $wcap_buf, $wcap_fmt) = (undef, 0, '', undef);   # the wallpad's RTP to the caller (relay only)
+my ($icap, $icap_s);   # relay only: what ARRIVES on the apartment port for the signalling port (the caller's side)
+my $wps;               # the wallpad port capture's frame parser (make_stream, set below)
+sub relay_busy { $rl && $rl->{state} ne 'watch' }   # the relay holds a call: no slow shell commands in the loop meanwhile
+sub kid_stop {   # stop a capture child and close its pipe without hanging (close waits for the child to exit)
+	my ($pid, $fh) = @_;
+	kill 'TERM', $pid;
+	my $t = now();
+	while (waitpid($pid, WNOHANG) == 0) {
+		if (now() - $t > 0.3) { kill 'KILL', $pid; waitpid($pid, 0); last }
+		Time::HiRes::sleep(0.01);
+	}
+	close($fh) if $fh;
+}
+# Leaving: the capture children are stopped and the relay's filters removed, then _exit. Never by unwinding (exit or an
+# uncaught die): that frees the file-level variables first, and freeing a capture's pipe handle closes it, which waits
+# for its tcpdump to exit, which nobody had told to (found 2026-12-08: a stop hung for good in do_wait; after a die
+# systemd would never have started it again).
+my $quitting;
+sub quit {
+	my ($rc) = @_;
+	POSIX::_exit($rc) if $quitting++;
+	kill 'TERM', grep { $_ } @kids, $vpid, $wcap_pid;
+	system("tc filter del dev $_ ingress prio 10 2>/dev/null") for grep { defined } ($cfg{WAN_IF}, $cfg{LAN_IF});
+	POSIX::_exit($rc);
+}
+$SIG{__DIE__} = sub { return if $^S; print STDERR $_[0]; quit(1) };   # not inside an eval: leave as above
 
 # ---- counters (lancap-ctl status) ----
 my %stat = map { $_ => 0 } qw(auth_ok auth_fail dropped replaced polls poll_failed calls_sent calls_ok calls_joined
-	calls_denied gets subs sets set_bad);
+	calls_denied gets subs sets set_bad door_calls cars v_frames v_bad v_dropped relay_frames relay_answers relay_opens
+	rtp_out rtp_in);
 
 # ---- state store ----
 my %store;   # topic => { v => value or undef, chg => when it last changed, chk => when it was last confirmed }
-my @topics = qw(elev call wallpad link wifi);
+my @topics = qw(elev call wallpad link wifi door car);
 my %known = map { $_ => 1 } @topics;
 my %settings;   # shared settings (SET): key => value, the newest one any panel sent
 my $stale_fn;   # topic => seconds after which a value no longer counts as known (set below, needs the poll settings)
@@ -187,6 +314,11 @@ my $out_max = 8192;   # bytes queued for one panel; beyond that the panel is dro
 my $listen = IO::Socket::INET->new(Listen => 16, LocalPort => $cfg{PANEL_PORT}, Proto => 'tcp', ReuseAddr => 1)
 	or die "lancap-events: listen on $cfg{PANEL_PORT}: $!\n";
 $listen->blocking(0);
+if ($video_on) {
+	$vls = IO::Socket::INET->new(Listen => 8, LocalPort => $video_port, Proto => 'tcp', ReuseAddr => 1)
+		or die "lancap-events: listen on $video_port (video): $!\n";
+	$vls->blocking(0);
+}
 $SIG{PIPE} = 'IGNORE';
 my %conns;   # fileno => authenticated panel: sock fd peer kenc kmac seq rx rxseq out v2 subs since sent
 my %pend;    # fileno => connection waiting for AUTH: sock fd peer nl buf deadline
@@ -217,6 +349,8 @@ sub conn_drop {
 	close($c->{sock});
 	$stat{dropped}++;
 	logmsg("pad $c->{peer} dropped: $why (" . scalar(keys %conns) . " connected)");
+	# handled by relay_tick: this may run deep inside the relay itself (a send to that panel failed)
+	$rl->{panel_gone} = $why if $rl && $rl->{panel} && $rl->{panel} == $c && $rl->{state} =~ /^(?:taking|relay)$/;
 }
 sub conn_flush {   # false: the connection was dropped
 	my ($c) = @_;
@@ -255,11 +389,11 @@ sub send_to {   # one line to one panel; false if it is gone
 sub v1_panels { grep { !$_->{v2} } values %conns }
 my %last_logged;   # event kind => last line logged (the journal gets each change once, not every confirmation)
 my $v1_elev_at = NEVER;   # when v1 panels last got a floor (ELEV with floor != 0)
-sub event {   # a v1 line for every v1 panel
-	my ($line) = @_;
+sub event {   # a v1 line for every v1 panel ($except: not to that one)
+	my ($line, $except) = @_;
 	$v1_elev_at = time if $line =~ /^ELEV\|-?[1-9]/;
 	my $n = 0;
-	for my $c (v1_panels()) { $n++ if send_to($c, $line) }
+	for my $c (v1_panels()) { next if $except && $c == $except; $n++ if send_to($c, $line) }
 	my ($kind) = $line =~ /^([A-Z]+)/;
 	return if ($last_logged{$kind} // '') eq $line;
 	$last_logged{$kind} = $line;
@@ -314,13 +448,14 @@ sub pend_fail {
 	$f->[1] = time + $wait;
 	logmsg("pad connection refused: $why (from $p->{peer}; next try from there accepted in ${wait}s)");
 }
-sub panel_accept {   # new TCP connections: not trusted until AUTH checks out
-	while (my $s = $listen->accept) {
+sub panel_accept {   # new TCP connections: not trusted until AUTH checks out ($video: the video port)
+	my ($ls, $video) = @_;
+	while (my $s = $ls->accept) {
 		my $peer = $s->peerhost // '?';
 		my $f = $fail{$peer};
 		if (($f && time < $f->[1]) || keys(%pend) >= 4) { close($s); next }   # nothing is sent to it
 		tune_sock($s);
-		my $p = { sock => $s, fd => fileno($s), peer => $peer, nl => rnd8(), buf => '', deadline => time + 5 };
+		my $p = { sock => $s, fd => fileno($s), peer => $peer, nl => rnd8(), buf => '', deadline => time + 5, video => $video ? 1 : 0 };
 		$pend{$p->{fd}} = $p;
 		my $hello = 'HELLO|LANcap|' . unpack('H*', $p->{nl}) . "\n";
 		my $n = syswrite($s, $hello);
@@ -348,6 +483,12 @@ sub conn_new {   # AUTH checked out: the pending connection becomes a panel
 		kenc => hmac_sha256('enc|' . $p->{nl} . $np, $key), kmac => hmac_sha256('mac|' . $p->{nl} . $np, $key) };
 	$conns{$c->{fd}} = $c;
 	logmsg("pad connected from $c->{peer} (authenticated, " . scalar(keys %conns) . " connected)");
+	if ($rl && $rl->{panel} && $rl->{state} eq 'relay' && $rl->{panel}{peer} eq $c->{peer} && !live($rl->{panel})) {
+		$rl->{panel} = $c;   # the panel that has the call came back (relay_tick waits 5 s for it): the call is its again
+		delete @$rl{qw(panel_gone gone_at)};
+		$c->{has_call} = 1 if $rl->{ok};   # before the caller's ACK the OK comes from the on_ack callback
+		logmsg("relay: the panel that has the call is back ($c->{peer}): the call stays");
+	}
 	$c->{out} .= 'OK|' . unpack('H*', mac16($key, 'L|' . $np . $p->{nl})) . "\n";
 	conn_flush($c) or return;
 	# PING first: the v1 pad drops every line until its first PING (it is "offline" before that), so a WALLPAD line sent
@@ -355,6 +496,7 @@ sub conn_new {   # AUTH checked out: the pending connection becomes a panel
 	send_to($c, 'PING');
 	send_to($c, "WALLPAD|$wallpad") if defined $wallpad;
 	send_to($c, "WIFI|$store{wifi}{v}") if $store{wifi} && defined $store{wifi}{v};
+	send_to($c, 'RES|ANSWER|OK') if delete $c->{has_call};   # it came back during its call: the call is still its own
 	conn_lines($c) if length $c->{rx};   # anything the pad sent right after AUTH
 }
 # LANcap's own Wi-Fi signal for the panels (request 2026-12-07, line agreed with the Android panel session): read every
@@ -362,7 +504,7 @@ sub conn_new {   # AUTH checked out: the pending connection becomes a panel
 # board). Sent after each connect and when it moved 3 dB or more from the value last sent: v1 "WIFI|<dBm>", v2 ST|wifi.
 my $wifi_next = 0;
 sub wifi_tick {
-	return if time < $wifi_next;
+	return if time < $wifi_next || relay_busy();   # "iw" holds the loop for a moment: not while the relay carries a call
 	$wifi_next = time + 30;
 	my $o = `iw dev $cfg{WLAN_IF} link 2>/dev/null`;
 	return unless $o =~ /\bsignal:\s*(-\d+)\s*dBm/ && $1 >= -100 && $1 <= -1;   # not connected: the stored value goes stale
@@ -382,14 +524,15 @@ sub pend_read {
 	(my $l = $1) =~ s/\r$//;
 	return pend_fail($p, 'bad AUTH line') unless $l =~ /^AUTH\|([0-9a-f]{16})\|([0-9a-f]{32})$/;
 	my ($np, $m) = (pack('H*', $1), pack('H*', $2));
-	return pend_fail($p, 'wrong key') unless ct_eq($m, mac16($key, 'P|' . $p->{nl} . $np));
+	return pend_fail($p, 'wrong key') unless ct_eq($m, mac16($key, ($p->{video} ? 'VP|' : 'P|') . $p->{nl} . $np));
+	return vconn_new($p, $np) if $p->{video};
 	conn_new($p, $np);
 }
 # Beacon: UDP broadcast on the wlan0 subnet only (source = wlan0's address, so it cannot leave by a wired port).
 sub beacon {
 	return if time - $last_beacon < (%conns ? 5 : 3);
 	$last_beacon = time;
-	if (!$bcast || time - $bcast->[2] >= 30) {   # the address is read again every 30 s, not for every beacon
+	if (!$bcast || (time - $bcast->[2] >= 30 && !relay_busy())) {   # read again every 30 s, not for every beacon
 		my $ai = `ip -4 -o addr show dev $cfg{WLAN_IF} 2>/dev/null`;
 		# e.g. "5: wlan0    inet 192.168.1.20/24 metric 1024 brd 192.168.1.255 scope global ..." (metric comes before brd)
 		$bcast = ($ai =~ /inet (\d+\.\d+\.\d+\.\d+)\/\d+ .*?brd (\d+\.\d+\.\d+\.\d+)/) ? [$1, $2, time] : undef;
@@ -428,7 +571,7 @@ sub set_wallpad {   # how: proven (the wallpad's own elevator request or the sav
 			: defined $wallpad && $wallpad ne $ip ? 'an address is already shown (only a proven one replaces it)'
 			: undef;
 		if (defined $why) {
-			logmsg("wallpad: address $ip from $mac seen on $cfg{LAN_IF}, not taken: $why") unless $seen_logged{"$ip $mac"}++ || keys(%seen_logged) > 32;
+			logmsg("wallpad: address $ip from $mac seen on $cfg{LAN_IF}, not taken: $why") unless $seen_logged{"$ip $mac"} || keys(%seen_logged) >= 32 || !($seen_logged{"$ip $mac"} = 1);
 			return;
 		}
 		return if defined $wallpad;   # the same address seen again
@@ -480,7 +623,7 @@ sub req_retry {   # after the arrival captures were read: decide the waiting req
 		elsif (time - $t < 3) { push @req_wait, $r }
 		else {
 			logmsg("request from $smac not taken: that MAC was not seen arriving on $cfg{LAN_IF}")
-				unless $req_skip_logged{$smac}++ || keys(%req_skip_logged) > 32;
+				unless $req_skip_logged{$smac} || keys(%req_skip_logged) >= 32 || !($req_skip_logged{$smac} = 1);
 		}
 	}
 }
@@ -508,7 +651,9 @@ sub sides_swap {
 	(my $dir = $0) =~ s{/[^/]*$}{};
 	$dir = '.' if $dir eq $0;
 	system('sh', "$dir/lancap-bridge", 'filter') == 0 or logmsg('ports: lancap-bridge filter failed (the poll stays off until the filter is seen)');
-	kill 'TERM', grep { $_ } @kids;
+	relay_cleanup() if $rl;   # a call the relay holds: filters off (nothing can be sent now: the roles are not confirmed)
+	video_stop('');
+	kid_stop($_) for grep { $_ } @kids;   # reaped here: the new program would not know them (zombies)
 	exec($^X, $0, @ARGV) or die "lancap-events: could not start again: $!\n";   # systemd starts it again if exec fails
 }
 sub side_vote {   # $role ('wallpad' or 'apartment') was seen on port $if
@@ -623,8 +768,10 @@ sub load_learned {
 	logmsg("poll: loaded the learned status request from $learn_file");
 	set_wallpad($wp_ip, $wp_mac, 'proven');   # the wallpad's own address from its own request: known at once after a restart (and our floor guess)
 }
+my %save_due;   # path => [body, what]: saves put off while the relay has a call (sync on flash can take seconds)
 sub save_file {   # whole file, atomically (tmp + rename), 0600; through a short rw window when the partition is read-only
 	my ($path, $body, $what) = @_;
+	if (relay_busy()) { $save_due{$path} = [$body, $what]; return }
 	my $try = sub {
 		(my $dir = $path) =~ s{/[^/]*$}{};
 		-d $dir or mkdir($dir, 0700) or return 0;
@@ -715,7 +862,7 @@ sub payload {
 		}
 		if ($a->[0] ne $cfg{LAN_IF}) {
 			logmsg("request from $cur_smac not taken: that MAC arrives on $a->[0], not the wallpad port $cfg{LAN_IF}")
-				unless $req_skip_logged{$cur_smac}++ || keys(%req_skip_logged) > 32;
+				unless $req_skip_logged{$cur_smac} || keys(%req_skip_logged) >= 32 || !($req_skip_logged{$cur_smac} = 1);
 			return;
 		}
 		$last_wp_conn = time;
@@ -779,13 +926,14 @@ sub parse_ip {   # IPv4/TCP packet bytes -> hash, or undef
 	my $ihl = ($vihl & 15) * 4;
 	$tot = length($pk) if $tot > length($pk);
 	return if $tot < $ihl + 20;
-	my ($sp, $dp, $sq, $ak, $off, $fl) = unpack('n n N N C C', substr($pk, $ihl, 14));
+	my ($sp, $dp, $sq, $ak, $off, $fl, $win) = unpack('n n N N C C n', substr($pk, $ihl, 16));
 	my $doff = ($off >> 4) * 4;
 	return if $doff < 20 || $tot < $ihl + $doff;
 	return { sa => join('.', unpack('C4', substr($pk, 12, 4))), da => join('.', unpack('C4', substr($pk, 16, 4))),
-		sp => $sp, dp => $dp, seq => $sq, ack => $ak, fl => $fl, p => substr($pk, $ihl + $doff, $tot - $ihl - $doff) };
+		sp => $sp, dp => $dp, seq => $sq, ack => $ak, fl => $fl, win => $win, o => substr($pk, $ihl + 20, $doff - 20),
+		ttl => ord(substr($pk, 8, 1)), p => substr($pk, $ihl + $doff, $tot - $ihl - $doff) };
 }
-sub make_stream { { buf => '', hdr => undef, hex => '', cb => $_[0] } }
+sub make_stream { { buf => '', hdr => undef, hex => '', done => 0, at => 0, cb => $_[0] } }
 sub stream_flush {
 	my ($s) = @_;
 	return unless defined $s->{hdr} && length $s->{hex};
@@ -793,26 +941,439 @@ sub stream_flush {
 	($s->{hdr}, $s->{hex}) = (undef, '');
 	$s->{cb}->($pk);
 }
+sub stream_pending { my ($s) = @_; defined $s->{hdr} }   # a header line was read: its frame is not handed on yet
+# tcpdump -xx prints a frame as a header line and hex lines; with -l each line comes on its own, so the end of a frame is
+# known only from the next header, from the IPv4 total length (Ethernet 14 + IP length: handed on at once), or from
+# the capture staying quiet for 50 ms (stream_idle, called by the main loop without waiting). Hex lines after a frame
+# was handed on by its length (Ethernet padding of short frames) are skipped.
 sub stream_feed {   # tcpdump: header line, then "\t0xNNNN:  4500 0041 ..." lines
 	my ($s, $data) = @_;
 	$s->{buf} .= $data;
+	$s->{at} = now();
 	while ($s->{buf} =~ s/^([^\n]*)\n//) {
 		my $l = $1;
 		if ($l =~ /^\s+0x[0-9a-f]+:\s+(.*)$/) {
+			next if $s->{done};
 			(my $h = $1) =~ s/\s+//g;
 			$s->{hex} .= $h;
+			if (length($s->{hex}) >= 68 && substr($s->{hex}, 24, 4) eq '0800'
+				&& length($s->{hex}) >= 2 * (14 + hex(substr($s->{hex}, 32, 4)))) {
+				stream_flush($s);
+				$s->{done} = 1;
+			}
 		} else {
 			stream_flush($s);
-			$s->{hdr} = $l;
+			($s->{hdr}, $s->{hex}, $s->{done}) = ($l, '', 0);
 		}
 	}
+}
+sub stream_idle {
+	my ($s) = @_;
+	return unless $s && stream_pending($s) && $s->{buf} eq '' && now() - $s->{at} >= 0.05;
+	stream_flush($s);
+	$s->{hdr} = undef;   # a header without bytes: nothing to hand on
+}
+sub cap_read {   # one read from a capture pipe: the data, '' (interrupted by a signal: nothing now), undef (it ended)
+	my ($h) = @_;
+	my $n = sysread($h, my $d, 65536);
+	return $d if $n;
+	return '' if !defined $n && ($!{EINTR} || $!{EAGAIN} || $!{EWOULDBLOCK});
+	return undef;
 }
 sub on_wallpad_pkt {   # wallpad port capture: frames with an Ethernet header
 	my ($pk) = @_;
 	return if length($pk) < 54 || substr($pk, 12, 2) ne "\x08\x00";
 	my $t = parse_ip(substr($pk, 14)) or return;
 	($cur_dmac, $cur_smac) = (mac_str(substr($pk, 0, 6)), mac_str(substr($pk, 6, 6)));
+	@$t{qw(dmac smac)} = ($cur_dmac, $cur_smac);
+	return h323_seg($t, 'lan') if $t->{sp} == $h323_port || $t->{dp} == $h323_port;
+	return car_seg($t) if $t->{dp} == $car_port;
 	payload($t->{sa}, $t->{sp}, $t->{da}, $t->{dp}, $t->{p}) if length $t->{p};
+}
+sub on_apt_h323_pkt {   # relay only: a signalling frame that ARRIVED on the apartment port (the caller's side)
+	my ($pk) = @_;
+	return if length($pk) < 54 || substr($pk, 12, 2) ne "\x08\x00";
+	my $t = parse_ip(substr($pk, 14)) or return;
+	@$t{qw(dmac smac)} = (mac_str(substr($pk, 0, 6)), mac_str(substr($pk, 6, 6)));
+	h323_seg($t, 'apt') if $t->{dp} == $h323_port;
+}
+
+# ---- intercom: lobby door calls (receive only, seen 2026-12-07; see "Intercom" in the header) ----
+sub h323_seg {   # one TCP segment of a call's signalling connection (caller -> wallpad port 1720, or back)
+	my ($t, $src) = @_;
+	my $to_wp = $t->{dp} == $h323_port;
+	# Relay on: the caller's side is read where it ARRIVES (apartment port: it is still seen there after the relay drops it
+	# on the way to the wallpad, and LANcap's own frames to the wallpad never show up there), the wallpad's side on the
+	# wallpad port. Each direction is read from one capture only.
+	return if $relay_on && ($to_wp ? $src ne 'apt' : $src ne 'lan');
+	my $wp = $to_wp ? $t->{da} : $t->{sa};
+	return if defined $wallpad && $wp ne $wallpad;   # not our wallpad's call
+	my $key = "$t->{sa}:$t->{sp}>$t->{da}:$t->{dp}";
+	my $ck = $to_wp ? "$t->{sa}:$t->{sp}" : "$t->{da}:$t->{dp}";   # the call, named by the caller's end
+	my $taken = $rl && $rl->{ck} eq $ck && $rl->{state} =~ /^(?:relay|closing)$/;
+	relay_track($t, $to_wp, $ck);   # also with the relay off: the templates are learned and checked from every call
+	# After the relay took the call over, the wallpad's side is only tracked (its frames are dropped, it no longer has the call).
+	if ($taken && !$to_wp) { delete $h_flow{$key} if $t->{fl} & 0x05; return }
+	if (length $t->{p}) {
+		my $f = $h_flow{$key} //= { buf => '', next => undef };
+		$f->{at} = time;
+		my ($p, $len) = ($t->{p}, length $t->{p});
+		my $skip = 0;
+		if (defined $f->{next}) {
+			my $d = ($t->{seq} - $f->{next}) & 0xffffffff;
+			if ($d >= 0x80000000) { $skip = 4294967296 - $d }   # starts with bytes already read (retransmission)
+			elsif ($d) { $f->{buf} = '' }                        # bytes missing: start again at this segment
+		}
+		if ($skip < $len) {
+			$f->{next} = ($t->{seq} + $len) & 0xffffffff;
+			$f->{buf} .= substr($p, $skip);
+			while (length($f->{buf}) >= 4) {   # TPKT: 03 00 <length 16 bit, header included> <Q.931 message>
+				my ($v, $tl) = unpack('C x n', $f->{buf});
+				if ($v != 3 || $tl < 8) { logmsg('door: signalling is not TPKT: ' . unpack('H*', substr($f->{buf}, 0, 16))); $f->{buf} = ''; last }
+				last if length($f->{buf}) < $tl;
+				my $m = substr($f->{buf}, 4, $tl - 4);
+				substr($f->{buf}, 0, $tl) = '';
+				q931($m, $to_wp, $ck, $t);
+			}
+			$f->{buf} = '' if length($f->{buf}) > 8192;
+		}
+		delete $h_flow{(sort { ($h_flow{$a}{at} // 0) <=> ($h_flow{$b}{at} // 0) } grep { $_ ne $key } keys %h_flow)[0]} if keys(%h_flow) > 16;   # the longest idle
+	}
+	if ($t->{fl} & 0x05) {   # FIN or RST: the signalling connection is over
+		delete $h_flow{$key};
+		door_end($ck, ($t->{fl} & 0x04) ? 'connection reset' : 'connection closed');
+	}
+}
+sub q931 {   # one Q.931 message (H.225.0): protocol 08, call reference, message type, information elements
+	my ($m, $to_wp, $ck, $t) = @_;
+	return if length($m) < 3 || ord($m) != 0x08;
+	my $crl = ord(substr($m, 1, 1)) & 0x0f;
+	return if length($m) < 3 + $crl;
+	my $type = ord(substr($m, 2 + $crl, 1));
+	my %ie;
+	for (my $i = 3 + $crl; $i < length $m;) {
+		my $id = ord(substr($m, $i, 1));
+		if ($id & 0x80) { $i++; next }   # single-octet element
+		my ($h, $l) = $id == 0x7e ? (3, $i + 3 <= length $m ? unpack('n', substr($m, $i + 1, 2)) : 0) : (2, $i + 2 <= length $m ? ord(substr($m, $i + 1, 1)) : 0);
+		last if $i + $h > length $m;
+		$ie{$id} = substr($m, $i + $h, $l);
+		$i += $h + $l;
+	}
+	my $hc = $h323_tcp{$ck};   # reference messages of this call for the relay's templates ("Intercom relay")
+	if ($hc && $type == 0x05 && $to_wp) { $hc->{setup} //= $m }
+	if ($hc && $type == 0x07 && !$to_wp) { $hc->{wconn} //= $m }   # the wallpad's Q.931 CONNECT (sent at once, every call)
+	my $ours = $rl && $rl->{ck} eq $ck && $rl->{state} ne 'watch';   # the relay has (or is taking) this call
+	if ($type == 0x05 && $to_wp) { door_ring($ck, $t, $ie{0x6c}) }   # SETUP from the caller: it rings
+	elsif ($type == 0x7b) {   # INFORMATION: the wallpad's own text commands inside the user-user element
+		my $uu = $ie{0x7e} // '';
+		if (!$to_wp && $uu =~ /\x07CONNECT/) { tpl_learn('CONNECT', $m, $ck); door_state($ck, 'talk', 'wallpad') }   # answered on the wallpad
+		elsif (!$to_wp && $uu =~ /\x04OPEN/) { tpl_learn('OPEN', $m, $ck); door_state($ck, 'open', 'wallpad') }   # door opened from the wallpad
+		else { logmsg('door: INFORMATION ' . ($to_wp ? 'from the caller' : 'from the wallpad') . ' not understood: ' . unpack('H*', $uu)) }
+	}
+	elsif ($type == 0x5a) {   # RELEASE COMPLETE
+		tpl_learn($to_wp ? 'RELC' : 'RELW', $m, $ck) unless $ours;
+		$rl->{c_released} = 1 if $ours && $to_wp;
+		door_end($ck, 'released by the ' . ($to_wp ? 'caller' : 'wallpad'));
+	}
+	elsif ($ours && $to_wp && $type != 0x07) {   # the caller says something the relay does not answer yet: kept for the analysis
+		logmsg(sprintf('relay: Q.931 type %02x from the caller not handled: %s', $type, unpack('H*', substr($m, 0, 200))));
+	}
+	$door->{last} = time if $door && $door->{ck} eq $ck;
+}
+sub door_ring {
+	my ($ck, $t, $cpn) = @_;
+	return if $door && $door->{ck} eq $ck;   # the same call
+	if ($rl && $rl->{state} eq 'relay' && $rl->{ck} ne $ck) {   # a panel talks: the new call rings on the wallpad only
+		return logmsg("door: another call from $t->{sa} while a panel has a call: left to the wallpad");
+	}
+	door_end($door->{ck}, "a new call from $t->{sa} came in") if $door;
+	my $num = '';
+	if (defined $cpn && length $cpn > 1) {   # calling party number: type/plan octet (and 3a if bit 8 is 0), then digits
+		$num = substr($cpn, (ord($cpn) & 0x80) ? 1 : 2);
+		$num =~ s/[^0-9*#]//g;
+	}
+	# "<building>*<station>#" (the building number is private: only the station is kept)
+	my $station = $num =~ /\*(\d{1,8})#?$/ ? $1 : $num =~ /^(\d{1,8})#?$/ ? $1 : '?';
+	$door = { ck => $ck, peer => $t->{sa}, wp => $t->{da}, station => $station, state => 'ring', by => '', at => time, last => time };
+	$stat{door_calls}++;
+	relay_new($ck, $t) if $relay_on;
+	my $idx = $door_idx{$station};
+	logmsg("door: call from station $station ($t->{sa})" . (defined $idx ? ", RING|$idx" : ', no RING index for it (INTERCOM_DOORS)'));
+	store_set('door', "ring,$station");
+	event("RING|$idx") if defined $idx;
+	event("DOOR|ring|$station");
+	video_start();
+}
+sub door_state {   # answered or door opened (by the wallpad, or by a panel through the relay: $except = that panel)
+	my ($ck, $state, $by, $except) = @_;
+	return unless $door && $door->{ck} eq $ck && ($door->{state} ne $state || $door->{by} ne $by);
+	# The wallpad answered while a panel's answer was being prepared (nothing sent yet): the wallpad wins.
+	relay_cancel('LOST|wallpad', 'the wallpad answered first') if $by eq 'wallpad' && $rl && $rl->{ck} eq $ck && $rl->{state} eq 'taking';
+	@$door{qw(state by)} = ($state, $by);
+	logmsg("door: $state by the $by (station $door->{station})");
+	store_set('door', "$state,$door->{station},$by");
+	event("DOOR|$state|$door->{station}|$by", $except);
+	# Only the device that answered gets the call (user rule 2026-12-07): answered on the wallpad, the panels stop.
+	video_stop("answered on the $by") if $by eq 'wallpad';
+}
+sub door_end {
+	my ($ck, $why) = @_;
+	return unless $door && $door->{ck} eq $ck;
+	logmsg("door: call from station $door->{station} over after " . (time - $door->{at}) . " s ($why)");
+	my $st = $door->{station};
+	$door = undef;
+	relay_end($ck, $why) if $rl && $rl->{ck} eq $ck;
+	store_set('door', 'idle');
+	event("DOOR|end|$st");
+	video_stop('call over');
+}
+sub door_tick { door_end($door->{ck}, "no signalling for $door_max s") if $door && time - $door->{last} > $door_max }
+
+# ---- car alerts (receive only): the complex server opens TCP to the wallpad port 7001 (seen 2026-12-07) ----
+# 32 bytes: 16 header bytes, then ASCII "YYYYMMDDhhmm" + the plate's last 4 digits. The one header seen came with the
+# user's car entering at 18:32 (user confirmed); a car leaving sent nothing that morning. Another header: kind "?".
+my $car_in_head = '00000000021201010014000002000001';
+sub car_seg {
+	my ($t) = @_;
+	return unless length $t->{p};
+	return if defined $wallpad && $t->{da} ne $wallpad;
+	my $p = $t->{p};
+	unless (length($p) == 32 && substr($p, 16) =~ /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d{4})$/) {
+		return logmsg("car port: message not understood ($t->{sa} > $t->{da}): " . unpack('H*', $p));
+	}
+	my ($y, $mo, $d, $h, $mi, $plate) = ($1, $2, $3, $4, $5, $6);
+	my $head = unpack('H*', substr($p, 0, 16));
+	my $kind = $head eq $car_in_head ? 'in' : '?';
+	my $v = "$kind,$y-$mo-${d}T$h:$mi,$plate";
+	delete $car_seen{$_} for grep { time - $car_seen{$_} > 600 } keys %car_seen;
+	return if $car_seen{$v};
+	$car_seen{$v} = time;
+	$stat{cars}++;
+	logmsg("car: $v" . ($kind eq '?' ? " (header $head not seen before: entering or leaving is not known)" : ''));
+	store_set('car', $v, 1);
+	event("CAR|$kind|$h:$mi|$plate");
+}
+
+# ---- video (receive only): the caller's H.263 pictures to the panels while it rings ----
+sub gop_clear { @gop = (); $gop_bytes = 0 }
+sub video_start {
+	return unless $video_on && $door;
+	video_stop('');
+	my $f = "udp and src host $door->{peer} and dst host $door->{wp}";
+	# what ARRIVES from the apartment side (it still arrives there if the wallpad side is ever cut off from the call)
+	$vpid = open($vcap, '-|', 'tcpdump', '--immediate-mode', '-U', '-w', '-', '-s', '2048', '-B', '512', '-n', '-Q', 'in', '-i', $cfg{WAN_IF}, $f);
+	unless ($vpid) { logmsg("video: tcpdump: $!"); ($vcap, $vpid) = (undef, 0); return }
+	binmode $vcap;
+	($vbuf, $vfmt) = ('', undef);
+	gop_clear();
+	h263_reset();
+	vsend($_, "S$door->{station}") for values %vconns;
+}
+sub video_stop {
+	my ($why) = @_;
+	return unless $vpid;
+	kid_stop($vpid, $vcap);
+	($vcap, $vpid) = (undef, 0);
+	gop_clear();
+	vsend($_, "E$why") for $why ne '' ? values %vconns : ();
+}
+sub video_read {
+	my $n = sysread($vcap, $vbuf, 65536, length $vbuf);
+	return if !defined $n && ($!{EINTR} || $!{EAGAIN});   # a signal came in: read again next time
+	unless ($n) { logmsg('video: capture ended'); return video_stop('capture ended') }
+	unless (defined $vfmt) {
+		return if length $vbuf < 24;
+		my $mg = substr($vbuf, 0, 4);
+		$vfmt = $mg eq "\xd4\xc3\xb2\xa1" ? 'V' : $mg eq "\xa1\xb2\xc3\xd4" ? 'N' : '';
+		unless ($vfmt) { logmsg('video: not a pcap stream'); return video_stop('capture failed') }
+		substr($vbuf, 0, 24) = '';
+	}
+	while (length($vbuf) >= 16) {
+		my ($incl) = unpack("x8 $vfmt", $vbuf);
+		if ($incl > 65535) { logmsg('video: bad pcap record'); return video_stop('capture failed') }
+		last if length($vbuf) < 16 + $incl;
+		my $fr = substr($vbuf, 16, $incl);
+		substr($vbuf, 0, 16 + $incl) = '';
+		video_pkt($fr);
+	}
+}
+sub video_pkt {   # Ethernet / IPv4 / UDP / RTP; only payload type 34 (H.263, RFC 2190) is used
+	my ($fr) = @_;
+	return if length($fr) < 14 + 20 + 8 + 12 || substr($fr, 12, 2) ne "\x08\x00";
+	my $ip = substr($fr, 14);
+	return unless ord(substr($ip, 9, 1)) == 17;
+	my $ihl = (ord($ip) & 15) * 4;
+	my $tot = unpack('n', substr($ip, 2, 2));
+	$tot = length $ip if $tot > length $ip;
+	return if $tot < $ihl + 8 + 12;
+	my $r = substr($ip, $ihl + 8, $tot - $ihl - 8);
+	my ($b0, $b1, $sq, $ts) = unpack('C C n N', $r);
+	return unless ($b0 >> 6) == 2;
+	if (($b1 & 0x7f) == 4) {   # G.723.1 audio from the caller: only to the panel that has the call (relay), else not used
+		my $off = 12 + 4 * ($b0 & 15);
+		return relay_audio_in(substr($r, $off), unpack('n', substr($fr, 14 + $ihl, 2)), unpack('n', substr($fr, 14 + $ihl + 2, 2)))
+			if $rl && $rl->{state} eq 'relay' && length($r) > $off && !($b0 & 0x30);
+		return;
+	}
+	return unless ($b1 & 0x7f) == 34;   # RTP version 2, H.263 (RTCP is not used)
+	my $off = 12 + 4 * ($b0 & 15);
+	if ($b0 & 0x10) { return if length($r) < $off + 4; $off += 4 + 4 * unpack('n', substr($r, $off + 2, 2)) }
+	my $end = length $r;
+	$end -= ord(substr($r, -1)) if $b0 & 0x20;   # padding
+	return if $end <= $off;
+	h263_rtp(substr($r, $off, $end - $off), $sq, $ts, $b1 >> 7);
+}
+my ($f_buf, $f_ts, $f_seq, $f_ebit, $f_bad);
+sub h263_reset { ($f_buf, $f_ts, $f_seq, $f_ebit, $f_bad) = ('', undef, undef, 0, 0) }
+h263_reset();
+sub h263_rtp {   # RFC 2190 payload: header mode A (4 bytes), B (8) or C (12), then picture bits; marker = last packet
+	my ($pl, $sq, $ts, $mark) = @_;
+	my $h0 = ord($pl);
+	my $hl = ($h0 & 0x80) ? (($h0 & 0x40) ? 12 : 8) : 4;
+	return if length($pl) <= $hl;
+	my ($sbit, $ebit) = (($h0 >> 3) & 7, $h0 & 7);
+	my $d = substr($pl, $hl);
+	my $gap = defined $f_seq && (($sq - $f_seq) & 0xffff) != 1;
+	$f_seq = $sq;
+	h263_out(0) if defined $f_ts && $ts != $f_ts;   # a new picture: the last one never got its marker
+	if (!defined $f_ts) { ($f_ts, $f_buf, $f_ebit, $f_bad) = ($ts, '', 0, 0) }
+	elsif ($gap) { $f_bad = 1 }
+	if ($sbit) {   # this packet starts inside the last byte of the one before: merge the two parts of that byte
+		if (length($f_buf) && $f_ebit + $sbit == 8) {
+			substr($f_buf, -1) = chr((ord(substr($f_buf, -1)) & ((0xff << $f_ebit) & 0xff)) | (ord($d) & (0xff >> $sbit)));
+			$d = substr($d, 1);
+		} else { $f_bad = 1 }
+	} elsif ($f_ebit) { $f_bad = 1 }
+	$f_buf .= $d;
+	$f_ebit = $ebit;
+	$f_bad = 1 if length($f_buf) > 60000;
+	h263_out(1) if $mark;
+}
+sub h263_intra {   # picture coding type from PTYPE (or PLUSPTYPE): true for an INTRA picture
+	my ($f) = @_;
+	my $bits = unpack('B80', $f);
+	my $fmt = oct('0b' . substr($bits, 35, 3));
+	return substr($bits, 38, 1) eq '0' if $fmt != 7;
+	my $ufep = substr($bits, 38, 3);
+	my $mp = $ufep eq '001' ? 38 + 3 + 18 : 38 + 3;   # MPPTYPE: picture type code first (000 = I)
+	return substr($bits, $mp, 3) eq '000';
+}
+sub h263_out {
+	my ($complete) = @_;
+	my ($f, $bad, $ts) = ($f_buf, $f_bad || !$complete, $f_ts);
+	($f_buf, $f_ts, $f_ebit, $f_bad) = ('', undef, 0, 0);
+	if ($bad || length($f) < 10 || substr($f, 0, 2) ne "\0\0" || (ord(substr($f, 2, 1)) & 0xfc) != 0x80) { $stat{v_bad}++; return }
+	$stat{v_frames}++;
+	my $intra = h263_intra($f) ? 1 : 0;
+	gop_clear() if $intra;
+	if ($intra || @gop) {
+		push @gop, [$intra, $ts, $f];
+		$gop_bytes += length $f;
+		gop_clear() if $gop_bytes > 600_000;
+	}
+	my $rec = 'F' . chr($intra) . pack('N', $ts) . $f;
+	vsend($_, $rec, 1, $intra) for viewers();
+}
+# Who gets the call's pictures: every viewer while it rings; once a panel has the call (relay), only that panel's viewers
+# (the same address as its panel link).
+sub viewers {
+	return values %vconns unless $rl && $rl->{panel} && $rl->{state} =~ /^(?:relay|closing)$/;
+	return grep { $_->{peer} eq $rl->{panel}{peer} } values %vconns;
+}
+
+# ---- video connections (tcp VIDEO_PORT, see "Video" in the header) ----
+sub vlive { my ($v) = @_; my $x = $vconns{$v->{fd}}; return $x && $x == $v }
+sub vdrop {
+	my ($v, $why) = @_;
+	return unless vlive($v);
+	delete $vconns{$v->{fd}};
+	close($v->{sock});
+	logmsg("video $v->{peer} dropped: $why");
+}
+sub vflush {
+	my ($v) = @_;
+	while (length $v->{out}) {
+		my $n = syswrite($v->{sock}, $v->{out});
+		unless (defined $n) {
+			return 1 if $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR};
+			vdrop($v, "write failed: $!");
+			return 0;
+		}
+		substr($v->{out}, 0, $n) = '';
+	}
+	return 1;
+}
+sub vseal {   # record: length(4) seq(4) ciphertext tag(16); length counts seq + ciphertext + tag
+	my ($v, $pt) = @_;
+	my $s = ++$v->{seq};
+	my $ct = '';
+	for (my $b = 0; $b * 32 < length $pt; $b++) {
+		my $ks = hmac_sha256('V' . pack('NN', $s, $b), $v->{kenc});
+		my $chunk = substr($pt, $b * 32, 32);
+		$ct .= $chunk ^ substr($ks, 0, length $chunk);
+	}
+	return pack('NN', 4 + length($ct) + 16, $s) . $ct . mac16($v->{kmac}, 'VID|' . pack('N', $s) . $ct);
+}
+sub vsend {   # $pic: a picture (skipped while the viewer is behind; after a skip it waits for an intra picture)
+	my ($v, $pt, $pic, $intra) = @_;
+	return 0 unless vlive($v);
+	if ($pic) {
+		# The panel that talks gets its voice on this link too: pictures give way sooner, so voice never waits behind them.
+		my $lim = ($rl && $rl->{state} eq 'relay' && $rl->{panel} && $v->{peer} eq $rl->{panel}{peer}) ? 65536 : 262144;
+		if (length($v->{out}) > $lim) { $v->{sync} = 1; $v->{dropped}++; $stat{v_dropped}++; return 1 }
+		if ($v->{sync}) { unless ($intra) { $v->{dropped}++; return 1 } $v->{sync} = 0 }
+		$v->{frames}++;
+	} elsif (length($v->{out}) > 1048576) { vdrop($v, 'not reading (more than 1 MiB queued)'); return 0 }
+	$v->{out} .= vseal($v, $pt);
+	return vflush($v);
+}
+sub vconn_new {
+	my ($p, $np) = @_;
+	delete $pend{$p->{fd}};
+	delete $fail{$p->{peer}};
+	$stat{auth_ok}++;
+	vdrop($_, 'replaced by a new connection from the same address') for grep { $_->{peer} eq $p->{peer} } values %vconns;
+	if (keys(%vconns) >= $panel_max) { close($p->{sock}); return logmsg("video $p->{peer} refused: $panel_max connected") }
+	my $v = { sock => $p->{sock}, fd => $p->{fd}, peer => $p->{peer}, seq => 0, out => '', sync => 1, since => time,
+		frames => 0, dropped => 0,
+		kenc => hmac_sha256('venc|' . $p->{nl} . $np, $key), kmac => hmac_sha256('vmac|' . $p->{nl} . $np, $key) };
+	$vconns{$v->{fd}} = $v;
+	logmsg("video connected from $v->{peer} (" . scalar(keys %vconns) . ' connected)');
+	$v->{out} .= 'OK|' . unpack('H*', mac16($key, 'VL|' . $np . $p->{nl})) . "\n";
+	vflush($v) or return;
+	if ($vpid && $door && grep { $_ == $v } viewers()) {   # ringing now: the call, then the pictures since the last intra picture
+		vsend($v, "S$door->{station}") or return;
+		vsend($v, 'F' . chr($_->[0]) . pack('N', $_->[1]) . $_->[2], 1, $_->[0]) or return for @gop;
+	}
+}
+sub vconn_read {   # viewer -> LANcap records (stage 2: the panel's voice), see "Intercom relay" in the header
+	my ($v) = @_;
+	my $n = sysread($v->{sock}, $v->{rx}, 4096, length($v->{rx} //= ''));
+	return if !defined $n && ($!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR});
+	return vdrop($v, defined $n ? 'closed by the viewer' : "read failed: $!") unless $n;
+	while (length($v->{rx}) >= 8) {
+		my ($ln, $s) = unpack('NN', $v->{rx});
+		return vdrop($v, "bad record length $ln") if $ln < 21 || $ln > 516;
+		last if length($v->{rx}) < 4 + $ln;
+		my $body = substr($v->{rx}, 8, $ln - 4);
+		substr($v->{rx}, 0, 4 + $ln) = '';
+		my ($ct, $tag) = (substr($body, 0, -16), substr($body, -16));
+		unless ($s == ($v->{rxseq} // 0) + 1 && ct_eq($tag, mac16($v->{kmac}, 'VUP|' . pack('N', $s) . $ct))) {
+			return vdrop($v, 'record with a wrong sequence number or tag');
+		}
+		$v->{rxseq} = $s;
+		my $pt = '';
+		for (my $b = 0; $b * 32 < length $ct; $b++) {
+			my $chunk = substr($ct, $b * 32, 32);
+			$pt .= $chunk ^ substr(hmac_sha256('U' . pack('NN', $s, $b), $v->{kenc}), 0, length $chunk);
+		}
+		relay_audio_out($v, substr($pt, 1)) if substr($pt, 0, 1) eq 'A' && length($pt) > 1;   # anything else: ignored
+	}
+}
+sub video_tick {   # keepalive every 10 s (the viewer knows the link is alive)
+	return if time - $v_ka < 10;
+	$v_ka = time;
+	vsend($_, 'K') for values %vconns;
 }
 
 # ---- elevator status poll (user-approved 2026-12-06: READ-ONLY status query, nothing else) ----
@@ -871,7 +1432,7 @@ sub tx_frame {   # one TCP segment from the wallpad's address to the server, out
 }
 sub poll_filter_ok {   # the reply filter must still be there
 	return 0 unless -e '/run/lancap-poll-filter';
-	return $filter_ok if time - $filter_checked < 30;
+	return $filter_ok if time - $filter_checked < 30 || ($filter_ok && relay_busy());   # "tc" not while the relay has a call
 	$filter_checked = time;
 	my $o = `tc filter show dev $cfg{LAN_IF} egress 2>/dev/null`;
 	return $filter_ok = ($o =~ /drop/ && index($o, sprintf('%04x', $port)) >= 0) ? 1 : 0;
@@ -954,12 +1515,12 @@ sub poll_mode {
 }
 sub poll_tick {
 	return unless $poll_on;
-	if ($poll_off) { call_deny("poll is off: $poll_off", 'off') if defined $call_pending; return }
-	if ($c_state ne 'idle') {
+	if ($c_state ne 'idle') {   # first: a poll or call in flight must end even if the poll was switched off meanwhile
 		return unless time > $c_deadline;
 		return poll_done(1) if $c_got;
 		return poll_fail('timeout');
 	}
+	if ($poll_off) { call_deny("poll is off: $poll_off", 'off') if defined $call_pending; return }
 	if (defined $call_pending) {   # a call goes before the next status query
 		my $d = $call_pending;
 		if ($call_until > time) {   # a call was made meanwhile (the wallpad's own button): ours would be a second one
@@ -1035,6 +1596,524 @@ sub on_poll_pkt {   # apartment port capture: only the server's answers to our s
 	poll_done(0) if $c_finseen && $c_got;
 }
 
+# ---- intercom relay (stage 2: a panel answers, opens the door, talks; "Intercom relay" in the header) ----
+# Design: INTERCOM_RELAY.md (way A, approved by the user 2026-12-07). OFF unless INTERCOM_RELAY=1; nothing below sends a
+# frame while it is off (wire_send is the gate). While a call only rings, nothing is sent (stage 1 behaviour).
+use constant M32 => 0xffffffff;
+sub sgt { my $d = ($_[0] - $_[1]) & M32; $d && $d < 0x80000000 }   # TCP sequence a after b
+sub ts_opt {   # TCP timestamps option -> (tsval, tsecr), or ()
+	my ($o) = @_;
+	for (my $i = 0; $i < length $o;) {
+		my $k = ord(substr($o, $i, 1));
+		last if $k == 0;
+		if ($k == 1) { $i++; next }
+		last if $i + 1 >= length $o;
+		my $l = ord(substr($o, $i + 1, 1));
+		last if $l < 2;
+		return unpack('NN', substr($o, $i + 2, 8)) if $k == 8 && $l == 10 && $i + 10 <= length $o;
+		$i += $l;
+	}
+	return ();
+}
+sub relay_track {   # every signalling segment: both sides' sequence numbers, addresses, and the wallpad's unacknowledged bytes
+	my ($t, $to_wp, $ck) = @_;
+	my $hc = $h323_tcp{$ck};
+	unless ($hc) {
+		if (keys(%h323_tcp) >= 8) {   # bounded: forget the oldest connection that is not the call now
+			my ($old) = sort { $h323_tcp{$a}{at} <=> $h323_tcp{$b}{at} } grep { !$rl || $_ ne $rl->{ck} } keys %h323_tcp;
+			delete $h323_tcp{$old} if defined $old;
+		}
+		$hc = $h323_tcp{$ck} = { c => {}, w => {}, at => now() };
+	}
+	$hc->{at} = now();
+	my $d = $hc->{$to_wp ? 'c' : 'w'};
+	my $plen = length $t->{p};
+	my $end = ($t->{seq} + $plen + (($t->{fl} & 0x02) ? 1 : 0) + (($t->{fl} & 0x01) ? 1 : 0)) & M32;
+	$d->{nxt} = $end if !defined $d->{nxt} || sgt($end, $d->{nxt});
+	$d->{ack} = $t->{ack} if ($t->{fl} & 0x10) && (!defined $d->{ack} || sgt($t->{ack}, $d->{ack}));
+	@$d{qw(win smac dmac ttl)} = ($t->{win}, $t->{smac}, $t->{dmac}, $t->{ttl});
+	$d->{fin} = 1 if $t->{fl} & 0x01;
+	$d->{rst} = 1 if $t->{fl} & 0x04;
+	if (my @ts = ts_opt($t->{o})) { @$d{qw(tsv tse tsat)} = (@ts, now()) }
+	if (!$to_wp && $plen) {   # the wallpad's bytes until the caller acknowledged them (sent again at a takeover)
+		my $wb = $hc->{wb} //= { base => $t->{seq}, d => '' };
+		my ($rel, $p) = (($t->{seq} - $wb->{base}) & M32, $t->{p});
+		if ($rel >= 0x80000000) { my $skip = 4294967296 - $rel; $p = $skip < $plen ? substr($p, $skip) : ''; $rel = 0 }
+		if ($rel <= length $wb->{d}) { my $new = $rel + length($p) - length($wb->{d}); $wb->{d} .= substr($p, -$new) if $new > 0 }
+		else { @$wb{qw(base d)} = ($t->{seq}, $t->{p}) }   # bytes never seen: start again here
+	}
+	my $ca = $hc->{c}{ack};
+	if ($hc->{wb} && defined $ca) {
+		my $wb = $hc->{wb};
+		my $k = ($ca - $wb->{base}) & M32;
+		if ($k && $k < 0x80000000) {
+			if ($k >= length $wb->{d}) { @$wb{qw(base d)} = ($ca, '') } else { substr($wb->{d}, 0, $k) = ''; $wb->{base} = $ca }
+		}
+		@$wb{qw(base d)} = (($wb->{base} + length($wb->{d}) - 16384) & M32, substr($wb->{d}, -16384)) if length $wb->{d} > 16384;
+	}
+	relay_from_caller($t, $plen) if $to_wp && $rl && $rl->{ck} eq $ck && $rl->{state} =~ /^(?:relay|closing)$/;
+}
+
+# Message templates. The relay sends the wallpad's own messages (INFORMATION "CONNECT"/"OPEN", RELEASE COMPLETE) as it
+# sent them in an earlier call, with this call's values put in: the bytes that differ between that call's reference
+# message and this call's (the wallpad's Q.931 CONNECT, sent in every call; for the caller's messages its SETUP), e.g.
+# the call identifier, and the call reference in the header. A template is used only after it has once predicted a
+# real message of a later call byte for byte ("confirmed"); a failed prediction learns it again (unconfirmed).
+sub tpl_load {
+	open(my $f, '<', $itpl_file) or return;
+	my %v;
+	while (<$f>) { $v{$1} = $2 if /^([A-Z_]+)=([0-9a-f]*)\s*$/ }
+	for my $k (qw(CONNECT OPEN RELW RELC)) {
+		next unless ($v{"TPL_$k"} // '') =~ /^(?:[0-9a-f]{2}){3,600}$/ && ($v{"REF_$k"} // '') =~ /^(?:[0-9a-f]{2}){3,1500}$/;
+		$itpl{$k} = { tpl => pack('H*', $v{"TPL_$k"}), ref => pack('H*', $v{"REF_$k"}), conf => ($v{"CONF_$k"} // 0) + 0 };
+	}
+	logmsg('relay: templates loaded: ' . join(', ', map { "$_ (confirmed $itpl{$_}{conf}x)" } sort keys %itpl)) if %itpl;
+}
+sub tpl_save {   # a call's messages (the caller's SETUP holds the building number): root only, never committed
+	save_file($itpl_file, join('', map { my $t = $itpl{$_}; sprintf("TPL_%s=%s\nREF_%s=%s\nCONF_%s=%d\n", $_, unpack('H*', $t->{tpl}), $_,
+		unpack('H*', $t->{ref}), $_, $t->{conf} > 9 ? 9 : $t->{conf}) } sort keys %itpl), 'intercom templates');
+}
+sub tpl_fill {   # template of an old call -> this call; undef when the reference messages differ in length
+	my ($tpl, $oref, $nref, $flip) = @_;   # $flip: the template is the caller's (call reference flag the other way)
+	my $L = length $oref;
+	return undef unless $L == length($nref) && $L >= 4 && length($tpl) >= 4;
+	my @cl;   # runs of bytes that differ (gaps of up to 4 equal bytes inside a run), widened to at least 8 bytes
+	for my $i (grep { substr($oref, $_, 1) ne substr($nref, $_, 1) } 0 .. $L - 1) {
+		if (@cl && $i - $cl[-1][1] <= 5) { $cl[-1][1] = $i + 1 } else { push @cl, [$i, $i + 1] }
+	}
+	for (@cl) { while ($_->[1] - $_->[0] < 8 && ($_->[0] > 0 || $_->[1] < $L)) { $_->[0]-- if $_->[0] > 0; $_->[1]++ if $_->[1] < $L } }
+	my @m;   # widened runs that overlap are merged (a replacement must not hide the next one's bytes)
+	for (@cl) { if (@m && $_->[0] <= $m[-1][1]) { $m[-1][1] = $_->[1] if $_->[1] > $m[-1][1] } else { push @m, [@$_] } }
+	my $out = $tpl;
+	for (@m) {
+		my ($os, $ns) = (substr($oref, $_->[0], $_->[1] - $_->[0]), substr($nref, $_->[0], $_->[1] - $_->[0]));
+		for (my $p = index($out, $os); $p >= 0; $p = index($out, $os, $p + length $ns)) { substr($out, $p, length $os) = $ns }
+	}
+	my $crl = ord(substr($nref, 1, 1)) & 0x0f;   # Q.931 header: 08, call reference length, call reference
+	if ($crl && $crl == (ord(substr($tpl, 1, 1)) & 0x0f) && length($out) > 2 + $crl) {
+		substr($out, 2, $crl) = substr($nref, 2, $crl);
+		substr($out, 2, 1) = chr(ord(substr($out, 2, 1)) ^ 0x80) if $flip;
+	}
+	return $out;
+}
+sub tpl_learn {   # a message of a call the relay did not take: check the template against it, or learn it
+	my ($kind, $m, $ck) = @_;
+	return unless $door && $door->{ck} eq $ck;   # only the call now (not a late resend after a call the relay ended)
+	my $hc = $h323_tcp{$ck} or return;
+	my $ref = $hc->{wconn};
+	return logmsg("relay: $kind seen without its reference message in this call: not learned") unless defined $ref;
+	my $save = 1;
+	if (my $t = $itpl{$kind}) {
+		$save = $t->{conf} > 0;   # a confirmed one is replaced on disk; an unconfirmed one only in memory (no write every call)
+		my $p = tpl_fill($t->{tpl}, $t->{ref}, $ref, $kind eq 'RELC');
+		if (!defined $p && $t->{conf}) {   # another layout (e.g. another station): keep the confirmed one, do not learn this
+			return logmsg("relay: $kind of this call has a reference of another length: the confirmed template is kept");
+		}
+		if (defined $p && $p eq $m) {
+			$t->{conf}++;
+			logmsg("relay: the $kind template predicted this call's message exactly (confirmed $t->{conf}x)");
+			tpl_save() if $t->{conf} == 1;   # the first confirmation survives a restart; later ones are only counted
+			return;
+		}
+		logmsg("relay: the $kind template did not predict this call's message" . (defined $p ? '' : ' (reference length differs)')
+			. ': expected ' . unpack('H*', substr($p // '', 0, 200)) . ' got ' . unpack('H*', substr($m, 0, 200)) . '; learned again (unconfirmed)');
+	} else {
+		logmsg("relay: $kind template learned (not confirmed yet: needs one more call)");
+	}
+	$itpl{$kind} = { tpl => $m, ref => $ref, conf => 0 };
+	tpl_save() if $save;
+}
+sub tpl_make {   # this call's message of a kind: (message) or (undef, reason)
+	my ($kind, $hc) = @_;
+	my $t = $itpl{$kind};
+	return (undef, 'notlearned') unless $t && $t->{conf} >= 1;
+	my $ref = $hc->{wconn};
+	return (undef, 'notseen') unless defined $ref;
+	my $m = tpl_fill($t->{tpl}, $t->{ref}, $ref, $kind eq 'RELC');
+	return defined $m ? ($m) : (undef, 'format');
+}
+# RELEASE COMPLETE: the confirmed template, else a plain one (call reference + cause "normal clearing", no user-user
+# element). The plain one was never seen on the wire: it is the one exception to "only confirmed templates", because
+# ending is never refused; the FIN that follows closes the connection whatever the peer makes of it.
+sub release_msg {
+	my ($kind, $hc) = @_;
+	my ($m) = tpl_make($kind, $hc);
+	return $m if defined $m;
+	my $ref = $kind eq 'RELC' ? $hc->{setup} : $hc->{wconn};
+	my $crl = ord(substr($ref, 1, 1)) & 0x0f;
+	return "\x08" . chr($crl) . substr($ref, 2, $crl) . "\x5a\x08\x02\x80\x90";
+}
+sub tpkt { "\x03\x00" . pack('n', 4 + length $_[0]) . $_[0] }
+
+# Sending. wire_send is the only way out for every relay frame: never while INTERCOM_RELAY is off, the port roles are
+# not confirmed, or the kill switch /run/lancap-poll-off exists.
+my %wire_sock;   # interface => [socket, ifindex]
+sub wire_ok { $relay_on && sides_ready() && !-e '/run/lancap-poll-off' }
+sub wire_send {
+	my ($if, $f) = @_;
+	return 0 unless wire_ok();
+	my $s = $wire_sock{$if} //= do {
+		my $ix = do { open(my $h, '<', "/sys/class/net/$if/ifindex") or return 0; my $v = <$h>; chomp $v; $v + 0 };
+		socket(my $k, 17, 3, 0) or do { logmsg("relay: raw socket: $!"); return 0 };
+		[$k, $ix];
+	};
+	$f .= "\0" x (60 - length $f) if length $f < 60;
+	my $sa = pack('S n i S C C a8', 17, 0x0800, $s->[1], 1, 0, 6, substr($f, 0, 6));
+	$stat{relay_frames}++;
+	return defined(send($s->[0], $f, 0, $sa)) ? 1 : do { logmsg("relay: send on $if: $!"); 0 };
+}
+sub ip_frame {   # Ethernet + IPv4 around an L4 segment (TCP 6 / UDP 17), addresses as the real device's frames carry them
+	my ($smac, $dmac, $sip, $dip, $proto, $l4, $ttl) = @_;
+	my $ip = pack('CCnnnCCn', 0x45, 0, 20 + length $l4, int(rand 65536), 0x4000, $ttl || 64, $proto, 0) . $sip . $dip;
+	substr($ip, 10, 2) = pack('n', inet_csum($ip));
+	return join('', map { my $m = $_; $m =~ s/://g; pack('H*', $m) } ($dmac, $smac)) . pack('n', 0x0800) . $ip . $l4;
+}
+sub tcp_out {   # $to 'c': to the caller as the wallpad (apartment port); 'w': to the wallpad as the caller (wallpad port)
+	my ($to, $seq, $fl, $data) = @_;
+	my $hc = $h323_tcp{$rl->{ck}};
+	my ($me, $peer) = $to eq 'c' ? ($hc->{w}, $hc->{c}) : ($hc->{c}, $hc->{w});
+	my ($sip, $dip, $sp, $dp) = $to eq 'c' ? ($rl->{wip}, $rl->{cip}, $h323_port, $rl->{cport}) : ($rl->{cip}, $rl->{wip}, $rl->{cport}, $h323_port);
+	($sip, $dip) = map { pack('C4', split /\./) } ($sip, $dip);
+	my $opts = '';
+	if (defined $me->{tsv}) {   # the connection uses timestamps: keep them going as that device would (milliseconds)
+		# The device's timestamp clock rate is not known (1 kHz assumed): never lower than the last one sent this way, or
+		# the peer's PAWS check drops the segment when the guess is ahead and the device's own frames pull the base back.
+		my $tv = ($me->{tsv} + int((now() - $me->{tsat}) * 1000) + 1) & M32;
+		$tv = ($me->{tsl} + 1) & M32 if defined $me->{tsl} && !sgt($tv, $me->{tsl});
+		$me->{tsl} = $tv;
+		$opts = "\x01\x01\x08\x0a" . pack('NN', $tv, $peer->{tsv} // 0);
+	}
+	my $tcp = pack('nnNNCCnnn', $sp, $dp, $seq & M32, ($peer->{nxt} // 0) & M32, ((20 + length $opts) / 4) << 4, $fl, $me->{win} // 5840, 0, 0)
+		. $opts . ($data // '');
+	substr($tcp, 16, 2) = pack('n', inet_csum($sip . $dip . pack('CCn', 0, 6, length $tcp) . $tcp));
+	return wire_send($to eq 'c' ? $cfg{WAN_IF} : $cfg{LAN_IF}, ip_frame($me->{smac}, $me->{dmac}, $sip, $dip, 6, $tcp, $me->{ttl}));
+}
+sub seg_send { my ($s) = @_; $s->{at} = now(); $s->{tries}++; tcp_out('c', $s->{seq}, 0x10 | (length $s->{d} ? 0x08 : 0) | ($s->{fin} ? 0x01 : 0), $s->{d}) }
+sub to_caller {   # data (and/or FIN) to the caller as the wallpad; kept until acknowledged, sent again if not
+	my ($data, $fin, $on_ack) = @_;
+	my $s = { seq => $rl->{snd}, d => $data, fin => $fin ? 1 : 0, on_ack => $on_ack, tries => 0 };
+	$rl->{snd} = ($rl->{snd} + length($data) + $s->{fin}) & M32;
+	$rl->{fin_sent} = 1 if $fin;
+	push @{$rl->{q}}, $s;
+	seg_send($s);
+}
+sub relay_from_caller {   # a segment from the caller after the takeover: acknowledge it, take its acknowledgements
+	my ($t, $plen) = @_;
+	tcp_out('c', $rl->{snd}, 0x10) if $plen || ($t->{fl} & 0x01);   # ACK (also a repeat: the ACK may have been lost)
+	return unless $t->{fl} & 0x10;
+	while (my $s = $rl->{q}[0]) {
+		my $end = ($s->{seq} + length($s->{d}) + $s->{fin}) & M32;
+		last if sgt($end, $t->{ack});
+		shift @{$rl->{q}};
+		$s->{on_ack}->() if $s->{on_ack};
+		return unless $rl;   # the callback may have ended the call
+	}
+}
+
+# tc filters: while a panel has the call, the caller <-> wallpad frames are dropped where they ARRIVE (apartment port:
+# caller -> wallpad, wallpad port: wallpad -> caller). The captures still see them (they read before tc); LANcap's own
+# frames go out on the other side and are not affected. Priority 10 belongs to the relay alone.
+sub relay_filters {
+	my ($on) = @_;
+	my @f = ([$cfg{WAN_IF}, $rl->{cip}, $rl->{wip}], [$cfg{LAN_IF}, $rl->{wip}, $rl->{cip}]);
+	unless ($on) {
+		system("tc filter del dev $_->[0] ingress prio 10 2>/dev/null") for @f;
+		$rl->{filters} = 0;
+		return 1;
+	}
+	$rl->{filters} = 1;   # from now on, removed again whatever happens
+	for (@f) {
+		my ($if, $s, $d) = @$_;
+		system("tc qdisc add dev $if clsact 2>/dev/null");   # "exists" is fine
+		system('tc', 'filter', 'add', 'dev', $if, 'ingress', 'protocol', 'ip', 'prio', '10', 'u32', 'match', 'ip', 'src', "$s/32",
+			'match', 'ip', 'dst', "$d/32", 'action', 'drop') == 0 or return 0;
+		# The wallpad's packets captured up to now may have reached the caller: its RTP stream is continued after them
+		# (counting one too many leaves a gap in the sequence numbers, which a receiver takes as a lost packet; one too
+		# few would repeat a number).
+		$rl->{fwall} = Time::HiRes::time() if $if eq $cfg{LAN_IF};
+	}
+	for (@f) {   # check that both are really there
+		my ($if, $s, $d) = @$_;
+		my $o = `tc filter show dev $if ingress 2>/dev/null`;
+		my ($hs, $hd) = map { sprintf '%02x%02x%02x%02x', split /\./ } ($s, $d);
+		return 0 unless $o =~ /\Q$hs\E\/ffffffff at 12/ && $o =~ /\Q$hd\E\/ffffffff at 16/ && $o =~ /drop/;
+	}
+	return 1;
+}
+
+# The call's life in the relay.
+sub relay_new {   # a call rings: watch it (nothing is sent)
+	my ($ck, $t) = @_;
+	relay_cleanup() if $rl;
+	$rl = { ck => $ck, cip => $t->{sa}, cport => $t->{sp}, wip => $t->{da}, state => 'watch', q => [], at => now() };
+	wcap_start();
+}
+sub relay_res {   # a result for the panel that asked
+	my ($c, $line, $why) = @_;
+	logmsg("relay: $line to $c->{peer}" . ($why ? " ($why)" : ''));
+	send_to($c, $line);
+}
+sub relay_answer {   # ANSWER|<station> from panel $c
+	my ($c, $st) = @_;
+	return relay_res($c, 'RES|ANSWER|FAIL|off', 'INTERCOM_RELAY is off') unless $relay_on;
+	return relay_res($c, 'RES|ANSWER|FAIL|nocall', 'no call from that station') unless $door && $rl && $rl->{ck} eq $door->{ck} && $st eq $door->{station};
+	return relay_res($c, 'RES|ANSWER|LOST|wallpad', 'the wallpad answered first') if $door->{by} eq 'wallpad';
+	if ($rl->{state} ne 'watch') {
+		return relay_res($c, 'RES|ANSWER|OK', 'it already has the call') if $rl->{panel} && $rl->{panel} == $c && $rl->{state} eq 'relay' && $rl->{ok};
+		return relay_res($c, 'RES|ANSWER|LOST|panel', 'another panel answered first');
+	}
+	return relay_res($c, 'RES|ANSWER|FAIL|kill', 'kill switch') if -e '/run/lancap-poll-off';
+	return relay_res($c, 'RES|ANSWER|FAIL|sides', 'port roles not confirmed') unless sides_ready();
+	return relay_res($c, 'RES|ANSWER|FAIL|wallpad', 'the call is not to the proven wallpad address')
+		unless defined $wallpad && $wallpad_src eq 'proven' && $rl->{wip} eq $wallpad;
+	return relay_res($c, 'RES|ANSWER|FAIL|novideo', 'the panel has no video link (picture and voice go there)')
+		unless $video_on && $vpid && grep { $_->{peer} eq $c->{peer} } values %vconns;
+	my $hc = $h323_tcp{$rl->{ck}};
+	return relay_res($c, 'RES|ANSWER|FAIL|notseen', 'the connection was not followed from its start')
+		unless $hc && defined $hc->{setup} && defined $hc->{wconn} && 4 == scalar(grep { defined } ($hc->{c}{nxt}, $hc->{c}{ack}, $hc->{w}{nxt}, $hc->{w}{ack}))
+		&&($hc->{c}{smac} // '') =~ /:/ && ($hc->{w}{smac} // '') =~ /:/ && !$hc->{c}{fin} && !$hc->{w}{fin} && !$hc->{c}{rst} && !$hc->{w}{rst};
+	my ($msg, $why) = tpl_make('CONNECT', $hc);
+	return relay_res($c, "RES|ANSWER|FAIL|$why", 'no confirmed CONNECT template for this call') unless defined $msg;
+	unless (relay_filters(1)) { relay_filters(0); return relay_res($c, 'RES|ANSWER|FAIL|filter', 'the tc filters could not be set') }
+	@$rl{qw(state panel msg go until)} = ('taking', $c, $msg, now() + 0.3, now() + 1.5);
+	logmsg("relay: $c->{peer} answers the call from station $door->{station}: filters on, taking it over");
+}
+sub h323_drain {   # read what the signalling captures hold right now: the takeover decides on the latest bytes
+	for ([$cap, $wps], [$icap, $icap_s]) {
+		my ($h, $s) = @$_;
+		next unless $h && $s;
+		for (1 .. 16) {
+			last unless IO::Select->new($h)->can_read(0);
+			my $d = cap_read($h);
+			last unless defined $d && length $d;   # ended: the main loop finds out
+			stream_feed($s, $d);
+		}
+	}
+}
+sub relay_go {   # the takeover: the caller gets the wallpad's "CONNECT", the wallpad gets the caller's RELEASE COMPLETE
+	h323_drain();   # may answer on the wallpad (LOST|wallpad), end the call or bring a new one: check again
+	return unless $rl && $rl->{state} eq 'taking';
+	my $hc = $h323_tcp{$rl->{ck}};
+	my ($c, $w) = @$hc{qw(c w)};
+	my $wf = $h_flow{"$rl->{wip}:$h323_port>$rl->{cip}:$rl->{cport}"};
+	my $wb = $hc->{wb} // { base => $c->{ack}, d => '' };
+	# Wait (until the limit) while the wallpad is in the middle of a message, or its bytes and the caller's ACK disagree.
+	my $why = ($wf && length $wf->{buf}) ? 'the wallpad is in the middle of a message'
+		: (stream_pending($wps) || ($icap_s && stream_pending($icap_s))) ? 'a captured frame is not complete yet'
+		: (length($wb->{d}) && $wb->{base} != $c->{ack}) ? "the wallpad's unacknowledged bytes are not all known"
+		: ($c->{fin} || $c->{rst} || $w->{fin} || $w->{rst}) ? 'the connection is closing'
+		: (length($wb->{d}) + 4 + length($rl->{msg}) > 1400) ? 'the bytes to send do not fit one segment' : undef;
+	if (defined $why) { return now() > $rl->{until} ? relay_cancel('FAIL|busy', $why) : undef }
+	my $pre = length($wb->{d}) ? $wb->{d} : '';   # what the wallpad sent and the caller has not acknowledged: as its TCP would
+	$rl->{snd} = $c->{ack};
+	my $st = $door->{station};
+	my $p = $rl->{panel};
+	logmsg("relay: taking the call over" . (length $pre ? ' (' . length($pre) . ' unacknowledged bytes of the wallpad sent again)' : ''));
+	$rl->{state} = 'relay';
+	to_caller($pre . tpkt($rl->{msg}), 0, sub {
+		$rl->{ok} = 1;
+		$stat{relay_answers}++;
+		relay_res($rl->{panel}, 'RES|ANSWER|OK') if live($rl->{panel});   # the panel's link now (it may have come back)
+	});
+	my $rel = tpkt(release_msg('RELC', $hc));   # the wallpad stops ringing; its later frames are dropped
+	$rl->{wrel} = { seq => $w->{ack}, d => $rel, tries => 0 };
+	relay_wrel();
+	door_state($rl->{ck}, 'talk', 'panel', $p);
+	vsend($_, 'Eanswered on another panel') for grep { $_->{peer} ne $p->{peer} } values %vconns;
+}
+sub relay_wrel {   # RELEASE COMPLETE + FIN to the wallpad (as the caller); sent again while the wallpad does not acknowledge
+	my $r = $rl->{wrel};
+	@$r{qw(at)} = (now());
+	$r->{tries}++;
+	tcp_out('w', $r->{seq}, 0x18, $r->{d});
+	tcp_out('w', ($r->{seq} + length $r->{d}) & M32, 0x11);
+}
+sub relay_cancel {   # before anything was sent: filters off, the call stays as it was
+	my ($res, $why) = @_;
+	my $p = $rl->{panel};
+	relay_filters(0);
+	@$rl{qw(state panel msg)} = ('watch', undef, undef);
+	relay_res($p, "RES|ANSWER|$res", $why) if $p && live($p);
+}
+sub relay_open {   # OPEN from panel $c
+	my ($c) = @_;
+	return relay_res($c, 'RES|OPEN|DENY|nocall', 'this panel has no call') unless $rl && $rl->{state} eq 'relay' && $rl->{panel} == $c && $rl->{ok} && $door;
+	my $idx = $door_idx{$door->{station}};
+	return relay_res($c, 'RES|OPEN|DENY|station', 'only for the 1F and parking-level lobby doors (INTERCOM_DOORS 1, 2)') unless defined $idx && $idx >= 1;
+	return relay_res($c, 'RES|OPEN|DENY|toosoon', 'one OPEN every 3 s') if now() - ($rl->{opened} // -10) < 3;
+	my ($msg, $why) = tpl_make('OPEN', $h323_tcp{$rl->{ck}});
+	return relay_res($c, "RES|OPEN|DENY|$why", 'no confirmed OPEN template for this call') unless defined $msg;
+	$rl->{opened} = now();
+	my $ck = $rl->{ck};
+	logmsg("relay: OPEN from $c->{peer} sent to the caller");
+	# "SENT" when the caller's TCP acknowledged it: whether the door really opened is not reported by anything seen so far
+	to_caller(tpkt($msg), 0, sub { $stat{relay_opens}++; relay_res($c, 'RES|OPEN|SENT') if live($c); door_state($ck, 'open', 'panel', $c) });
+}
+sub relay_hangup {   # the panel hangs up (or went away): RELEASE COMPLETE + FIN to the caller, then the call is over
+	my ($why) = @_;
+	return relay_cancel('FAIL|gone', $why) if $rl->{state} eq 'taking';
+	return unless $rl->{state} eq 'relay';
+	my $hc = $h323_tcp{$rl->{ck}};
+	logmsg("relay: hanging up ($why)");
+	to_caller(tpkt(release_msg('RELW', $hc)), 1);
+	@$rl{qw(state until)} = ('closing', now() + 3);
+	door_end($rl->{ck}, $why);
+}
+sub relay_end {   # the call ended (door_end): release what the relay holds
+	my ($ck, $why) = @_;
+	return relay_cleanup() if $rl->{state} eq 'watch';
+	if ($rl->{state} eq 'taking') { relay_cancel('FAIL|over', $why); return relay_cleanup() }
+	return unless $rl->{state} eq 'relay';   # closing: relay_tick finishes it
+	relay_res($rl->{panel}, 'RES|ANSWER|FAIL|over', $why) if !$rl->{ok} && live($rl->{panel});
+	my $hc = $h323_tcp{$ck};
+	unless ($hc->{c}{rst}) {   # the caller released or went quiet: end our side politely
+		to_caller($rl->{c_released} ? '' : tpkt(release_msg('RELW', $hc)), 1) unless $rl->{fin_sent};
+	}
+	@$rl{qw(state until)} = ('closing', now() + 3);
+}
+sub relay_cleanup {
+	return unless $rl;
+	relay_filters(0) if $rl->{filters};
+	logmsg("relay: call finished ($stat{relay_frames} frames sent by the relay since start)") if $rl->{state} ne 'watch';
+	wcap_stop();
+	delete $h323_tcp{$rl->{ck}};
+	$rl = undef;
+}
+sub relay_tick {
+	return unless $rl;
+	if ($rl->{state} ne 'watch' && !wire_ok()) {   # kill switch, port roles lost (or relay off): filters off now
+		my $why = -e '/run/lancap-poll-off' ? 'kill switch' : 'port roles not confirmed';
+		logmsg("relay: $why: the caller and the wallpad are joined again, the relay lets the call go");
+		return relay_cancel(-e '/run/lancap-poll-off' ? 'FAIL|kill' : 'FAIL|sides', $why) if $rl->{state} eq 'taking';
+		relay_filters(0);
+		relay_res($rl->{panel}, 'RES|ANSWER|FAIL|' . (-e '/run/lancap-poll-off' ? 'kill' : 'sides'), $why) if $rl->{state} eq 'relay' && !$rl->{ok} && live($rl->{panel});
+		door_end($rl->{ck}, $why) if $door && $door->{ck} eq $rl->{ck};
+		return relay_cleanup();
+	}
+	# The answering panel's link went away: a talking call waits 5 s for it to come back from the same address (a Wi-Fi
+	# blip; conn_new hands the call to the new link), a takeover in progress is cancelled at once.
+	if (defined(my $g = $rl->{panel_gone})) {
+		$rl->{gone_at} //= now();
+		if ($rl->{state} eq 'taking' || now() - $rl->{gone_at} > 5) {
+			delete @$rl{qw(panel_gone gone_at)};
+			return relay_hangup("the panel that answered went away: $g");
+		}
+	}
+	my $s = $rl->{state};
+	return relay_go() if $s eq 'taking' && now() >= $rl->{go};
+	return unless $s eq 'relay' || $s eq 'closing';
+	if (my $q = $rl->{q}[0]) {   # resend what the caller did not acknowledge: 0.4 s, 0.8 s, ... 6 tries
+		if (now() - $q->{at} > 0.4 * 2 ** ($q->{tries} - 1)) {
+			if ($q->{tries} >= 6) {
+				logmsg('relay: the caller does not acknowledge, giving up');
+				if ($s eq 'relay') { relay_res($rl->{panel}, 'RES|ANSWER|FAIL|timeout') if !$rl->{ok} && live($rl->{panel}); door_end($rl->{ck}, 'the caller stopped answering') }
+				return relay_cleanup();
+			}
+			seg_send($q);
+		}
+	}
+	my $r = $rl->{wrel};
+	my $hc = $h323_tcp{$rl->{ck}};
+	if ($r && $r->{tries} < 3 && now() - $r->{at} > 1 && sgt(($r->{seq} + length($r->{d}) + 1) & M32, $hc->{w}{ack} // 0)) { relay_wrel() }
+	relay_cleanup() if $s eq 'closing' && ((!@{$rl->{q}} && ($hc->{c}{fin} || $hc->{c}{rst})) || now() > $rl->{until});
+}
+
+# Audio (G.723.1, payload type 4). Caller -> panel: the RTP payload as it came ('A' records on the video link of the
+# panel that has the call). Panel -> caller: one record = one or more G.723.1 frames, sent as the wallpad's RTP stream
+# (its source and destination ports, SSRC; sequence number and timestamp continue from its last packet).
+sub wcap_start {   # the wallpad's RTP to the caller, seen where it arrives (wallpad port), from the ring on
+	wcap_stop();
+	my $f = "udp and src host $rl->{wip} and dst host $rl->{cip}";
+	$wcap_pid = open($wcap, '-|', 'tcpdump', '--immediate-mode', '-U', '-w', '-', '-s', '256', '-B', '128', '-n', '-Q', 'in', '-i', $cfg{LAN_IF}, $f);
+	unless ($wcap_pid) { logmsg("relay: tcpdump (wallpad audio): $!"); ($wcap, $wcap_pid) = (undef, 0); return }
+	binmode $wcap;
+	($wcap_buf, $wcap_fmt) = ('', undef);
+}
+sub wcap_stop {
+	return unless $wcap_pid;
+	kid_stop($wcap_pid, $wcap);
+	($wcap, $wcap_pid) = (undef, 0);
+}
+sub wcap_read {
+	my $n = sysread($wcap, $wcap_buf, 65536, length $wcap_buf);
+	return if !defined $n && ($!{EINTR} || $!{EAGAIN});
+	return wcap_stop() unless $n;
+	unless (defined $wcap_fmt) {
+		return if length $wcap_buf < 24;
+		my $mg = substr($wcap_buf, 0, 4);
+		$wcap_fmt = $mg eq "\xd4\xc3\xb2\xa1" ? 'V' : $mg eq "\xa1\xb2\xc3\xd4" ? 'N' : '';
+		return wcap_stop() unless $wcap_fmt;
+		substr($wcap_buf, 0, 24) = '';
+	}
+	while (length($wcap_buf) >= 16) {
+		my ($tsec, $tusec, $incl) = unpack("$wcap_fmt$wcap_fmt$wcap_fmt", $wcap_buf);
+		return wcap_stop() if $incl > 65535;
+		last if length($wcap_buf) < 16 + $incl;
+		my $fr = substr($wcap_buf, 16, $incl);
+		substr($wcap_buf, 0, 16 + $incl) = '';
+		# Only packets that reached the caller count: captured before the filters went on (the capture reads before tc). They
+		# may be read late (capture buffering), so they count until the panel's own stream has started.
+		next unless $rl && ($rl->{state} eq 'watch' || (!$rl->{rtp} && defined $rl->{fwall} && $tsec + $tusec / 1e6 < $rl->{fwall}));
+		next unless length($fr) >= 14 + 20 + 8 + 12 && substr($fr, 12, 2) eq "\x08\x00";
+		my $ihl = (ord(substr($fr, 14, 1)) & 15) * 4;
+		next unless ord(substr($fr, 23, 1)) == 17 && length($fr) >= 14 + $ihl + 8 + 12;
+		my ($sp, $dp) = unpack('nn', substr($fr, 14 + $ihl, 4));
+		my ($b0, $b1, $sq, $ts, $ssrc) = unpack('CCnNN', substr($fr, 14 + $ihl + 8, 12));
+		next unless ($b0 >> 6) == 2 && ($b1 & 0x7f) == 4;
+		$rl->{rtpw} = { sp => $sp, dp => $dp, seq => $sq, ts => $ts, ssrc => $ssrc, at => now(),
+			smac => mac_str(substr($fr, 6, 6)), dmac => mac_str(substr($fr, 0, 6)), ttl => ord(substr($fr, 22, 1)) };
+	}
+}
+sub relay_audio_in {   # caller -> the panel that has the call
+	my ($pl, $sp, $dp) = @_;
+	$rl->{rtpc} = { sp => $sp, dp => $dp };
+	$door->{last} = time if $door && $door->{ck} eq $rl->{ck};   # INTERCOM_MAX counts silence, not the length of a talk
+	$stat{rtp_in}++;
+	vsend($_, 'A' . $pl) for viewers();
+}
+sub g7231_frames {   # number of 30 ms frames in a G.723.1 payload (frame size from the 2 low bits of its first byte)
+	my ($p) = @_;
+	my ($n, $i) = (0, 0);
+	while ($i < length $p) { $i += (24, 20, 4, 1)[ord(substr($p, $i, 1)) & 3]; $n++ }
+	return $i == length($p) ? $n : 1;
+}
+sub relay_audio_out {   # panel -> caller, as the wallpad's RTP
+	my ($v, $pl) = @_;
+	return unless $rl && $rl->{state} eq 'relay' && $rl->{ok} && $rl->{panel} && $v->{peer} eq $rl->{panel}{peer};
+	my $r = $rl->{rtp};
+	unless ($r) {
+		wcap_read() if $wcap && IO::Select->new($wcap)->can_read(0);   # the wallpad's last packets before the filters
+		my $hc = $h323_tcp{$rl->{ck}};
+		if (my $w = $rl->{rtpw}) {
+			$r = { %$w, ts => ($w->{ts} + int((now() - $w->{at}) * 8000)) & M32, mark => 1 };
+			logmsg("relay: panel audio to the caller continues the wallpad's stream (udp $w->{sp} > $w->{dp})");
+		} elsif (my $c = $rl->{rtpc}) {   # the wallpad sent no audio before the takeover: answer where the caller's audio comes from
+			$r = { sp => $c->{dp}, dp => $c->{sp}, ssrc => unpack('N', rnd8()), seq => int(rand 65536), ts => unpack('N', rnd8()), mark => 1,
+				smac => $hc->{w}{smac}, dmac => $hc->{w}{dmac}, ttl => $hc->{w}{ttl} };
+			logmsg("relay: no audio from the wallpad was seen: panel audio goes to the caller's audio source port $c->{sp} (a guess)");
+		} else {   # nothing to continue: dropped (every time, logged once)
+			logmsg('relay: no audio stream of this call known yet, panel audio dropped') unless $rl->{noaudio_logged}++;
+			return;
+		}
+		@$r{qw(t0 ts0)} = (now(), $r->{ts});
+		$rl->{rtp} = $r;
+	}
+	# The timestamp follows the sampling clock (8 kHz): after a pause in the panel's stream (Wi-Fi, silence) it jumps by the
+	# time that passed and the marker bit starts a new talkspurt, so the caller's jitter buffer does not play it late.
+	my $clock = ($r->{ts0} + int((now() - $r->{t0}) * 8000)) & M32;
+	my $ahead = ($clock - $r->{ts}) & M32;
+	if ($ahead > 2400 && $ahead < 0x80000000) { $r->{ts} = $clock; $r->{mark} = 1 }   # more than 300 ms behind (a short Wi-Fi delay is not a pause)
+	$r->{seq} = ($r->{seq} + 1) & 0xffff;
+	my $rtp = pack('CCnNN', 0x80, ($r->{mark} ? 0x80 : 0) | 4, $r->{seq}, $r->{ts}, $r->{ssrc}) . $pl;
+	$r->{mark} = 0;
+	$r->{ts} = ($r->{ts} + 240 * g7231_frames($pl)) & M32;
+	my ($sip, $dip) = map { pack('C4', split /\./) } ($rl->{wip}, $rl->{cip});
+	my $udp = pack('nnnn', $r->{sp}, $r->{dp}, 8 + length $rtp, 0) . $rtp;
+	my $cs = inet_csum($sip . $dip . pack('CCn', 0, 17, length $udp) . $udp);
+	substr($udp, 6, 2) = pack('n', $cs || 0xffff);
+	$stat{rtp_out}++ if wire_send($cfg{WAN_IF}, ip_frame($r->{smac}, $r->{dmac}, $sip, $dip, 17, $udp, $r->{ttl}));
+}
+
 # ---- pad -> LANcap commands ----
 # Frame (one line): C|<seq>|<hex ciphertext>|<hex tag>, seq = 1, 2, 3.. per connection (a gap, repeat or going back
 # drops the link); tag = HMAC-SHA256(kmac, "P2L|" seq(4B,BE) ciphertext) cut to 16 bytes (the direction is in the
@@ -1081,6 +2160,12 @@ sub pad_command {
 	}
 	elsif ($pt =~ /^GET\|([a-z]{1,16})$/) { $stat{gets}++; send_to($c, st_line($1)) }   # from the store: never a server query
 	elsif ($pt =~ /^SET\|([a-z]{1,16})\|(.{1,48})$/) { setting_from($c, $1, $2) }
+	elsif ($pt =~ /^ANSWER\|(\w{1,16})$/) { relay_answer($c, $1) }   # intercom relay (stage 2)
+	elsif ($pt eq 'OPEN') { $rl ? relay_open($c) : relay_res($c, 'RES|OPEN|DENY|nocall', 'no call') }
+	elsif ($pt eq 'HANGUP') {
+		if ($rl && $rl->{panel} && $rl->{panel} == $c) { relay_hangup('hung up on the panel') }
+		else { logmsg("HANGUP from $c->{peer}: it has no call (ignored)") }
+	}
 	elsif ($pt eq 'PING') { }
 	else { logmsg("unknown command from $c->{peer} (ignored)") }
 }
@@ -1152,86 +2237,153 @@ sub status_text {
 	}
 	push @o, sprintf('settings: %s; %d SET received, %d refused', %settings ? join(', ', map { "$_=$settings{$_}" } sort keys %settings) : 'none',
 		@stat{qw(sets set_bad)});
+	push @o, 'door: ' . ($door ? "$door->{state}" . ($door->{by} ne '' ? " by the $door->{by}" : '') . ", station $door->{station}, " . (time - $door->{at}) . ' s' : 'no call')
+		. sprintf('; %d calls since start; RING index: %s', $stat{door_calls}, %door_idx ? join(', ', map { "$_=$door_idx{$_}" } sort keys %door_idx) : 'none (INTERCOM_DOORS)');
+	push @o, sprintf('video: %s; capture %s; %d viewer(s)%s; %d pictures, %d bad, %d skipped for slow viewers', $video_on ? "tcp $video_port" : 'off (VIDEO=0)',
+		$vpid ? 'running' : 'off', scalar(keys %vconns), join('', map { ", $_->{peer} ($_->{frames} sent, $_->{dropped} skipped, " . length($_->{out}) . ' B queued)' } values %vconns),
+		@stat{qw(v_frames v_bad v_dropped)});
+	push @o, sprintf('intercom relay: %s; %s; %d answered, %d OPEN sent, %d frames sent, audio %d in / %d out; templates: %s',
+		$relay_on ? 'ON' : 'off (INTERCOM_RELAY=0: nothing is sent)', $rl ? "call $rl->{state}" . ($rl->{panel} ? " (panel $rl->{panel}{peer})" : '') : 'no call',
+		@stat{qw(relay_answers relay_opens relay_frames rtp_in rtp_out)},
+		%itpl ? join(', ', map { "$_ " . ($itpl{$_}{conf} ? "confirmed $itpl{$_}{conf}x" : 'not confirmed') } sort keys %itpl) : 'none learned yet');
+	push @o, sprintf('car alerts: %d since start', $stat{cars});
 	push @o, sprintf('links: %d authenticated, %d refused, %d dropped, %d replaced', @stat{qw(auth_ok auth_fail dropped replaced)});
 	my @blocked = grep { $fail{$_}[1] > time } keys %fail;
 	push @o, 'blocked for a while after failed AUTH: ' . join(', ', @blocked) if @blocked;
 	return join("\n", @o) . "\n";
 }
+# Clients are read in the main loop like the panels (the loop never waits for one): the command line, or what came
+# within 1 s (an empty command is "status"). The answer (a few kB) fits the socket buffer: written without waiting.
+my %ctlc;   # fileno => { s, buf, until }
 sub ctl_serve {
 	while (my $s = $ctl->accept) {
-		my $line = '';
-		if (IO::Select->new($s)->can_read(0.3)) { sysread($s, $line, 200) }
-		$line =~ s/\s+$//;
-		my $out = $line =~ /^get (\w+)$/ ? st_line($1) . "\n" : $line eq 'status' || $line eq '' ? status_text() : "unknown command (status | get TOPIC)\n";
-		$s->blocking(1);
-		syswrite($s, $out);
-		close($s);
+		$s->blocking(0);
+		if (keys(%ctlc) >= 4) { close($s); next }
+		$ctlc{fileno $s} = { s => $s, buf => '', until => now() + 1 };
 	}
 }
-my $dump = 0;
-$SIG{USR1} = sub { $dump = 1 };
+sub ctl_answer {
+	my ($k) = @_;
+	delete $ctlc{fileno $k->{s}};
+	(my $line = $k->{buf}) =~ s/\s+$//;
+	my $out = $line =~ /^get (\w+)$/ ? st_line($1) . "\n" : $line eq 'status' || $line eq '' ? status_text() : "unknown command (status | get TOPIC)\n";
+	syswrite($k->{s}, $out);
+	close($k->{s});
+}
+sub ctl_read {
+	my ($k) = @_;
+	my $n = sysread($k->{s}, $k->{buf}, 200, length $k->{buf});
+	return if !defined $n && ($!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR});
+	ctl_answer($k) if !$n || $k->{buf} =~ /\n/ || length($k->{buf}) >= 200;
+}
+sub ctl_expire { ctl_answer($_) for grep { now() > $_->{until} } values %ctlc }
+# Signals only set flags. Calling exit inside the handler hung the netns broker test (2026-12-07): the signal came while a
+# backtick (tc/iw) was waiting for its child, and the exit then waited forever. A flag alone was not enough either: a
+# signal that came just before the loop's select slept there up to 1 s, so the handler also writes a byte to a pipe the
+# select watches (it then returns at once). The loop then ends with quit() (see there).
+pipe(my $wake_r, my $wake_w) or die "lancap-events: pipe: $!\n";
+$_->blocking(0) for $wake_r, $wake_w;
+sub wake { syswrite($wake_w, 'x') }
+my ($dump, $stop) = (0, 0);
+$SIG{USR1} = sub { $dump = 1; wake() };
+$SIG{TERM} = $SIG{INT} = sub { $stop = 1; wake() };
+END { quit($?) }   # any other way out
 
 load_learned() if $poll_on;
 load_settings();
-my $wps = make_stream(\&on_wallpad_pkt);
+$wps = make_stream(\&on_wallpad_pkt);
 my ($pcap, $pps);
 if ($poll_on) {
 	my $pf = "tcp src port $port and dst portrange $pbase-" . ($pbase + 63);
-	push @kids, open($pcap, '-|', 'tcpdump', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{WAN_IF}, $pf) || die "lancap-events: tcpdump (poll): $!\n";
+	push @kids, open($pcap, '-|', 'tcpdump', '--immediate-mode', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{WAN_IF}, $pf) || die "lancap-events: tcpdump (poll): $!\n";
 	$pps = make_stream(\&on_poll_pkt);
 	logmsg("elevator poll ON: every ${poll_sec}s (${poll_fast}s for ${poll_hold}s after a change), source ports $pbase-" . ($pbase + 63) . ", replies read on $cfg{WAN_IF}");
 }
 logmsg("up to $panel_max panels; elevator calls " . ($call_on ? 'ON' : 'off'));
 store_set('call', 'idle');
+# Intercom relay: filters a crash may have left behind go first (priority 10 is the relay's alone); templates are learned
+# from every call even with the relay off.
+system("tc filter del dev $_ ingress prio 10 2>/dev/null") for $cfg{WAN_IF}, $cfg{LAN_IF};
+tpl_load();
+if ($relay_on) {
+	push @kids, open($icap, '-|', 'tcpdump', '--immediate-mode', '-l', '-n', '-xx', '-B', '256', '-Q', 'in', '-i', $cfg{WAN_IF}, "tcp port $h323_port")
+		|| die "lancap-events: tcpdump (intercom, apartment port): $!\n";
+	$icap_s = make_stream(\&on_apt_h323_pkt);
+	logmsg('intercom relay ON: a panel may answer, open and talk (INTERCOM_RELAY=1)');
+}
 
 logmsg("ports: apartment $cfg{WAN_IF}, wallpad $cfg{LAN_IF}" . ($cfg{WAN_IF} ne $cfg_wan ? " (from $sides_file: the cables are the other way round)" : '') .
 	'; confirming from the frames that arrive' . ($sides_auto ? '' : ' (SIDES=fixed: never swapped)'));
-my $sel = IO::Select->new($cap, (map { $_->{h} } values %side_cap), ($pcap ? $pcap : ()));
-while (1) {
-	beacon();
-	carrier_tick();
-	wifi_tick();
-	# every 10 s whatever else was sent (older pad firmware refreshed its link timer only on PING; with an event every 5 s
-	# a PING that waits for an idle link never came and the pad showed LANcap as missing, found 2026-12-06)
-	if (time - $last_ping >= 10) { $last_ping = time; send_to($_, 'PING') for values %conns }
-	pend_expire();
-	call_tick();
-	poll_tick();
-	v1_refresh();
-	settings_tick();
-	store_set('link', scalar(keys %conns) . ',' . poll_mode());
+my $sel = IO::Select->new($cap, (map { $_->{h} } values %side_cap), ($pcap ? $pcap : ()), ($icap ? $icap : ()), $wake_r);
+my @streams = ([$cap, $wps, 'tcpdump'], ($pcap ? [$pcap, $pps, 'tcpdump (poll)'] : ()), ($icap ? [$icap, $icap_s, 'tcpdump (intercom, apartment port)'] : ()));
+my $hk_at = NEVER;
+while (!$stop) {
+	# Housekeeping at most 5 times a second: the loop wakes for every captured frame (hundreds a second while the video
+	# runs), and these steps read files, check the kill switch and build lines. The relay's timers run every time.
+	if (now() - $hk_at >= 0.2) {
+		$hk_at = now();
+		beacon();
+		carrier_tick();
+		wifi_tick();
+		# every 10 s whatever else was sent (older pad firmware refreshed its link timer only on PING; with an event every 5 s
+		# a PING that waits for an idle link never came and the pad showed LANcap as missing, found 2026-12-06)
+		if (time - $last_ping >= 10) { $last_ping = time; send_to($_, 'PING') for values %conns }
+		pend_expire();
+		ctl_expire() if %ctlc;
+		call_tick();
+		poll_tick();
+		v1_refresh();
+		settings_tick();
+		door_tick();
+		video_tick();
+		store_set('link', scalar(keys %conns) . ',' . poll_mode());
+		delete $fail{$_} for grep { $fail{$_}[1] < time - 600 } keys %fail;   # forget old failures
+		if (%save_due && !relay_busy()) { my %d = %save_due; %save_due = (); save_file($_, @{$d{$_}}) for sort keys %d }
+	}
+	relay_tick();
 	if ($dump) { $dump = 0; logmsg($_) for split /\n/, status_text() }
-	delete $fail{$_} for grep { $fail{$_}[1] < time - 600 } keys %fail;   # forget old failures
-	my $rs = IO::Select->new($sel->handles, $listen, ($ctl ? $ctl : ()), map({ $_->{sock} } values %conns), map({ $_->{sock} } values %pend));
-	my @wh = map { $_->{sock} } grep { length $_->{out} } values %conns;
-	my ($r, $w) = IO::Select->select($rs, @wh ? IO::Select->new(@wh) : undef, undef, 1);
+	my $rs = IO::Select->new($sel->handles, $listen, ($ctl ? $ctl : ()), ($vls ? $vls : ()), ($vcap ? $vcap : ()), ($wcap ? $wcap : ()),
+		map({ $_->{sock} } values %conns), map({ $_->{sock} } values %pend), map({ $_->{sock} } values %vconns), map({ $_->{s} } values %ctlc));
+	my @wh = map { $_->{sock} } grep { length $_->{out} } values(%conns), values(%vconns);
+	# Short waits while the relay holds a call (takeover, resending) or a captured frame waits for its capture to go quiet.
+	my $wait = relay_busy() || grep({ stream_pending($_->[1]) } @streams) ? 0.05 : 1;
+	my ($r, $w) = IO::Select->select($rs, @wh ? IO::Select->new(@wh) : undef, undef, $wait);
 	my %ready = map { fileno($_) => 1 } @{ $r || [] };
-	for my $h (@{ $w || [] }) { my $c = $conns{fileno $h}; conn_flush($c) if $c }
-	next unless %ready;
-	panel_accept() if $ready{fileno $listen};
+	for my $h (@{ $w || [] }) { my $c = $conns{fileno $h}; conn_flush($c) if $c; my $v = $vconns{fileno $h}; vflush($v) if $v }
+	if ($ready{fileno $wake_r}) { 1 while sysread($wake_r, my $x, 64) }   # a signal: the flags are seen at the loop's top
+	panel_accept($listen, 0) if $ready{fileno $listen};
+	panel_accept($vls, 1) if $vls && $ready{fileno $vls};
+	video_read() if $vcap && $ready{fileno $vcap};
+	wcap_read() if $wcap && $ready{fileno $wcap};
+	if ($icap && $ready{fileno $icap}) {
+		my $d = cap_read($icap) // die "lancap-events: tcpdump (intercom, apartment port) ended\n";
+		stream_feed($icap_s, $d) if length $d;
+	}
+	for my $fd (keys %vconns) { vconn_read($vconns{$fd}) if $ready{$fd} && $vconns{$fd} }
 	ctl_serve() if $ctl && $ready{fileno $ctl};
+	for my $fd (keys %ctlc) { ctl_read($ctlc{$fd}) if $ready{$fd} && $ctlc{$fd} }
 	for my $fd (keys %pend) { pend_read($pend{$fd}) if $ready{$fd} && $pend{$fd} }
 	for my $fd (keys %conns) { conn_read($conns{$fd}) if $ready{$fd} && $conns{$fd} }
 	for my $fd (keys %side_cap) {
 		next unless $ready{$fd};
 		my $s = $side_cap{$fd};
-		sysread($s->{h}, $s->{buf}, 65536, length $s->{buf}) or die "lancap-events: tcpdump (arrivals on $s->{if}) ended\n";
+		my $d = cap_read($s->{h}) // die "lancap-events: tcpdump (arrivals on $s->{if}) ended\n";
+		$s->{buf} .= $d;
 		side_line($s->{if}, $1) while $s->{buf} =~ s/^([^\n]*)\n//;
 		$s->{buf} = '' if length $s->{buf} > 4096;
 	}
 	req_retry() if @req_wait;
 	if ($pcap && $ready{fileno $pcap}) {
-		my $n = sysread($pcap, my $d, 65536);
-		die "lancap-events: tcpdump (poll) ended\n" unless $n;
-		stream_feed($pps, $d);
-		stream_flush($pps) if $pps->{buf} eq '' && !IO::Select->new($pcap)->can_read(0.02);
+		my $d = cap_read($pcap) // die "lancap-events: tcpdump (poll) ended\n";
+		stream_feed($pps, $d) if length $d;
 	}
 	if ($ready{fileno $cap}) {
-		my $n = sysread($cap, my $d, 65536);
-		die "lancap-events: tcpdump ended\n" unless $n;
-		stream_feed($wps, $d);
-		# flush when THIS capture is idle (the other captures are often busy while polling fast, which held the last
-		# frame back until the next one on the wallpad port)
-		stream_flush($wps) if $wps->{buf} eq '' && !IO::Select->new($cap)->can_read(0.05);
+		my $d = cap_read($cap) // die "lancap-events: tcpdump ended\n";
+		stream_feed($wps, $d) if length $d;
 	}
+	# A frame whose end was not known from its length: handed on once its capture stayed quiet for 50 ms (each capture on
+	# its own: the others are often busy while polling fast, which held the last frame back until the next one).
+	stream_idle($_->[1]) for @streams;
 }
+logmsg('stopping (signal)');
+quit(0);

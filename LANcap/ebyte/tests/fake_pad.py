@@ -4,7 +4,8 @@ decrypts frames. Test key only (never the real PANEL_KEY). Also runs negative te
 Usage: fakepad.py [--bad wrongkey|noauth|replay] [--connect HOST] [--bind ADDR] [--stall] [--send TEXT@SEC[@badtag|@badseq]]...
 --bind: local source address (several fake panels on 127.0.0.x); --stall: stop reading after authentication.
 --send: after authentication send the command TEXT (e.g. CALL|D) SEC seconds later (pad -> LANcap frame);
-@badtag sends it with a wrong tag, @badseq with a sequence gap (LANcap must drop the link)."""
+@badtag sends it with a wrong tag, @badseq with a sequence gap (LANcap must drop the link).
+--cmdfile PATH: send every line appended to PATH as a command (e.g. ANSWER|9003, OPEN, HANGUP)."""
 import hashlib, hmac, os, socket, struct, sys, threading, time
 
 KEY = bytes.fromhex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
@@ -65,6 +66,17 @@ for i, a in enumerate(sys.argv):
         parts = sys.argv[i + 1].split("@")
         items.append((float(parts[1]), parts[0], parts[2] if len(parts) > 2 else None))
 if items: threading.Thread(target=sender, args=(sorted(items, key=lambda x: x[0]),), daemon=True).start()
+def cmdfile(path):   # --cmdfile PATH: every line appended to PATH is sent as a command (a test script decides when)
+    done = 0
+    while True:
+        try: lines = open(path).read().splitlines()
+        except OSError: lines = []
+        for l in lines[done:]:
+            try: send_cmd(l.strip())
+            except OSError: return
+        done = len(lines)
+        time.sleep(0.05)
+if "--cmdfile" in sys.argv: threading.Thread(target=cmdfile, args=(sys.argv[sys.argv.index("--cmdfile") + 1],), daemon=True).start()
 last, pings = 0, 0
 if "--stall" in sys.argv:   # authenticated, then never read again (LANcap must not be held up by this panel)
     c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
