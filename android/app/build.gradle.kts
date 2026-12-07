@@ -13,6 +13,15 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
+        // The app's own codecs (src/main/cpp): ARM tablets only.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+    }
+    ndkVersion = "27.3.13750724"
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
     buildTypes {
         release {

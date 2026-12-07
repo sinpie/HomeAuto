@@ -70,23 +70,25 @@ class MapTiles(private val onTile: () -> Unit) {
     /** Downloads under way (the picker shows a spinner). */
     fun busy() = synchronized(pending) { pending.isNotEmpty() }
 
-    private var lastCode = 0
+    private val lastCode = ThreadLocal.withInitial { 0 }   // per download thread (three run at once)
     private fun download(url: String): ByteArray? {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 8000; c.readTimeout = 8000
         c.setRequestProperty("User-Agent", "HomePanel/1.0 (Android wall panel)")
         return try {
-            lastCode = c.responseCode
-            if (lastCode == 404) { null }
-            else if (lastCode != 200) { error = "지도 서버 오류 ($lastCode)"; null }
+            val code = c.responseCode
+            lastCode.set(code)
+            if (code == 404) { null }
+            else if (code != 200) { error = "지도 서버 오류 ($code)"; null }
             else c.inputStream.use { it.readBytes() }
-        } catch (e: Exception) { error = "지도 연결 실패"; null } finally { c.disconnect() }
+        } catch (e: Exception) { lastCode.set(-1); error = "지도 연결 실패"; null } finally { c.disconnect() }
     }
 
     private fun fetch(z: Int, x: Int, y: Int): Bitmap? {
         val satellite = z > MAP_STREET_MAX_ZOOM
         val bytes = download("$BASE${if (satellite) "World_Imagery" else "World_Street_Map"}/MapServer/tile/$z/$y/$x") ?: return null
-        val opts = BitmapFactory.Options().apply { inMutable = true }
+        // RGB 565 like the panel's own screen: half the memory (twice the tiles in the cache), labels still blend onto it
+        val opts = BitmapFactory.Options().apply { inMutable = true; inPreferredConfig = Bitmap.Config.RGB_565 }
         val base = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: run { error = "지도 해독 실패"; return null }
         if (!satellite) return base
         val lz = min(z, LABEL_MAX_ZOOM); val shift = z - lz
@@ -99,7 +101,7 @@ class MapTiles(private val onTile: () -> Unit) {
             var label = labels.get(lk)
             if (label == null) {
                 val b = download("$BASE${LABEL_LAYERS[k]}/MapServer/tile/$lz/$py/$px")
-                label = b?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } ?: if (lastCode == 404) EMPTY else null
+                label = b?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } ?: if (lastCode.get() == 404) EMPTY else null
                 if (label != null) labels.put(lk, label)
             }
             if (label is Bitmap) {

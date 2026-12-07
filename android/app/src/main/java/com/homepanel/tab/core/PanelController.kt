@@ -18,6 +18,7 @@ import com.homepanel.tab.link.EntranceState
 import com.homepanel.tab.link.GasState
 import com.homepanel.tab.link.HeatZone
 import com.homepanel.tab.link.LancapLink
+import com.homepanel.tab.link.NativeCodecs
 import com.homepanel.tab.link.VideoLink
 import com.homepanel.tab.link.LightGroup
 import com.homepanel.tab.link.LinkState
@@ -94,6 +95,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         const val DEMO_LUNAR_PEAK = 1772537760L   // 2026-03-03 total lunar eclipse (UTC)
         const val DEMO_SOLAR_PEAK = 2072306905L   // 2035-09-02 solar eclipse, deep partial in central Korea (UTC)
         const val COUNTDOWN_S = 7 * 86400L        // countdown shown from a week before the start
+        private val ELEV_LINE = Regex("""ELEV\|(-?\d+)\|(-?\d+)\|(\d+)""")
+        private val CAR_LINE = Regex("""CAR\|(in|\?)\|(\d{2}:\d{2})\|(\d{4})""")
         fun formatFloor(floor: Int) = when { floor == 0 -> "--"; floor < 0 -> "B${-floor}"; else -> "$floor" }
     }
 
@@ -203,8 +206,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     fun setDemo(on: Boolean) {
         // the call history while in demo is the demo's own: restored afterwards
         if (on && !demo) { saved = Triple(rings.toList(), lastRingAt.copyOf(), totalRings to seenRings); demoCalls.clear() }
-        if (on != demo) { stopCallVideo(); ringEntry = null }
-        else if (!on && demo) saved?.let { rings.clear(); rings.addAll(it.first); it.second.copyInto(lastRingAt); totalRings = it.third.first; seenRings = it.third.second; activeRing = -1 }
+        if (on != demo) { stopCallVideo(); ringEntry = null; activeRing = -1; ringStation = "" }
+        if (!on && demo) saved?.let { rings.clear(); rings.addAll(it.first); it.second.copyInto(lastRingAt); totalRings = it.third.first; seenRings = it.third.second }
         demo = on; bridge = false; lancapLive = false; clearLiveState()
         if (demo) { elev.floor = 1; demoDevices = demoSample(); demoRooms.clear(); demoRooms.addAll(listOf(RoomView(true, true, 24, 22), RoomView(true, false, 18, 25), RoomView(true, false, 23, 23), RoomView(true, true, 27, 23))) }
         elev.snapshot = false
@@ -287,7 +290,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         dirty = true
     }
     private fun carLine(l: String) {
-        val m = Regex("""CAR\|(in|\?)\|(\d{2}:\d{2})\|(\d{4})""").matchEntire(l) ?: return
+        val m = CAR_LINE.matchEntire(l) ?: return
         calls.add(CallEntry(true, System.currentTimeMillis(), time = m.groupValues[2], plate = m.groupValues[3], kind = m.groupValues[1]))
         ++totalRings; dirty = true
     }
@@ -661,10 +664,11 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             val p = if (moon) mn else sun
             if (fits(p, loc.first, loc.second, 180)) return p   // just after the set the next pass is about to come
         }
-        keptPasses.values.firstOrNull { it.valid && it.from <= t && t <= it.set && keptPasses.entries.first { e -> e.value === it }.key.startsWith("$moon|$skyLat|$skyLon") }?.let { return it }
+        val prefix = "$moon|$skyLat|$skyLon|"
+        for ((k, p) in keptPasses) if (p.valid && p.from <= t && t <= p.set && k.startsWith(prefix)) return p
         if (keptPasses.size > 8) keptPasses.clear()
         val p = computePass(moon, t, skyLat, skyLon)
-        keptPasses["$moon|$skyLat|$skyLon|$t"] = p
+        keptPasses[prefix + t] = p
         return p
     }
 
@@ -678,7 +682,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         if (!online()) return
         val before = Elevator().also { it.copyFrom(elev) }
         val officeBefore = listOf(office.calling, office.pending, office.failedAt)
-        val elevM = Regex("""ELEV\|(-?\d+)\|(-?\d+)\|(\d+)""").matchEntire(l)
+        val elevM = if (l.startsWith("ELEV|")) ELEV_LINE.matchEntire(l) else null
         val a = elevM?.groupValues?.get(1)?.toIntOrNull(); val b = elevM?.groupValues?.get(2)?.toIntOrNull(); val c = elevM?.groupValues?.get(3)?.toIntOrNull()
         val elevOk = a != null && b != null && c != null && a in -9..199 && b in -1..1 && c in 0..2
         when {
@@ -719,13 +723,13 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             fromLancap && l == "ELEVERR" -> {   // LANcap refused or lost our call; a call already made stays as it is
                 if (elev.pending) { elev.pending = false; elev.failedAt = nowMs() } else return
             }
-            Regex("""OFFICE\|([01])""").matches(l) -> {
+            l == "OFFICE|0" || l == "OFFICE|1" -> {
                 val on = l.endsWith("1")
                 if (on && !office.calling) office.startedAt = nowMs()
                 office.calling = on; if (on) office.pending = false
             }
             l == "OFFICEERR" -> { office.pending = false; office.failedAt = nowMs() }
-            Regex("""RING\|([0-2])""").matches(l) -> { addRing(l.last() - '0'); return }
+            l.length == 6 && l.startsWith("RING|") && l[5] in '0'..'2' -> { addRing(l[5] - '0'); return }
             l.startsWith("DOOR|") -> { doorLine(l); return }
             l.startsWith("CAR|") -> { carLine(l); return }
             else -> return
@@ -902,7 +906,11 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             line == "CALLS" -> {
                 for (e in callEntries().take(8)) out += "CALLS|" + CallFormat.line(e).replace('\t', '|')
                 out += "CALLS|video|${video.state}|records|${video.records}|rejected|${video.rejected}|end|${video.endReason.ifEmpty { "-" }}"
+                out += "CALLS|decoder|${video.decoderKind}|forced_app|${VideoLink.forceAppDecoder}|codecs|${NativeCodecs.loaded}|no_picture|${video.noPicture}" +
+                    "|voice_in|${video.voiceIn}|voice_out|${video.voiceOut}|mic|${video.mic}"
             }
+            // debug: VIDEOSOFT|1 decodes pictures with the app's H.263 decoder even where the tablet has one (next call)
+            line.startsWith("VIDEOSOFT|") -> { VideoLink.forceAppDecoder = line.substring(10).trim() == "1"; out += "VIDEOSOFT|${if (VideoLink.forceAppDecoder) 1 else 0}" }
             line.startsWith("PAGE|") -> Page.entries.firstOrNull { it.name == line.substring(5) }?.let { go(it); out += "OK" }
             line.startsWith("CONFIG|") -> out += configLine(line)
             else -> bridgeLine(line, false)

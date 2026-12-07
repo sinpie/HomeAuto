@@ -1,7 +1,12 @@
 package com.homepanel.tab.link
 
 import android.graphics.Bitmap
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.Image
+import android.media.MediaRecorder
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -12,6 +17,9 @@ import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import com.homepanel.tab.link.LancapLink.Companion.be
 import com.homepanel.tab.link.LancapLink.Companion.fromHex
 import com.homepanel.tab.link.LancapLink.Companion.hmac
@@ -24,35 +32,31 @@ import com.homepanel.tab.link.LancapLink.Companion.toHex
 //   kenc = HMAC(key, "venc|" nL nP), kmac = HMAC(key, "vmac|" nL nP). Then binary records:
 //   length(4 B BE, of what follows) seq(4 B BE, 1, 2, 3..) ciphertext tag(16 B);
 //   tag = HMAC(kmac, "VID|" seq ciphertext) cut to 16 bytes (checked first); keystream block b = HMAC(kenc, "V" seq b).
-//   Plaintext: S<station> ringing / F<flags><rtp ts 4 B><H.263 picture> (flags bit 0 = intra) / E<reason> / K keepalive.
-// Pictures are decoded with the platform's H.263 decoder ("video/3gpp") into bitmaps; the first one of a call is kept
-// as the visit's photo. Nothing is ever sent after AUTH.
-class VideoLink(private val onFrame: () -> Unit) {
+//   Plaintext: S<station> ringing / F<flags><rtp ts 4 B><H.263 picture> (flags bit 0 = intra) / E<reason> / K keepalive
+//   / A<G.723.1 frames> the caller's voice (only to the panel that answered the call: stage 2, "Intercom relay").
+//   Panel -> LANcap (stage 2, only after A arrived, i.e. this panel has the call): records of the same framing with
+//   keystream block b = HMAC(kenc, "U" seq b), tag = HMAC(kmac, "VUP|" seq ciphertext) cut to 16, seq 1, 2.. of its own;
+//   plaintext A + one 24-byte G.723.1 frame every 30 ms (the tablet's microphone, when the app may record).
+// Pictures are decoded with the platform's H.263 decoder ("video/3gpp") into bitmaps, or with the app's own
+// (NativeCodecs) where the tablet has none; the first one of a call is kept as the visit's photo. Voice uses the
+// app's G.723.1 codec both ways (Android has none).
+class VideoLink(private val micAllowed: () -> Boolean = { false }, private val onFrame: () -> Unit) {
     companion object {
         const val PORT = 8893
         const val MAX_RECORD = 70000          // the reference viewer's limit for one record
         const val STEP_MS = 5000              // HELLO and OK must each arrive within this
         const val SILENT_MS = 30000           // keepalive every 10 s
         const val TAG = "HomePanel"
+        const val VOICE_RATE = 8000
+
+        /** Debug (VIDEOSOFT|1): use the app's H.263 decoder even where the tablet has one. */
+        @Volatile var forceAppDecoder = false
+
+        /** Panel -> LANcap record for plaintext pt (see RecordCipher.seal). */
+        fun sealUp(pt: ByteArray, seq: Long, kenc: ByteArray, kmac: ByteArray) = RecordCipher(kenc, kmac).seal(pt, seq)
 
         /** One record's body (seq + ciphertext + tag) -> plaintext, null: wrong seq, bad tag or malformed. */
-        fun openRecord(body: ByteArray, seq: Long, kenc: ByteArray, kmac: ByteArray): ByteArray? {
-            if (body.size < 4 + 1 + 16) return null
-            val s = ((body[0].toLong() and 0xFF) shl 24) or ((body[1].toLong() and 0xFF) shl 16) or
-                ((body[2].toLong() and 0xFF) shl 8) or (body[3].toLong() and 0xFF)
-            if (s != seq) return null
-            val ct = body.copyOfRange(4, body.size - 16)
-            val tag = body.copyOfRange(body.size - 16, body.size)
-            if (!sameBytes(hmac(kmac, "VID|".toByteArray() + be(seq) + ct), tag, 16)) return null
-            val out = ByteArray(ct.size)
-            var b = 0
-            while (b * 32 < ct.size) {
-                val ks = hmac(kenc, byteArrayOf('V'.code.toByte()) + be(seq) + be(b.toLong()))
-                for (i in b * 32 until minOf(ct.size, b * 32 + 32)) out[i] = (ct[i].toInt() xor ks[i - b * 32].toInt()).toByte()
-                b++
-            }
-            return out
-        }
+        fun openRecord(body: ByteArray, seq: Long, kenc: ByteArray, kmac: ByteArray) = RecordCipher(kenc, kmac).open(body, body.size, seq)
 
         /** Width and height from an H.263 picture header (RFC 2190 payload, start code first); null: not a picture
          *  start or a size given in an extended header (PLUSPTYPE). */
@@ -69,14 +73,15 @@ class VideoLink(private val onFrame: () -> Unit) {
             }
         }
 
-        /** YUV 4:2:0 (any layout) -> ARGB pixels, BT.601 studio range. */
-        fun yuvToArgb(y: ByteArray, yStride: Int, u: ByteArray, v: ByteArray, cStride: Int, cPixel: Int, w: Int, h: Int, out: IntArray) {
+        /** YUV 4:2:0 (any layout) -> ARGB pixels, BT.601 studio range. uOff/vOff: where the chroma planes start in u/v. */
+        fun yuvToArgb(y: ByteArray, yStride: Int, u: ByteArray, v: ByteArray, cStride: Int, cPixel: Int, w: Int, h: Int, out: IntArray,
+                      uOff: Int = 0, vOff: Int = 0) {
             for (j in 0 until h) {
                 val yr = j * yStride; val cr = (j shr 1) * cStride
                 for (i in 0 until w) {
                     val yy = ((y[yr + i].toInt() and 0xFF) - 16).coerceAtLeast(0) * 1192
                     val ci = cr + (i shr 1) * cPixel
-                    val uu = (u[ci].toInt() and 0xFF) - 128; val vv = (v[ci].toInt() and 0xFF) - 128
+                    val uu = (u[uOff + ci].toInt() and 0xFF) - 128; val vv = (v[vOff + ci].toInt() and 0xFF) - 128
                     val r = (yy + 1634 * vv) shr 10; val g = (yy - 833 * vv - 400 * uu) shr 10; val b = (yy + 2066 * uu) shr 10
                     out[j * w + i] = (0xFF shl 24) or (r.coerceIn(0, 255) shl 16) or (g.coerceIn(0, 255) shl 8) or b.coerceIn(0, 255)
                 }
@@ -84,17 +89,68 @@ class VideoLink(private val onFrame: () -> Unit) {
         }
     }
 
+    /** One link's record keys as HMAC-SHA256 instances made once (a record of a picture has ~150 keystream blocks):
+     *  LANcap -> panel records open with keystream "V" and tag "VID|", panel -> LANcap records seal with "U" / "VUP|".
+     *  Not thread-safe: one per thread. */
+    class RecordCipher(kenc: ByteArray, kmac: ByteArray) {
+        private val enc = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(kenc, "HmacSHA256")) }
+        private val mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(kmac, "HmacSHA256")) }
+        private val block = ByteArray(32)
+        private fun Mac.be4(v: Long) { update((v shr 24).toByte()); update((v shr 16).toByte()); update((v shr 8).toByte()); update(v.toByte()) }
+        /** dst[dstOff ..] = src[srcOff until srcOff + n] xor keystream; block b = HMAC(kenc, prefix seq b). */
+        private fun xorStream(prefix: Char, seq: Long, src: ByteArray, srcOff: Int, n: Int, dst: ByteArray, dstOff: Int) {
+            var b = 0
+            while (b * 32 < n) {
+                enc.update(prefix.code.toByte()); enc.be4(seq); enc.be4(b.toLong()); enc.doFinal(block, 0)
+                for (i in 0 until minOf(32, n - b * 32)) dst[dstOff + b * 32 + i] = (src[srcOff + b * 32 + i].toInt() xor block[i].toInt()).toByte()
+                b++
+            }
+        }
+        /** HMAC(kmac, label seq data[off until off + n]) into block. */
+        private fun tag(label: String, seq: Long, data: ByteArray, off: Int, n: Int) {
+            for (c in label) mac.update(c.code.toByte())
+            mac.be4(seq); mac.update(data, off, n); mac.doFinal(block, 0)
+        }
+        /** body[0 until len] = seq(4 B BE) ciphertext tag(16 B) -> plaintext, null: wrong seq, bad tag or malformed. */
+        fun open(body: ByteArray, len: Int, seq: Long): ByteArray? {
+            if (len < 4 + 1 + 16 || len > body.size) return null
+            val s = ((body[0].toLong() and 0xFF) shl 24) or ((body[1].toLong() and 0xFF) shl 16) or
+                ((body[2].toLong() and 0xFF) shl 8) or (body[3].toLong() and 0xFF)
+            if (s != seq) return null
+            val n = len - 4 - 16
+            tag("VID|", seq, body, 4, n)
+            var d = 0
+            for (i in 0 until 16) d = d or (block[i].toInt() xor body[4 + n + i].toInt())   // constant time
+            if (d != 0) return null
+            return ByteArray(n).also { xorStream('V', seq, body, 4, n, it, 0) }
+        }
+        /** Plaintext -> length(4 B BE) seq(4 B BE) ciphertext tag(16 B). */
+        fun seal(pt: ByteArray, seq: Long): ByteArray {
+            val rec = ByteArray(8 + pt.size + 16)
+            be(4L + pt.size + 16).copyInto(rec, 0); be(seq).copyInto(rec, 4)
+            xorStream('U', seq, pt, 0, pt.size, rec, 8)
+            tag("VUP|", seq, rec, 8, pt.size)
+            block.copyInto(rec, 8 + pt.size, 0, 16)
+            return rec
+        }
+    }
+
     enum class State { IDLE, CONNECTING, LIVE, ENDED, FAILED }
 
     @Volatile var state = State.IDLE; private set
-    @Volatile var frame: Bitmap? = null; private set       // latest decoded picture
+    @Volatile var frame: Bitmap? = null; private set       // latest decoded picture (one of the decoder's 3 buffers)
     @Volatile var frames = 0L; private set
-    @Volatile var capture: Bitmap? = null; private set     // the first picture of this call (the visit's photo)
+    @Volatile var capture: Bitmap? = null; private set     // the first picture of this call (the visit's photo, a copy)
     @Volatile var captureSerial = 0; private set
     @Volatile var station = ""; private set
     @Volatile var endReason = ""; private set
     @Volatile var records = 0L; private set
     @Volatile var rejected = 0L; private set
+    @Volatile var decoderKind = "-"; private set          // "platform:<codec name>" or "app"
+    @Volatile var noPicture = 0L; private set             // pictures in that gave no bitmap (refused, or the platform decoder late)
+    @Volatile var voiceIn = 0L; private set               // caller voice frames played
+    @Volatile var voiceOut = 0L; private set              // microphone frames sent
+    @Volatile var mic = "-"; private set                  // -, on, no_permission, failed, ended:<why>
     @Volatile private var gen = 0
     @Volatile private var socket: Socket? = null
     private val random = SecureRandom()
@@ -105,6 +161,7 @@ class VideoLink(private val onFrame: () -> Unit) {
         val key = keyHex.trim().let { if (it.length == 64) fromHex(it) else null } ?: run { state = State.FAILED; endReason = "key"; return }
         val g = ++gen
         frame = null; frames = 0; capture = null; station = ""; endReason = ""
+        decoderKind = "-"; noPicture = 0; voiceIn = 0; voiceOut = 0; mic = "-"
         state = State.CONNECTING
         Thread({ run(g, host, port, key) }, "video").apply { isDaemon = true; start() }
     }
@@ -130,7 +187,10 @@ class VideoLink(private val onFrame: () -> Unit) {
 
     private fun run(g: Int, host: String, port: Int, key: ByteArray) {
         val sock = Socket()
-        var decoder: Decoder? = null
+        var decoder: PictureDecoder? = null
+        var voice: VoicePlayer? = null
+        var talking = false
+        val linkUp = AtomicBoolean(true)                 // the talk thread runs while this is set
         var kenc = ByteArray(0); var kmac = ByteArray(0)
         fun end(st: State, why: String) { if (g == gen) { endReason = why; state = st } }
         try {
@@ -153,33 +213,64 @@ class VideoLink(private val onFrame: () -> Unit) {
             if (g != gen) return
             state = State.LIVE
             sock.soTimeout = SILENT_MS
+            val cipher = RecordCipher(kenc, kmac)
+            var body = ByteArray(4096)
             var seq = 1L
             var wantIntra = true
+            var avoidPlatform = forceAppDecoder
+            var noDecoder = false
+            var platformSilent = 0                   // pictures in a row the platform decoder gave nothing for
             while (g == gen) {
                 val len = input.readInt()
                 if (len < 4 + 1 + 16 || len > MAX_RECORD) { ++rejected; return end(State.FAILED, "length") }
-                val body = ByteArray(len); input.readFully(body)
-                val pt = openRecord(body, seq, kenc, kmac) ?: run { ++rejected; return end(State.FAILED, "record") }
+                if (body.size < len) body = ByteArray(len)
+                input.readFully(body, 0, len)
+                val pt = cipher.open(body, len, seq) ?: run { ++rejected; return end(State.FAILED, "record") }
                 ++seq; ++records
                 when (pt[0].toInt().toChar()) {
                     'S' -> station = String(pt, 1, pt.size - 1, Charsets.US_ASCII).filter { it.isLetterOrDigit() }.take(12)
                     'E' -> return end(State.ENDED, String(pt, 1, pt.size - 1, Charsets.US_ASCII).filter { it in ' '..'~' }.take(40))
                     'F' -> {
-                        if (pt.size < 7) continue
+                        if (pt.size < 7 || noDecoder) continue   // no decoder at all: the call (voice) goes on
                         val intra = pt[1].toInt() and 1 != 0
                         if (wantIntra && !intra) continue   // a decoder starts at an intra picture
                         wantIntra = false
                         val pic = pt.copyOfRange(6, pt.size)
                         val size = h263Size(pic)
                         if (decoder == null || (size != null && size != decoder.size)) {
-                            decoder?.release()
-                            decoder = Decoder(size ?: (352 to 288))
+                            decoder?.release(); decoder = null
+                            decoder = newDecoder(size ?: (352 to 288), avoidPlatform)
+                            if (decoder == null) { noDecoder = true; decoderKind = "none"; continue }
+                            decoderKind = decoder.kind
+                            platformSilent = 0
                         }
                         val bmp = decoder.decode(pic)
+                        if (bmp == null) ++noPicture
+                        if (decoder is PlatformDecoder) {
+                            // a platform decoder that takes the pictures but gives none back (2 s): the app's instead
+                            platformSilent = if (bmp == null) platformSilent + 1 else 0
+                            if (platformSilent >= 30 && NativeCodecs.loaded) {
+                                Log.w(TAG, "video: ${decoder.kind} gives no pictures, using the app's decoder")
+                                decoder.release(); decoder = null; avoidPlatform = true; wantIntra = true
+                                continue
+                            }
+                        }
                         if (bmp != null && g == gen) {
                             frame = bmp; ++frames
-                            if (capture == null) { capture = bmp; ++captureSerial }
+                            if (capture == null) { capture = bmp.copy(Bitmap.Config.ARGB_8888, false); ++captureSerial }
                             onFrame()
+                        }
+                    }
+                    'A' -> {
+                        // the caller's voice: only the panel that has the call gets it, so this panel now talks too
+                        if (!NativeCodecs.loaded || pt.size < 2) continue
+                        if (voice == null) voice = try { VoicePlayer() } catch (e: Exception) { Log.w(TAG, "voice: $e"); null }
+                        voice?.let { voiceIn += it.play(pt, 1) }
+                        if (!talking) {
+                            talking = true
+                            if (!micAllowed()) mic = "no_permission"
+                            else { val ke = kenc.copyOf(); val km = kmac.copyOf()
+                                Thread({ talk(g, linkUp, out, ke, km) }, "talk").apply { isDaemon = true; start() } }
                         }
                     }
                     else -> {}   // K keepalive
@@ -188,20 +279,152 @@ class VideoLink(private val onFrame: () -> Unit) {
         } catch (e: Exception) {
             if (g == gen) end(if (state == State.LIVE) State.ENDED else State.FAILED, e.javaClass.simpleName)
         } finally {
+            linkUp.set(false)
             try { sock.close() } catch (_: Exception) {}
             decoder?.release()
+            voice?.release()
             kenc.fill(0); kmac.fill(0)
             if (g == gen) onFrame()
         }
     }
 
-    /** The platform's H.263 decoder, fed one picture at a time, output copied to a bitmap. */
-    private class Decoder(val size: Pair<Int, Int>) {
+    /** The platform's decoder unless avoided (VIDEOSOFT, or it gave no pictures); the app's where the platform has
+     *  none. Null: neither. */
+    private fun newDecoder(size: Pair<Int, Int>, avoidPlatform: Boolean): PictureDecoder? {
+        if (!avoidPlatform) try { return PlatformDecoder(size) } catch (e: Exception) { Log.w(TAG, "video: $e, using the app's decoder") }
+        return if (NativeCodecs.loaded) AppDecoder(size) else null
+    }
+
+    /** Microphone -> G.723.1 -> panel -> LANcap records, while linkUp (this link's receive thread runs). Runs on its own
+     *  thread with copies of the keys; writes only whole records (the receive thread never writes after AUTH). */
+    private fun talk(g: Int, linkUp: AtomicBoolean, out: java.io.OutputStream, kenc: ByteArray, kmac: ByteArray) {
+        var rec: AudioRecord? = null
+        var enc: G723Encoder? = null
+        try {
+            // 8 kHz where the tablet records at it; else 16 kHz, halved (pairs averaged)
+            var rate = 0
+            for (r in intArrayOf(VOICE_RATE, 2 * VOICE_RATE)) {
+                val min = AudioRecord.getMinBufferSize(r, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                if (min <= 0) continue
+                val a = try {
+                    @Suppress("MissingPermission")
+                    AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, r, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                        maxOf(min, r / VOICE_RATE * NativeCodecs.G723_SAMPLES * 2 * 8))
+                } catch (e: Exception) { Log.w(TAG, "mic $r: $e"); null }
+                if (a != null && a.state == AudioRecord.STATE_INITIALIZED) { rec = a; rate = r; break }
+                a?.release()
+            }
+            val r = rec ?: run { mic = "failed"; return }
+            enc = G723Encoder()
+            val step = rate / VOICE_RATE
+            val raw = ShortArray(NativeCodecs.G723_SAMPLES * step)
+            val pcm = ShortArray(NativeCodecs.G723_SAMPLES)
+            val pt = ByteArray(1 + NativeCodecs.G723_FRAME_BYTES).also { it[0] = 'A'.code.toByte() }
+            val frame = ByteArray(NativeCodecs.G723_FRAME_BYTES)
+            val cipher = RecordCipher(kenc, kmac)
+            var seq = 1L
+            r.startRecording()
+            mic = "on"
+            while (g == gen && linkUp.get()) {
+                var got = 0
+                while (got < raw.size) {
+                    val n = r.read(raw, got, raw.size - got)
+                    if (n <= 0) throw java.io.IOException("mic read $n")
+                    got += n
+                }
+                if (step == 1) raw.copyInto(pcm)
+                else for (i in pcm.indices) pcm[i] = ((raw[2 * i] + raw[2 * i + 1]) / 2).toShort()
+                enc.encode(pcm, frame)
+                frame.copyInto(pt, 1)
+                if (g != gen || !linkUp.get()) break
+                out.write(cipher.seal(pt, seq++)); out.flush()
+                ++voiceOut
+            }
+            if (g == gen) mic = "ended"
+        } catch (e: Exception) {
+            if (g == gen) mic = if (linkUp.get()) "ended:${e.javaClass.simpleName}" else "ended"
+        } finally {
+            try { rec?.stop() } catch (_: Exception) {}
+            rec?.release()
+            enc?.close()
+            kenc.fill(0); kmac.fill(0)
+        }
+    }
+
+    /** The caller's voice: G.723.1 frames -> 8 kHz speaker output. Writes never block the receive thread: a full buffer
+     *  (over 0.3 s behind) drops the frame. */
+    private class VoicePlayer {
+        private val dec = G723Decoder()
+        private val track: AudioTrack
+        init {
+            val min = AudioTrack.getMinBufferSize(VOICE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            track = try {
+                AudioTrack.Builder()
+                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                    .setAudioFormat(AudioFormat.Builder().setSampleRate(VOICE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(maxOf(min, NativeCodecs.G723_SAMPLES * 2 * 10))
+                    .build()
+            } catch (e: Exception) { dec.close(); throw e }
+            track.play()
+        }
+        /** Plays the frames in payload[off..]; returns how many. */
+        fun play(payload: ByteArray, off: Int): Int {
+            var p = off; var n = 0
+            while (p < payload.size) {
+                val used = dec.decode(payload, p, payload.size - p)
+                if (used <= 0) break
+                track.write(dec.pcm, 0, dec.pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+                p += used; n++
+            }
+            return n
+        }
+        fun release() { try { track.stop() } catch (_: Exception) {}; track.release(); dec.close() }
+    }
+
+    /** One picture in, a bitmap out. The bitmaps are reused: three in turn, so the one being filled is never the one on
+     *  screen nor the one before it. */
+    private abstract class PictureDecoder(val size: Pair<Int, Int>) {
+        abstract val kind: String
+        abstract fun decode(pic: ByteArray): Bitmap?
+        abstract fun release()
+        protected var pixels = IntArray(0)
+        private val bitmaps = arrayOfNulls<Bitmap>(3)
+        private var nextBitmap = 0
+        protected fun publish(w: Int, h: Int): Bitmap {
+            var b = bitmaps[nextBitmap]
+            if (b == null || b.width != w || b.height != h) { b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); bitmaps[nextBitmap] = b }
+            nextBitmap = (nextBitmap + 1) % bitmaps.size
+            b!!.setPixels(pixels, 0, w, 0, 0, w, h)
+            return b
+        }
+    }
+
+    /** The app's own H.263 decoder (NativeCodecs): YUV -> ARGB in C. */
+    private class AppDecoder(size: Pair<Int, Int>) : PictureDecoder(size) {
+        private val dec = AppH263()
+        override val kind = "app"
+        override fun decode(pic: ByteArray): Bitmap? {
+            val rc = dec.decode(pic)
+            if (rc != NativeCodecs.H263_OK && rc != NativeCodecs.H263_DAMAGED) return null
+            val (w, h) = dec.size() ?: return null
+            if (pixels.size != w * h) pixels = IntArray(w * h)
+            return if (dec.argb(pixels)) publish(w, h) else null
+        }
+        override fun release() = dec.close()
+    }
+
+    /** The platform's H.263 decoder, fed one picture at a time, output copied to a bitmap (byte buffers reused). */
+    private class PlatformDecoder(size: Pair<Int, Int>) : PictureDecoder(size) {
         private val codec: MediaCodec
         private val info = MediaCodec.BufferInfo()
         private var pts = 0L
-        private var pixels = IntArray(0)
         private var outFormat: MediaFormat? = null
+        private val planes = arrayOf(ByteArray(0), ByteArray(0), ByteArray(0))
+        private fun bytes(k: Int, n: Int): ByteArray { if (planes[k].size < n) planes[k] = ByteArray(n); return planes[k] }
+        override val kind: String get() = "platform:${codec.name}"
         init {
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_H263, size.first, size.second)
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
@@ -213,7 +436,7 @@ class VideoLink(private val onFrame: () -> Unit) {
             }
             codec = made ?: throw IllegalStateException("no H.263 decoder")
         }
-        fun decode(pic: ByteArray): Bitmap? {
+        override fun decode(pic: ByteArray): Bitmap? {
             val i = codec.dequeueInputBuffer(20_000)
             if (i >= 0) {
                 val buf = codec.getInputBuffer(i)!!
@@ -241,20 +464,20 @@ class VideoLink(private val onFrame: () -> Unit) {
             val w = crop.width(); val h = crop.height()
             if (w <= 0 || h <= 0) return null
             val p = img.planes
-            fun plane(k: Int, rows: Int, x0: Int, y0: Int): Pair<ByteArray, Int> {
+            fun plane(k: Int, rows: Int, x0: Int, y0: Int): ByteArray {
                 val b = p[k].buffer; val rs = p[k].rowStride
                 val start = y0 * rs + x0 * p[k].pixelStride
                 val n = minOf(b.remaining() - start, rows * rs)
-                val a = ByteArray(rows * rs)
+                val a = bytes(k, rows * rs)
                 b.position(start); b.get(a, 0, maxOf(0, n))
-                return a to rs
+                return a
             }
-            val (y, ys) = plane(0, h, crop.left, crop.top)
-            val (u, cs) = plane(1, (h + 1) / 2, crop.left / 2, crop.top / 2)
-            val (v, _) = plane(2, (h + 1) / 2, crop.left / 2, crop.top / 2)
+            val y = plane(0, h, crop.left, crop.top)
+            val u = plane(1, (h + 1) / 2, crop.left / 2, crop.top / 2)
+            val v = plane(2, (h + 1) / 2, crop.left / 2, crop.top / 2)
             if (pixels.size != w * h) pixels = IntArray(w * h)
-            yuvToArgb(y, ys, u, v, cs, p[1].pixelStride, w, h, pixels)
-            return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+            yuvToArgb(y, p[0].rowStride, u, v, p[1].rowStride, p[1].pixelStride, w, h, pixels)
+            return publish(w, h)
         }
         // Without an Image: planar (19) or semi-planar (21) bytes as the output format describes them.
         private fun bufferToBitmap(o: Int): Bitmap? {
@@ -264,24 +487,24 @@ class VideoLink(private val onFrame: () -> Unit) {
             val slice = if (f.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) f.getInteger(MediaFormat.KEY_SLICE_HEIGHT) else h
             val cf = f.getInteger(MediaFormat.KEY_COLOR_FORMAT)
             val b = codec.getOutputBuffer(o) ?: return null
-            val all = ByteArray(b.remaining()); b.get(all)
+            val size = b.remaining()
+            val all = bytes(0, size); b.get(all, 0, size)
             val ySize = stride * slice
             if (pixels.size != w * h) pixels = IntArray(w * h)
             when (cf) {
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar -> {
                     val cs = stride / 2; val cSize = cs * (slice / 2)
-                    if (all.size < ySize + 2 * cSize) return null
-                    yuvToArgb(all, stride, all.copyOfRange(ySize, ySize + cSize), all.copyOfRange(ySize + cSize, ySize + 2 * cSize), cs, 1, w, h, pixels)
+                    if (size < ySize + 2 * cSize) return null
+                    yuvToArgb(all, stride, all, all, cs, 1, w, h, pixels, ySize, ySize + cSize)
                 }
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar -> {
-                    if (all.size < ySize + stride * (h / 2)) return null
-                    val uv = all.copyOfRange(ySize, all.size)
-                    yuvToArgb(all, stride, uv, uv.copyOfRange(1, uv.size), stride, 2, w, h, pixels)
+                    if (size < ySize + stride * (h / 2)) return null
+                    yuvToArgb(all, stride, all, all, stride, 2, w, h, pixels, ySize, ySize + 1)
                 }
                 else -> return null
             }
-            return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+            return publish(w, h)
         }
-        fun release() { try { codec.stop() } catch (_: Exception) {}; try { codec.release() } catch (_: Exception) {} }
+        override fun release() { try { codec.stop() } catch (_: Exception) {}; try { codec.release() } catch (_: Exception) {} }
     }
 }

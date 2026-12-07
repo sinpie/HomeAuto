@@ -77,15 +77,19 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             p.drawFlash()
             return
         }
-        if (portrait) { drawTopBar(); drawElevator(12f, 112f, 576f); drawBottomNav() }
-        else { drawSidebar(); drawHeader(); drawElevator(600f, 14f, 400f) }
-        when (c.page) {
-            Page.HOME -> drawHome(); Page.WEATHER -> drawWeather(); Page.BOILER -> drawBoiler()
-            Page.CONTROL -> drawControl(); Page.CALLS -> drawCalls(); Page.SETTINGS -> drawSettings()
+        DrawStats.time("nav") {
+            if (portrait) { drawTopBar(); drawElevator(12f, 112f, 576f); drawBottomNav() }
+            else { drawSidebar(); drawHeader(); drawElevator(600f, 14f, 400f) }
+        }
+        DrawStats.time("page_" + c.page.name.lowercase()) {
+            when (c.page) {
+                Page.HOME -> drawHome(); Page.WEATHER -> drawWeather(); Page.BOILER -> drawBoiler()
+                Page.CONTROL -> drawControl(); Page.CALLS -> drawCalls(); Page.SETTINGS -> drawSettings()
+            }
         }
         drawNotice()
         if (c.gasConfirm) drawGasConfirm()
-        if (c.activeRing >= 0) drawRingOverlay()
+        if (c.activeRing >= 0) DrawStats.time("ring") { drawRingOverlay() }
         else if (photoOpen.isNotEmpty()) drawPhoto()
         p.drawFlash()
     }
@@ -343,7 +347,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             drawClockCard(12f, 216f, 282f, 206f); drawDoorCard(306f, 216f, 282f, 206f)
             drawWeatherCard(12f, 434f, 576f, 206f); drawBoilerCard(12f, 652f, 576f, 184f)
         } else {
-            drawClockCard(224f, 126f, 300f, 206f); drawWeatherCard(540f, 126f, 460f, 206f)
+            DrawStats.time("clock_card") { drawClockCard(224f, 126f, 300f, 206f) }; DrawStats.time("weather_card") { drawWeatherCard(540f, 126f, 460f, 206f) }
             drawBoilerCard(224f, 348f, 384f, 184f); drawDoorCard(624f, 348f, 376f, 184f)
         }
         val wx = c.weather
@@ -418,7 +422,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     private fun drawSunMoonCard(x: Float, y: Float, w: Float, h: Float) {
         p.glass(x, y, w, h, 26)
         p.text(x + 24, y + 18, "해와 달", TEXT)
-        val sky = c.skyNow()
+        val sky = DrawStats.time("sky_now") { c.skyNow() }
         val t = sky.t
         val tag = if (c.demo) "체험 · " else ""
         val e = sky.event
@@ -437,11 +441,15 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         p.span(hx0 - 6, horizon, hx1 - hx0 + 12, FAINT, 120)
         p.text(x + 14, horizon - Font.CAPTION.height / 2f, "동", FAINT, Font.CAPTION)
         p.text(hx1 + 8, horizon - Font.CAPTION.height / 2f, "서", FAINT, Font.CAPTION)
-        val sunP = c.passFor(false, localMidnight(t) + 12 * 3600)
-        val moonP = c.passFor(true, t)
+        val sunP = DrawStats.time("passes") { c.passFor(false, localMidnight(t) + 12 * 3600) }
+        val moonP = DrawStats.time("passes") { c.passFor(true, t) }
         fun drawPass(ps: SkyPass?, col: Int) {
             if (ps == null || !ps.valid) return
-            for (i in ps.az.indices) if (ps.alt[i] >= 0) p.plot(skyX(ps.az[i].toFloat()).toInt().toFloat(), skyY(ps.alt[i].toFloat()).toInt().toFloat(), col, 150)
+            val xy = FloatArray(ps.az.size * 2); var n = 0
+            for (i in ps.az.indices) if (ps.alt[i] >= 0) {
+                xy[2 * n] = skyX(ps.az[i].toFloat()).toInt().toFloat(); xy[2 * n + 1] = skyY(ps.alt[i].toFloat()).toInt().toFloat(); n++
+            }
+            p.plots(xy, n, col, 150)
         }
         drawPass(sunP, WARN); drawPass(moonP, MUTED)
         val sunRise = if (sunP?.valid == true) sunP.rise else 0L; val sunSet = if (sunP?.valid == true) sunP.set else 0L
@@ -503,7 +511,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         riseSetRow(x + half + 14, y + h - 32, moonRise, moonSet, MUTED, FAINT, t, x + w - 10)
     }
     private fun drawSkyOrWait(x: Float, y: Float, w: Float, h: Float) {
-        if (c.skyReady()) drawSunMoonCard(x, y, w, h)
+        if (c.skyReady()) DrawStats.time("sun_moon") { drawSunMoonCard(x, y, w, h) }
         else { p.glass(x, y, w, h, 26); p.centerText(x, y + 84, w, "시간·위치 확인 중", FAINT) }
     }
 
@@ -538,7 +546,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         p.text(x + 274, y + 154, if (today == null || today.uv == 255) "UV --" else "UV ${today.uv}", TEXT, Font.CAPTION)
         drawSkyOrWait(skyR[0], skyR[1], skyR[2], skyR[3])
 
-        // hourly
+        DrawStats.time("hourly") {
         p.glass(contentX, hourY, contentW, 98, 22)
         val slots = if (portrait) 9 else 12
         val pitch = (contentW - 24) / slots
@@ -553,7 +561,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             weatherIcon(wh.code, c.isDayHour(hi % 24), cx + (pitch - 7) / 2, hourY + 48, S32, if (i != 0) c.twilightAt((hi % 24) * 60 + 30) else c.twilightNow())
             p.centerText(cx, hourY + 64, pitch - 7, "${wh.temp}°", TEXT, Font.BODY)
         }
-        // weekly
+        }
+        DrawStats.time("weekly") {
         p.glass(contentX, weekY, contentW, 94, 22)
         val dayPitch = if (portrait) (contentW - 16) / 7 else 110f
         val narrow = dayPitch < 100
@@ -568,6 +577,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             p.text(tx, weekY + 30, "${dd.tmax}°", TEXT, Font.CAPTION)
             p.text(tx, weekY + 54, "${dd.tmin}°", MUTED, Font.CAPTION)
             if (dd.pop >= 30) p.centerText(ic - 24, weekY + 66, 48, "${dd.pop}%", 0x7DD3FC, Font.CAPTION)
+        }
         }
         val age = (nowMs() - wx.fetchedAt) / 60000
         val ago = when { age < 60 -> "${age}분 전"; age < 48 * 60 -> "${age / 60}시간 전"; else -> "${age / 1440}일 전" }

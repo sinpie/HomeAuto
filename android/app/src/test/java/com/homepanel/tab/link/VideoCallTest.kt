@@ -24,6 +24,16 @@ class VideoCallTest {
         val pt = VideoLink.openRecord(body, 1, kenc, kmac)
         assertArrayEquals(("S8003" + "x".repeat(40)).toByteArray(), pt)
     }
+    @Test fun voiceRecordUpIsSealedLikeTheReferenceViewer() {
+        // seq 3, plaintext "A" + bytes 0..39 (two keystream blocks), made with fake_viewer.py's send_up algorithm
+        val want = fromHex("0000003d00000003cde6c6e6c34531b3cf225ebe5d98520a4d31075e8003c23fabe90a7ec8fa8050b108c19a8356213afd5b6416b3f4755fd4190bbde785506c36")!!
+        val pt = byteArrayOf('A'.code.toByte()) + ByteArray(40) { it.toByte() }
+        assertArrayEquals(want, VideoLink.sealUp(pt, 3, kenc, kmac))
+    }
+    @Test fun g723FrameSizes() {
+        assertEquals(24, NativeCodecs.g723FrameBytes(0x00)); assertEquals(20, NativeCodecs.g723FrameBytes(0x01))
+        assertEquals(4, NativeCodecs.g723FrameBytes(0x02)); assertEquals(1, NativeCodecs.g723FrameBytes(0x7F))
+    }
     @Test fun recordWithWrongSeqOrTagIsRefused() {
         assertNull(VideoLink.openRecord(body, 2, kenc, kmac))
         val bad = body.copyOf(); bad[bad.size - 1] = (bad[bad.size - 1].toInt() xor 1).toByte()

@@ -130,7 +130,7 @@ class Weather(private val net: NetworkInfo, private val store: LocationStore) {
     }
 
     private val lock = Object()
-    private var data = WeatherData()
+    @Volatile private var data = WeatherData()   // replaced whole under the lock; read without it by the thread
     @Volatile var state = WeatherState.WAIT_NETWORK; private set
     @Volatile var error = ""; private set
     private var lat = 0.0; private var lon = 0.0; private var place = ""

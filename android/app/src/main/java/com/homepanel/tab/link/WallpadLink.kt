@@ -130,7 +130,8 @@ class WallpadLink(private val net: NetworkInfo) {
         if (thread == null) thread = Thread({ linkTask() }, "wallpad").apply { isDaemon = true; priority = Thread.MAX_PRIORITY - 1; start() }
     }
 
-    fun snapshot(): WallpadSnapshot = synchronized(lock) { shared.copy(queue = shared.queue.toList()) }
+    // The snapshot is immutable (every change makes a new one, lists included): handed out as it is.
+    fun snapshot(): WallpadSnapshot = synchronized(lock) { shared }
     fun target(): String = if (host.isEmpty()) "" else host
 
     // ---------------- parsing (package-visible for tests) ----------------
@@ -392,6 +393,8 @@ class WallpadLink(private val net: NetworkInfo) {
         var lastByte = 0L
         var lastRssi = 0L
         var gen = -1
+        var netAt = 0L; var netUp = false; var ip: String? = null
+        var timeout = 0
         val chunk = ByteArray(128)
         fun close() { try { socket?.close() } catch (_: Exception) {}; socket = null; input = null; output = null }
         while (true) {
@@ -399,8 +402,9 @@ class WallpadLink(private val net: NetworkInfo) {
                 expireZones()
                 if (gen != configGen) { gen = configGen; close(); failPending() }
                 if (host.isEmpty()) { close(); publish(LinkState.NOT_CONFIGURED, ""); Thread.sleep(500); continue }
-                if (!net.up()) { failPending(); close(); publish(LinkState.NO_NETWORK, ""); Thread.sleep(500); continue }
-                val ip = net.localIp()
+                // The network is looked at every 250 ms, not on every pass (a pass is ~5 ms while connected).
+                if (nowMs() - netAt >= 250 || !netUp || ip == null) { netAt = nowMs(); netUp = net.up(); ip = if (netUp) net.localIp() else null }
+                if (!netUp) { failPending(); close(); publish(LinkState.NO_NETWORK, ""); Thread.sleep(500); continue }
                 if (ip == null) { failPending(); close(); publish(LinkState.NO_IP, ""); Thread.sleep(500); continue }
                 if (nowMs() - lastRssi > RSSI_PERIOD_MS) { lastRssi = nowMs(); val r = net.rssi(); synchronized(lock) { shared = shared.copy(rssi = r) } }
                 if (socket != null && nowMs() - lastByte > SILENT_RECONNECT_MS) close()   // EW11 gone
@@ -411,7 +415,7 @@ class WallpadLink(private val net: NetworkInfo) {
                         val s = Socket()
                         s.connect(InetSocketAddress(host, port), 3000)
                         s.tcpNoDelay = true
-                        s.soTimeout = 5
+                        s.soTimeout = 5; timeout = 5
                         socket = s; input = s.getInputStream(); output = s.getOutputStream()
                     } catch (e: Exception) { close(); failPending(); Thread.sleep(3000); continue }
                     synchronized(lock) { sendSlot = false; justSent = false; queryHead = 0 }   // nothing from before the reconnect counts
@@ -440,6 +444,10 @@ class WallpadLink(private val net: NetworkInfo) {
                     }
                 }
                 toSend?.let { output!!.write(it); output!!.flush() }
+                // Short waits only while they matter: a command waiting for a free bus slot, or a packet whose end is
+                // found by the line going idle (30 ms). Otherwise the bus's own bytes wake the read (it talks all the time).
+                val want = if (cmdRequested || len != 0) 5 else 20
+                if (want != timeout) { socket?.soTimeout = want; timeout = want }
                 val n = try { input!!.read(chunk) } catch (_: SocketTimeoutException) { 0 }
                 if (n < 0) { close(); continue }   // EW11 closed the connection
                 if (n > 0) {

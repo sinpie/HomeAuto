@@ -1,5 +1,6 @@
 package com.homepanel.tab
 
+import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.os.Bundle
@@ -43,6 +44,8 @@ class MainActivity : ComponentActivity(), PanelHost {
     private var ticks = 0
     private val framePosted = java.util.concurrent.atomic.AtomicBoolean(false)
     private val tick = object : Runnable { override fun run() {
+        // a touch's flash ring is drawn for 160 ms: redraw once it is over, or it stays until the next change
+        painter?.let { if (it.flash != null && System.currentTimeMillis() > it.flashUntil) controller.invalidate() }
         controller.tick()
         if (++ticks % 8 == 0 && !(controller.pickerOpen && map.searchOpen)) hideBars()   // the keyboard brings the bars back
         loop.postDelayed(this, 250)
@@ -80,7 +83,13 @@ class MainActivity : ComponentActivity(), PanelHost {
         map = MapView(tiles)
         val calls = CallLog(java.io.File(filesDir, "calls").apply { mkdirs() }).apply { load() }
         // a new video picture: redraw on the main thread at once (at most one redraw waiting)
-        val video = VideoLink { if (framePosted.compareAndSet(false, true)) loop.post { framePosted.set(false); controller.refresh() } }
+        val video = VideoLink(micAllowed = { checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED }) {
+            if (framePosted.compareAndSet(false, true)) loop.post { framePosted.set(false); controller.refresh() }
+        }
+        // the microphone is used only while this panel has a lobby door call (VideoLink); asked once here, as the call
+        // screen has no time for a permission dialog
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
         controller = PanelController(WallpadLink(net), LancapLink(net), weather, SkyCache(), config, this, calls, video)
         debug = DebugServer(config.debugPort) { line -> debugLine(line) }
         debug.start()
@@ -123,9 +132,9 @@ class MainActivity : ComponentActivity(), PanelHost {
             line == "PERF" -> {
                 val rt = Runtime.getRuntime()
                 val r = listOf("PERF|draw_us|${DrawStats.lastUs}|max|${DrawStats.maxUs}|frames|${DrawStats.frames}",
-                    "PERF|heap_used_kb|${(rt.totalMemory() - rt.freeMemory()) / 1024}|heap_max_kb|${rt.maxMemory() / 1024}",
-                    "PERF|done")
-                DrawStats.maxUs = 0
+                    "PERF|heap_used_kb|${(rt.totalMemory() - rt.freeMemory()) / 1024}|heap_max_kb|${rt.maxMemory() / 1024}") +
+                    DrawStats.sections.map { (k, v) -> "PERF|section|$k|max_us|$v" } + "PERF|done"
+                DrawStats.maxUs = 0; DrawStats.sections.clear()
                 r
             }
             parts[0] == "TAP" && parts.size == 3 && p != null -> {   // design coordinates, through the wake rule like a finger

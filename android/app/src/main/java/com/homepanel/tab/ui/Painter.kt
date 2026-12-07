@@ -64,6 +64,11 @@ class Painter(res: Resources, val measurer: TextMeasurer, val moon: MoonRender) 
 
     private val icons = IconId.entries.associateWith { BitmapFactory.decodeResource(res, it.res, BitmapFactory.Options().apply { inScaled = false }).asImageBitmap() }
     private val styles = HashMap<Pair<Font, Float>, TextStyle>()
+    // Laid-out text per font for the current scale: a text is measured (width) and drawn many times per frame, and
+    // TextMeasurer's own cache still builds and hashes a full layout input each time. Cleared when the scale changes.
+    private val layouts = Array(Font.entries.size) { HashMap<String, TextLayoutResult>() }
+    private var layoutU = 0f
+    private val tints = HashMap<Long, ColorFilter>()   // icon tint per colour (a ColorFilter is a native object)
 
     fun begin(scope: DrawScope, designW: Float, designH: Float) {
         d = scope
@@ -137,13 +142,28 @@ class Painter(res: Resources, val measurer: TextMeasurer, val moon: MoonRender) 
     fun divider(x: Number, y: Number, w: Number) = span(x, y, w, WHITE, 28)
     fun dim() = d.drawRect(Color(0f, 0f, 0f, 0.625f))
     fun plot(x: Float, y: Float, c: Int, alpha: Int) = d.drawCircle(color(c, alpha), maxOf(0.7f, 0.75f * u), Offset(px(x + 0.5f), py(y + 0.5f)))
+    /** Many plot() dots in one draw call; xy: design x, y pairs. */
+    fun plots(xy: FloatArray, n: Int, c: Int, alpha: Int) {
+        if (n == 0) return
+        val pts = ArrayList<Offset>(n)
+        for (i in 0 until n) pts.add(Offset(px(xy[2 * i] + 0.5f), py(xy[2 * i + 1] + 0.5f)))
+        d.drawPoints(pts, androidx.compose.ui.graphics.PointMode.Points, color(c, alpha), strokeWidth = 2 * maxOf(0.7f, 0.75f * u),
+            cap = androidx.compose.ui.graphics.StrokeCap.Round)
+    }
 
     // ---- text ----
     private fun style(f: Font): TextStyle = styles.getOrPut(f to u) {
         TextStyle(fontSize = TextUnit(f.px * u / d.density / d.fontScale, TextUnitType.Sp), fontWeight = FontWeight(f.weight))
     }
-    fun layout(s: String, f: Font): TextLayoutResult =
-        measurer.measure(s, style(f), overflow = TextOverflow.Clip, softWrap = false, maxLines = 1, constraints = Constraints())
+    fun layout(s: String, f: Font): TextLayoutResult {
+        if (u != layoutU) { layoutU = u; layouts.forEach { it.clear() } }
+        val m = layouts[f.ordinal]
+        m[s]?.let { return it }
+        if (m.size > 400) m.clear()   // clocks and countdowns make new strings: start over now and then
+        val r = measurer.measure(s, style(f), overflow = TextOverflow.Clip, softWrap = false, maxLines = 1, constraints = Constraints())
+        m[s] = r
+        return r
+    }
     fun textWidth(s: String, f: Font = Font.BODY) = if (s.isEmpty()) 0f else layout(s, f).size.width / u
     fun text(x: Number, y: Number, s: String, c: Int, f: Font = Font.BODY, alpha: Int = 256) {
         if (s.isEmpty()) return
@@ -168,7 +188,11 @@ class Painter(res: Resources, val measurer: TextMeasurer, val moon: MoonRender) 
         val img = icons.getValue(id)
         d.drawImage(img, IntOffset.Zero, IntSize(img.width, img.height),
             IntOffset(px(x.toFloat()).roundToInt(), py(y.toFloat()).roundToInt()), IntSize((size * u).roundToInt(), (size * u).roundToInt()),
-            colorFilter = ColorFilter.tint(color(c, alpha)))
+            colorFilter = tint(c, alpha))
+    }
+    private fun tint(c: Int, alpha: Int): ColorFilter {
+        val k = (c.toLong() shl 12) or alpha.coerceIn(0, 256).toLong()
+        return tints.getOrPut(k) { ColorFilter.tint(color(c, alpha)) }
     }
     fun iconCenter(id: IconId, size: Int, cx: Number, cy: Number, c: Int, alpha: Int = 256) =
         icon(id, size, cx.toFloat() - size / 2f, cy.toFloat() - size / 2f, c, alpha)
@@ -188,7 +212,7 @@ class Painter(res: Resources, val measurer: TextMeasurer, val moon: MoonRender) 
     // ---- sun and moon ----
     fun moonDisc(cx: Float, cy: Float, r: Float, age: Double, lit: Int, dark: Int, darkAlpha: Int, shadow: MoonShadow? = null) {
         val rp = r * u
-        val img = moon.disc(rp, age, lit, dark, darkAlpha, shadow)
+        val img = DrawStats.time("moon") { moon.disc(rp, age, lit, dark, darkAlpha, shadow) }
         val half = img.width / 2f
         d.drawImage(img, Offset(px(cx) - half, py(cy) - half))
     }

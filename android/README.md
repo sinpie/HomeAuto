@@ -10,14 +10,20 @@ P4와 같은 EW11(월패드 RS485 버스)·LANcap에 접속하고, 같은 승인
 ## 빌드·설치
 
 Android Studio(JDK 동봉)와 Android SDK가 필요합니다. `android/local.properties`에 `sdk.dir=...`(git 제외).
+앱 내장 코덱 때문에 SDK에 NDK 27.3.13750724와 CMake 3.22.1도 있어야 합니다(SDK Manager 또는
+`sdkmanager "ndk;27.3.13750724" "cmake;3.22.1"`). APK는 ARM 기기용(`arm64-v8a`, `armeabi-v7a`)만 만듭니다.
 
 ```powershell
 cd android
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
-.\gradlew.bat assembleDebug testDebugUnitTest
-adb install -r app\build\outputs\apk\debug\app-debug.apk
+.\gradlew.bat assembleRelease testDebugUnitTest
+adb install -r app\build\outputs\apk\release\app-release.apk
 adb shell am start -n com.homepanel.tab/.MainActivity
 ```
+
+탭에는 **release** 빌드를 씁니다(디버그 키로 서명: debug 빌드 위에 그대로 깔리고 설정·기록 유지). debug 빌드는 Android가
+최적화를 거의 끄고 돌려 그리기가 약 2배 느립니다(날씨 페이지 약 40ms → 약 20ms). release 빌드는 `run-as`가 안 되므로
+앱 파일을 직접 만져야 할 때만 잠깐 `app-debug.apk`를 깔고 끝나면 release를 다시 깝니다.
 
 ## 자동 시작
 
@@ -82,15 +88,50 @@ LANcap이 공동현관 통화(H.323)와 단지 서버의 입차 알림을 보고
 - `RING|1`(1층 공동현관) 다음 `DOOR|ring|<장치>`: 화면이 밝아지고 가운데 호출 팝업. LANcap 목록에 없는 장치는 `DOOR|ring`만
   오며 "공동현관"으로 표시.
 - 팝업 왼쪽(세로 화면은 위)에 호출 영상: LANcap TCP 8893에 패널 링크와 같은 키로 인증(이름표 `VP|`/`VL|`, 키 `venc|`/`vmac|`),
-  암호화 레코드의 H.263 그림을 플랫폼 디코더(`video/3gpp`)로 풀어 그림. 울리는 동안만 연결, 아무것도 보내지 않음(AUTH 뒤).
+  암호화 레코드의 H.263 그림을 플랫폼 디코더(`video/3gpp`)로, 없으면 앱 내장 디코더로 풀어 그림. 울리는 동안만 연결.
+  AUTH 뒤에 보내는 것은 음성뿐이고, 그것도 LANcap이 이 탭에 상대 음성(`A`)을 보낸 뒤(이 탭이 통화를 받은 경우)에만 보냄(아래 "앱 내장 코덱").
 - 첫 그림은 그 호출의 사진으로 저장(`files/calls/v<시각>.jpg`). 팝업을 먼저 닫아도 첫 그림까지는(최대 20초) 받음.
 - `DOOR|talk|<장치>|wallpad`(월패드가 받음)·`DOOR|open|…`(문 열림): 팝업을 닫고 알림. `DOOR|end`: 팝업 닫기.
 - `CAR|in|<hh:mm>|<번호 끝 4자리>`: 기록에 "차량 입차"로 추가(팝업 없음, 메뉴 점 표시).
 - "방문 호출" 페이지: 방문 호출·차량 입차를 최신순으로 쌓음(앱 재시작 뒤에도 유지, 최대 100개, 페이지 넘김).
   사진이 있는 줄을 누르면 크게 봄. 월패드에서 받음/문 열림이면 줄에 표시.
-- **아직 없음(LANcap 2단계)**: 탭에서 받기·문 열기·음성(G.723.1). 그 전까지 통화·문열림 버튼은 숨김("통화·문 열림은 월패드에서").
+- **아직 없음(LANcap 2단계)**: 탭에서 받기·문 열기(`ANSWER`/`OPEN`/`HANGUP` 명령과 버튼). 음성 코덱과 음성 주고받기는 앱에
+  있지만 받기 명령이 없어서 아직 쓰이지 않음. 그 전까지 통화·문열림 버튼은 숨김("통화·문 열림은 월패드에서").
 - 실기기 확인(2026-12-07): PC 가짜 영상 서버(시험 H.263 CIF 15fps, `adb reverse`)로 팝업 영상(6초 144장)·사진 저장·
   `DOOR|talk` 팝업 닫기·`CAR|in` 기록·사진 크게 보기·재설치 뒤 기록 유지, 가로·세로. **실제 공동현관 호출로는 아직 확인 못 함.**
+
+## 앱 내장 코덱 (NDK, ARM 태블릿만, 2026-12-08)
+
+안드로이드에는 G.723.1이 없고 H.263 디코더는 기기마다 있을 수도 없을 수도 있어서, 앱이 C 코덱을 직접 넣어 둡니다
+(`app/src/main/cpp` → `libhomecodec.so`, `arm64-v8a`·`armeabi-v7a`만, NDK 27.3.13750724·CMake 3.22.1).
+
+| 코덱 | 출처 | 용도 |
+|---|---|---|
+| G.723.1 인코더·디코더 (`cpp/g723/`) | FFmpeg 7.1 코드(**LGPL 2.1**, `cpp/g723/COPYING.LGPLv2.1`), 필요한 FFmpeg 함수는 `shim/ffshim.h` | 상대 음성 재생, 탭 마이크 음성 보내기. 인코더는 6.3 kbit/s(24바이트), 디코더는 6.3k·5.3k·무음 프레임 |
+| H.263 디코더 (`cpp/h263/`) | 앱용으로 새로 작성(ITU-T H.263), 부호 표는 FFmpeg | 플랫폼 디코더가 없을 때. 기본(I·P 그림, 서브QCIF~16CIF, GOB 머리)과 Annex D. Annex E/F/G·H.263+ 머리는 거절 |
+
+- Kotlin 쪽: `link/NativeCodecs.kt`(`G723Decoder`, `G723Encoder`, `AppH263`). 라이브러리를 못 읽으면(PC 단위 시험 등)
+  `NativeCodecs.loaded = false`이고 영상은 플랫폼 디코더만, 음성은 없음.
+- 음성: LANcap이 이 탭에 `A`(상대 음성)를 보내면 = 이 탭이 통화를 받았으면, 8 kHz로 풀어 스피커(`USAGE_VOICE_COMMUNICATION`)로
+  재생하고, 처음 `A`를 받은 때부터 마이크(`VOICE_COMMUNICATION` 소스, 8 kHz, 안 되면 16 kHz를 반으로)를 30 ms마다 인코딩해
+  위 방향 레코드(`U` 키 스트림, `VUP|` 태그, 머리말 "Intercom relay")로 보냄. 마이크 권한(`RECORD_AUDIO`)은 앱 시작 때 한 번 물음,
+  권한이 없으면 재생만(`mic|no_permission`). 재생 버퍼가 0.3초 넘게 밀리면 프레임을 버림(받는 스레드를 막지 않음).
+- 앱의 LGPL 부분은 공유 라이브러리로 따로 들어 있어 바꿔 넣을 수 있음. APK를 남에게 줄 때는 `cpp/g723`의 소스와 라이선스를 같이 줄 것.
+- PC 확인: `py -3 tools\native_codecs_ref.py` (WSL gcc·ffmpeg). G.723.1 인코딩·디코딩은 ffmpeg와 **비트 단위로 같음**,
+  H.263은 ffmpeg 인코더로 만든 8가지 흐름(서브QCIF~4CIF, GOB 머리, P 그림 300장 연속 등)에서 ffmpeg 출력과 PSNR 62~69 dB
+  (차이는 IDCT 반올림, 최대 화소 차 2). 손상 입력(비트 뒤집기·잘림·쓰레기)을 ASan/UBSan으로 돌려 충돌 없음.
+  PC 속도: H.263 CIF 2.6 Mbit/s 약 2.4 ms/장(정수 IDCT), G.723.1 인코딩 약 0.7 ms/30 ms.
+- 손상 시험에서 찾아 고친 것(2026-12-08): FFmpeg G.723.1 인코더가 꽉 찬(잘린) 입력에서 32비트 `FFABS(INT_MIN)`(정의되지 않은 동작)
+  → `ffshim.h`의 `hp_abs32`로 8곳 바꿈(ffmpeg와 출력 같음 유지). H.263 IDCT가 손상 계수에서 int 넘침 → 64비트 곱·16비트 자름
+  (정상 흐름 출력은 그대로). 고친 뒤 G.723.1 300가지 손상 시드, H.263·G.723.1 10회 반복 모두 경고 없음.
+- 디코더 고르기: 플랫폼 디코더를 먼저 쓰고, 만들 수 없으면 앱 디코더. 플랫폼 디코더가 그림을 30장 연속 내지 않으면 그 호출은
+  앱 디코더로 바꿈. 둘 다 없으면 그림은 건너뛰고 음성은 계속. 마이크는 링크가 닫히면 멈춤(`mic|ended:…`).
+- **확인 못 한 것**: Annex D(긴 움직임 벡터)는 ffmpeg H.263 인코더가 만들지 못해 대조 시험 없음. 실제 공동현관 카메라의 H.263 선택
+  사항과 실제 G.723.1 음성(통화를 아직 잡지 못함), 귀로 듣는 음질·에코, 말소리 크기.
+- 실기기(SM-T500, 2026-12-08): 가짜 LANcap(`adb reverse`, CIF 512 kbit/s 15fps + G.723.1 음성 30 ms마다)으로
+  `VIDEOSOFT|1` 앱 디코더 180장 오류 0, 상대 음성 367프레임 재생, 마이크 355레코드를 30 ms 간격으로 보냄(가짜 LANcap에서 태그·순서
+  모두 맞음, ffmpeg로 풀림). 통화 중 앱 CPU(한 코어 기준) 앱 디코더 61~67%, 플랫폼 디코더(`OMX.qti.video.decoder.h263sw`) 57~75%.
+  최종 코드로 10회 반복(앱·플랫폼 디코더 번갈아, 회마다 120장 + 음성 234프레임): 매번 위 레코드 214~221개 손상 0, 앱 재시작·충돌 기록 없음.
 
 ## 디버그 포트 (P4의 USB 시리얼 대신)
 
@@ -107,9 +148,10 @@ py -3 tools\android_panel.py shot shot.png
 | `NET` | `NET|mode|android`, `NET|lancap|…`, `NET|state|…`, `NET|ip|<탭 IP>|rssi|…|ew11|…`, `NET|done`. P4와 형식이 다름(`NET SCAN`·WiFi 끊김 이유·`NET|loc` 없음) |
 | `DEV` / `ASSETS` | P4와 같은 형식 |
 | `AUTOSTART` | `ready` 또는 `needs_overlay_permission` |
-| `PERF` | 그리기 시간(마지막·최대)·프레임 수·힙 |
+| `PERF` | 그리기 시간(마지막·최대)·프레임 수·힙·구간별 최대(`PERF\|section\|이름\|max_us\|n`: nav, page_*, sun_moon, hourly, weekly, moon, ring ..). 최댓값 초기화 |
 | `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts`·`ring_station`·`video`(IDLE/CONNECTING/LIVE/ENDED/FAILED)·`frames`·`photo`·`calls` |
-| `CALLS` | 최근 기록 8개(`CALLS|V|<epoch ms>|<문>|<장치>|<talk/open>|<사진>`, `CALLS|C|<epoch ms>|in|<hh:mm>|<4자리>`)와 영상 상태 |
+| `CALLS` | 최근 기록 8개(`CALLS|V|<epoch ms>|<문>|<장치>|<talk/open>|<사진>`, `CALLS|C|<epoch ms>|in|<hh:mm>|<4자리>`)와 영상 상태, `CALLS|decoder|<platform:이름/app>|forced_app|…|codecs|<라이브러리 읽힘>|no_picture|<그림 없이 끝난 수>|voice_in|<재생 프레임>|voice_out|<보낸 프레임>|mic|<-/on/no_permission/failed/ended:…>` |
+| `VIDEOSOFT|1` / `VIDEOSOFT|0` | 시험용: 다음 호출부터 플랫폼 디코더가 있어도 앱 내장 H.263 디코더를 씀 / 되돌림 |
 | `VIDEOHOST|host:port` | 시험용: 영상 접속 주소를 바꿈(빈 값 = LANcap). 앱을 다시 시작하면 사라짐 |
 | `PAGE|HOME` 등 | 페이지 이동 |
 | `TAP|x|y` | 설계 좌표 터치(손가락과 같이 깨우기·고스트 규칙을 거침), `TAP|done`/`TAP|ignored` |
@@ -125,7 +167,8 @@ py -3 tools\android_panel.py shot shot.png
 | `core/PanelController.kt` | 화면 상태·동작·밝기 규칙·디버그 명령 (`app.cpp`) |
 | `link/WallpadLink.kt` | EW11 버스 수신·명령 빌더·대기열·응답 확인 (`wallpad_link.cpp`). 버스 송신은 이 파일에만 |
 | `link/LancapLink.kt` | LANcap 비콘·HMAC 인증·암호화 줄 (`wallpad_link.cpp`의 lancap) |
-| `link/VideoLink.kt` | LANcap 호출 영상(TCP 8893, 수신만)·H.263 디코딩 |
+| `link/VideoLink.kt` | LANcap 호출 영상(TCP 8893)·H.263 디코딩(플랫폼 또는 앱)·음성 재생과 마이크 음성 보내기 |
+| `link/NativeCodecs.kt`, `cpp/` | 앱 내장 코덱: G.723.1(LGPL 2.1), H.263 디코더 (JNI `libhomecodec.so`) |
 | `core/CallLog.kt` | 방문 호출·차량 입차 기록(파일, 사진) |
 | `weather/Weather.kt`, `weather/MapTiles.kt` | Open-Meteo·IP 위치·지명 검색, Esri 지도 타일 (`weather.cpp`, `geo_map.cpp`) |
 | `astro/` | 해·달·행성·식 계산 (`astro.cpp`) |
@@ -158,3 +201,18 @@ py -3 tools\android_panel.py shot shot.png
 - 실제 버스: 난방 설정 온도 ±1(위 참고). LANcap 전원 재시작 뒤 자동 재연결.
 - **확인 못 함(일부러)**: 실제 가스 잠그기(원격으로 못 엶), 실제 조명·콘센트·환기(이 집은 응답 없는 장치), 
   엘리베이터 호출(수동 시험 항목). 설정 동기는 양방향 확인(위 "설정 공유").
+
+## 속도·메모리 (2026-12-07 측정, SM-T500, release)
+
+- 버스 작업: 몇 ms마다 돌면서 매번 시스템에 네트워크 상태를 물어(바인더 호출) **CPU 한 코어의 약 25%**를 썼음 →
+  네트워크 상태는 `registerDefaultNetworkCallback`으로 받아 두고 250ms마다만 확인, 읽기 대기는 명령 대기·패킷 조각이
+  있을 때만 5ms(그 밖엔 20ms) → **약 2~3%**. LANcap 작업: 바이트마다 소켓을 읽고 10ms마다 깨던 것 → 버퍼·50ms → 6% → 1% 미만.
+  버스·LANcap 연결과 패킷 수신은 확인. **바뀐 대기 시간으로 실제 버스 명령을 보내는 것은 아직 확인 못 함.**
+- 그리기(페이지 전환 뒤 한 장): 날씨 약 40ms → 14~20ms, 홈 13~17ms → 5~10ms. 글자 배치를 글꼴별로 보관(너비 재고
+  그릴 때 두 번 재던 것), 아이콘 색 필터 보관, 해·달 경로 점 144개를 한 번에 그림, release 빌드.
+  미리 컴파일(`cmd package compile -m speed`)은 첫 장만 빨라지고 이후 차이가 없어 쓰지 않음. R8 축소는 시험하지 않음.
+- 영상: 그림 한 장마다 새로 만들던 비트맵(CIF 약 400KB)·평면 버퍼를 3장 돌려 씀(1초 15장에도 할당 없음).
+  가짜 영상 서버로 112장 표시·사진 저장 확인.
+- 지도 타일 RGB565(P4 화면과 같음, 캐시에 2배). 메모리(PSS) 약 73~95MB, 그중 그래픽 약 34MB(창 버퍼).
+- 함께 고친 것: 체험 모드를 끝내도 실제 호출 기록·개수가 돌아오지 않던 것, 터치 테두리(160ms)가 다음 변화까지 남던 것,
+  지도 내려받기 스레드끼리 HTTP 코드를 섞던 것.

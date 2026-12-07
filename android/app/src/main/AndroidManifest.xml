@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- auto start after boot: Android 10+ opens a screen from the background only with this one granted -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- lobby door calls: the panel's voice to the caller once this panel has the call (asked for at start) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <application
         android:label="HomePanel"
         android:icon="@mipmap/ic_launcher"

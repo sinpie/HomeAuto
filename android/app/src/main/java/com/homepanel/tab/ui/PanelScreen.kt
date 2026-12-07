@@ -35,8 +35,19 @@ import com.homepanel.tab.core.PanelController
 import kotlin.math.abs
 import kotlin.math.hypot
 
-/** Draw-time statistics for the debug port (PERF). */
-object DrawStats { @Volatile var lastUs = 0L; @Volatile var maxUs = 0L; @Volatile var frames = 0L }
+/** Draw-time statistics for the debug port (PERF): the whole frame, and the slowest time of each section since the
+ *  last PERF (main thread only, like the panel's per-section PERF). */
+object DrawStats {
+    @Volatile var lastUs = 0L; @Volatile var maxUs = 0L; @Volatile var frames = 0L
+    val sections = LinkedHashMap<String, Long>()
+    inline fun <T> time(name: String, block: () -> T): T {
+        val t0 = System.nanoTime()
+        val r = block()
+        val us = (System.nanoTime() - t0) / 1000
+        if (us > (sections[name] ?: -1L)) sections[name] = us
+        return r
+    }
+}
 
 // The whole panel screen: background photo, the painter canvas, and (only while searching in the map picker) a real
 // text field for the Android keyboard. A touch first goes through the controller's wake rule (dim screen: the touch
@@ -96,28 +107,35 @@ fun PanelScreen(c: PanelController, painter: Painter, screens: Screens, map: Map
             val us = (System.nanoTime() - t0) / 1000
             DrawStats.lastUs = us; DrawStats.maxUs = maxOf(DrawStats.maxUs, us); DrawStats.frames++
         }
-        // search text field (Android keyboard) over the drawn search box
-        val field = if (c.pickerOpen && map.searchOpen) map.searchField else null
-        @Suppress("UNUSED_VARIABLE") val v2 = c.version
-        if (field != null) {
-            val u = minOf(wPx / screens.designW, hPx / screens.designH)
-            val ox = (wPx - screens.designW * u) / 2; val oy = (hPx - screens.designH * u) / 2
-            val focus = remember { FocusRequester() }
-            val keyboard = LocalSoftwareKeyboardController.current
-            with(density) {
-                Box(Modifier.offset((ox + field.left * u).toDp(), (oy + field.top * u).toDp()).size((field.width * u).toDp(), (field.height * u).toDp()),
-                    contentAlignment = Alignment.CenterStart) {
-                    BasicTextField(map.query, { map.query = it; c.refresh() },
-                        Modifier.focusRequester(focus),
-                        singleLine = true,
-                        textStyle = TextStyle(color = color(TEXT), fontSize = TextUnit(19 * u / density.density / density.fontScale, TextUnitType.Sp)),
-                        cursorBrush = SolidColor(color(ACCENT)),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { c.search(map.query); keyboard?.hide(); c.refresh() }))
-                }
+        SearchField(c, screens, map, wPx, hPx)
+    }
+}
+
+// The search text field (Android keyboard) over the drawn search box. Its own composable: it reads the controller's
+// version, so only this part is recomposed on a change (the canvas above only redraws).
+@Composable
+private fun SearchField(c: PanelController, screens: Screens, map: MapView, wPx: Float, hPx: Float) {
+    val density = LocalDensity.current
+    @Suppress("UNUSED_VARIABLE") val v2 = c.version
+    val field = if (c.pickerOpen && map.searchOpen) map.searchField else null
+    if (field != null) {
+        val u = minOf(wPx / screens.designW, hPx / screens.designH)
+        val ox = (wPx - screens.designW * u) / 2; val oy = (hPx - screens.designH * u) / 2
+        val focus = remember { FocusRequester() }
+        val keyboard = LocalSoftwareKeyboardController.current
+        with(density) {
+            Box(Modifier.offset((ox + field.left * u).toDp(), (oy + field.top * u).toDp()).size((field.width * u).toDp(), (field.height * u).toDp()),
+                contentAlignment = Alignment.CenterStart) {
+                BasicTextField(map.query, { map.query = it; c.refresh() },
+                    Modifier.focusRequester(focus),
+                    singleLine = true,
+                    textStyle = TextStyle(color = color(TEXT), fontSize = TextUnit(19 * u / density.density / density.fontScale, TextUnitType.Sp)),
+                    cursorBrush = SolidColor(color(ACCENT)),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { c.search(map.query); keyboard?.hide(); c.refresh() }))
             }
-            LaunchedEffect(Unit) { focus.requestFocus(); keyboard?.show() }
         }
+        LaunchedEffect(Unit) { focus.requestFocus(); keyboard?.show() }
     }
 }
 

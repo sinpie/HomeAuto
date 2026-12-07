@@ -34,6 +34,8 @@ class LancapLink(private val net: NetworkInfo) {
         const val STEP_MS = 5000L     // HELLO and OK must each arrive within this
         const val SILENT_MS = 30000L  // LANcap pings every 10 s: drop after 30 s without a frame
         const val RETRY_MS = 5000L    // after a failed or dropped connection
+        const val POLL_MS = 50        // read wait: a queued command goes out within this
+        private val BEACON = Regex("""LANCAP\|1\|(\d{1,5})""")
 
         fun lancapEvent(s: String) = s == "PING" || s == "ELEVERR" || s == "OFFICEERR" ||
             s.startsWith("ELEV|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") || s.startsWith("WIFI|") ||
@@ -201,15 +203,16 @@ class LancapLink(private val net: NetworkInfo) {
                 try { udp.receive(packet) } catch (_: SocketTimeoutException) { continue }
                 val beacon = String(packet.data, 0, packet.length, Charsets.US_ASCII).trimEnd('\r', '\n')
                 val from: InetAddress = packet.address
-                val m = Regex("""LANCAP\|1\|(\d{1,5})""").matchEntire(beacon) ?: continue
+                val m = BEACON.matchEntire(beacon) ?: continue
                 val port = m.groupValues[1].toInt()
                 if (port !in 1..65535) continue
                 if (tried && nowMs() - lastTry < RETRY_MS) continue   // slow down after a failure or drop
                 tried = true; lastTry = nowMs()
                 val sock = Socket()
                 try { sock.connect(InetSocketAddress(from, port), 3000) } catch (_: Exception) { sock.close(); continue }
-                sock.tcpNoDelay = true; sock.soTimeout = 10
-                val s = Session(sock, sock.getInputStream(), sock.getOutputStream())
+                sock.tcpNoDelay = true; sock.soTimeout = POLL_MS
+                // buffered: lines are read a byte at a time (a timeout leaves the buffer as it was)
+                val s = Session(sock, sock.getInputStream().buffered(1024), sock.getOutputStream())
                 val gen = configGen
                 try {
                     if (!handshake(s, k)) { count(false); continue }
