@@ -908,8 +908,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     // ---------- overlays ----------
     private fun drawRingOverlay() {
         if (c.ringStation.isEmpty()) { drawRingCompact(); return }
-        // A lobby call from LANcap: the caller's video (all panels see it while it rings) and the call's details.
-        // Answering and the door button come with LANcap's stage 2; until then the call is taken on the wallpad.
+        // A lobby call from LANcap: the caller's video (all panels see it while it rings), the call's details and
+        // answer / open door / hang up (LANcap's intercom relay; the panel hangs up by itself 10 s after opening).
         p.dim(); p.modal()
         val pw = if (portrait) 560f else 860f; val ph = if (portrait) 780f else 440f
         val x = designW / 2 - pw / 2; val y = designH / 2 - ph / 2
@@ -939,11 +939,40 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         p.centerText(ix, iy + 124, iw, "방문 호출", WARN, Font.CAPTION)
         p.centerText(ix, iy + 152, iw, DOOR_NAMES[c.activeRing], TEXT, Font.TITLE)
         p.centerText(ix, iy + 196, iw, c.formatAgo(c.activeRingAt), MUTED, Font.CAPTION)
-        p.centerText(ix, iy + 222, iw, "통화·문 열림은 월패드에서", FAINT, Font.CAPTION)
-        val bw = if (portrait) 260f else iw - 48
-        val bx = ix + iw / 2 - bw / 2; val by = y + ph - 24 - 68
-        p.button(bx, by, bw, 68, "닫기", ACCENT, 256, ON_ACCENT, IconId.CHECK)
-        p.hit(bx, by, bw, 68) { _, _ -> c.dismissRing() }
+        val left = c.hangupSecondsLeft()
+        val (status, ink) = when {
+            left >= 0 -> "문 열기 보냄 · ${left}초 뒤 끊음" to WARN
+            c.talkError.isNotEmpty() -> c.talkError to DANGER
+            c.talk == PanelController.Talk.ANSWERING -> "연결 중" to MUTED
+            c.openPending -> "문 여는 중" to MUTED
+            c.talk == PanelController.Talk.TALKING -> "통화 중" to ACCENT
+            else -> "월패드에서도 받을 수 있습니다" to FAINT
+        }
+        p.centerText(ix, iy + 222, iw, status, ink, Font.CAPTION)
+        // two buttons: the main action (answer, or open the door while talking) and close / hang up
+        val bh = 64f; val gap = 12f
+        val bw = if (portrait) (pw - 48 - gap) / 2 else iw - 48
+        val b1x = if (portrait) x + 24 else ix + 24; val b1y = if (portrait) y + ph - 24 - bh else y + ph - 24 - bh * 2 - gap
+        val b2x = if (portrait) b1x + bw + gap else b1x; val b2y = y + ph - 24 - bh
+        when (c.talk) {
+            PanelController.Talk.NONE -> {
+                p.button(b1x, b1y, bw, bh, "통화", ACCENT, 256, ON_ACCENT, IconId.HEADSET)
+                p.hit(b1x, b1y, bw, bh) { _, _ -> c.answerCall() }
+            }
+            PanelController.Talk.ANSWERING -> p.button(b1x, b1y, bw, bh, "연결 중", WHITE, 20, FAINT, IconId.HEADSET)
+            PanelController.Talk.TALKING ->
+                if (c.canOpenDoor()) {
+                    p.button(b1x, b1y, bw, bh, if (left >= 0) "다시 열기" else "문 열기", ACCENT, 256, ON_ACCENT, IconId.DOOR)
+                    p.hit(b1x, b1y, bw, bh) { _, _ -> c.openDoor() }
+                } else p.button(b1x, b1y, bw, bh, "문 열기", WHITE, 20, FAINT, IconId.DOOR)
+        }
+        if (c.talk == PanelController.Talk.NONE) {
+            p.button(b2x, b2y, bw, bh, "닫기", WHITE, 34, TEXT, IconId.CHECK)
+            p.hit(b2x, b2y, bw, bh) { _, _ -> c.dismissRing() }
+        } else {
+            p.button(b2x, b2y, bw, bh, if (left >= 0) "지금 끊기" else "끊기", DANGER, 256, ON_WARN, IconId.POWER)
+            p.hit(b2x, b2y, bw, bh) { _, _ -> c.hangUp() }
+        }
     }
     private fun drawRingCompact() {
         p.dim(); p.modal()

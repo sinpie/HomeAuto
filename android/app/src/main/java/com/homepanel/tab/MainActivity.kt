@@ -106,7 +106,7 @@ class MainActivity : ComponentActivity(), PanelHost {
     private fun screensFor(p: Painter) = screens ?: Screens(p, controller, map).also { screens = it }
 
     override fun onResume() { super.onResume(); controller.resumed(); loop.removeCallbacks(tick); loop.post(tick) }
-    override fun onPause() { loop.removeCallbacks(tick); super.onPause() }
+    override fun onPause() { loop.removeCallbacks(tick); chime.stop(); super.onPause() }   // the tick starts it again on resume
     override fun onDestroy() {
         multicast?.release(); wifiLock?.release(); super.onDestroy()
         // The links, the weather and the debug port run on threads that have no stop. Finished for good (Back on this
@@ -122,6 +122,8 @@ class MainActivity : ComponentActivity(), PanelHost {
         window.attributes = window.attributes.apply { screenBrightness = v }
     }
     override fun bridgeOut(line: String) = debug.broadcast(line)
+    private val chime = Chime()
+    override fun ringtone(on: Boolean) = chime.set(on)
 
     private fun debugLine(line: String): List<String> {
         val p = painter

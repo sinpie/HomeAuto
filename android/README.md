@@ -95,8 +95,20 @@ LANcap이 공동현관 통화(H.323)와 단지 서버의 입차 알림을 보고
 - `CAR|in|<hh:mm>|<번호 끝 4자리>`: 기록에 "차량 입차"로 추가(팝업 없음, 메뉴 점 표시).
 - "방문 호출" 페이지: 방문 호출·차량 입차를 최신순으로 쌓음(앱 재시작 뒤에도 유지, 최대 100개, 페이지 넘김).
   사진이 있는 줄을 누르면 크게 봄. 월패드에서 받음/문 열림이면 줄에 표시.
-- **아직 없음(LANcap 2단계)**: 탭에서 받기·문 열기(`ANSWER`/`OPEN`/`HANGUP` 명령과 버튼). 음성 코덱과 음성 주고받기는 앱에
-  있지만 받기 명령이 없어서 아직 쓰이지 않음. 그 전까지 통화·문열림 버튼은 숨김("통화·문 열림은 월패드에서").
+- **벨소리(사용자 요구 2026-12-08)**: 방문 호출 팝업이 떠 있는 동안 "딩동" 차임(E5→C5, 3초마다)이 반복. 소리 파일 없이 코드로 만듦
+  (`Chime.kt`). 탭의 벨소리 음량·무음 모드를 따름(`USAGE_NOTIFICATION_RINGTONE`). "통화"를 누르면 멈추고 그 호출에는 다시 울리지
+  않음(받기가 실패해도), 닫기·확인·`DOOR|end`·다른 곳에서 받음·팝업 시간 초과에도 멈춤. 앱이 뒤로 가면 멈춤.
+  확인: 탭에서 `STATE`의 `ringtone`과 `dumpsys audio`의 재생기(`USAGE_NOTIFICATION_RINGTONE`, started)로. 귀로 들은 음량·음색은 미확인.
+- **탭에서 받기·문 열기(LANcap 통화 중계, 사용자 승인 2026-12-08)**: 팝업의 "통화" → `ANSWER|<station>`, `RES|ANSWER|OK`면
+  통화 중(음성은 영상 링크로). "문 열기" → `OPEN`, `RES|OPEN|SENT`(공동현관 TCP가 받음, 실제로 열렸는지는 모름)를 받으면
+  **10초 뒤 스스로 `HANGUP`**(남은 초를 표시, 다시 열면 마지막 SENT부터 10초, OPEN은 3초에 한 번). "끊기"·팝업 시간 초과도 `HANGUP`.
+  `DOOR|end`가 오면 타이머 취소하고 닫음. 끊는 것은 패드의 일(사용자 결정: LANcap은 중간에서 끊지 않음, 실제 월패드는 문 연 뒤 약 2.5초에 끊음).
+  `RES|ANSWER|FAIL|…`·`LOST|…`·`RES|OPEN|DENY|…`는 팝업에 이유 표시. 10초 안에 답이 없거나 LANcap 링크가 6초 넘게 끊기면 통화 종료로 봄.
+  명령 문자열은 `LancapLink`의 `answerCommand`·`OPEN_COMMAND`·`HANGUP_COMMAND`로만 만듦.
+- 확인(2026-12-08): PC 가짜 LANcap(`LANCAPHOST`, 실제 키로 같은 핸드셰이크·암호화)으로 받기 → 문 열기 → 10.3초 뒤 `HANGUP`,
+  4.5초 뒤 다시 열기 → 두 번째 SENT부터 10.3초 뒤 `HANGUP`, 3초 안 다시 누르기는 버튼이 꺼져 안 보냄, `DENY` 표시와 "끊기", 가로·세로.
+  실제 LANcap(중계 꺼짐)에는 `ANSWER`에 `RES|ANSWER|FAIL|off`가 와서 "통화 중계가 꺼져 있습니다" 표시.
+  **실제 공동현관 통화·문 열림은 아직 확인 못 함**(중계를 켜기 전).
 - 실기기 확인(2026-12-07): PC 가짜 영상 서버(시험 H.263 CIF 15fps, `adb reverse`)로 팝업 영상(6초 144장)·사진 저장·
   `DOOR|talk` 팝업 닫기·`CAR|in` 기록·사진 크게 보기·재설치 뒤 기록 유지, 가로·세로. **실제 공동현관 호출로는 아직 확인 못 함.**
 
@@ -149,10 +161,11 @@ py -3 tools\android_panel.py shot shot.png
 | `DEV` / `ASSETS` | P4와 같은 형식 |
 | `AUTOSTART` | `ready` 또는 `needs_overlay_permission` |
 | `PERF` | 그리기 시간(마지막·최대)·프레임 수·힙·구간별 최대(`PERF\|section\|이름\|max_us\|n`: nav, page_*, sun_moon, hourly, weekly, moon, ring ..). 최댓값 초기화 |
-| `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts`·`ring_station`·`video`(IDLE/CONNECTING/LIVE/ENDED/FAILED)·`frames`·`photo`·`calls` |
+| `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts`·`ring_station`·`video`(IDLE/CONNECTING/LIVE/ENDED/FAILED)·`frames`·`photo`·`calls`·`ringtone`(벨소리 울림)·`talk`(NONE/ANSWERING/TALKING)·`hangup_s`(자동 끊기까지 초, -1 없음)·`talk_error` |
 | `CALLS` | 최근 기록 8개(`CALLS|V|<epoch ms>|<문>|<장치>|<talk/open>|<사진>`, `CALLS|C|<epoch ms>|in|<hh:mm>|<4자리>`)와 영상 상태, `CALLS|decoder|<platform:이름/app>|forced_app|…|codecs|<라이브러리 읽힘>|no_picture|<그림 없이 끝난 수>|voice_in|<재생 프레임>|voice_out|<보낸 프레임>|mic|<-/on/no_permission/failed/ended:…>` |
 | `VIDEOSOFT|1` / `VIDEOSOFT|0` | 시험용: 다음 호출부터 플랫폼 디코더가 있어도 앱 내장 H.263 디코더를 씀 / 되돌림 |
 | `VIDEOHOST|host:port` | 시험용: 영상 접속 주소를 바꿈(빈 값 = LANcap). 앱을 다시 시작하면 사라짐 |
+| `LANCAPHOST|host:port` | 시험용: LANcap 이벤트 링크를 비콘 대신 이 주소로(가짜 LANcap + `adb reverse`), 빈 값 = 비콘. 앱을 다시 시작하면 사라짐 |
 | `PAGE|HOME` 등 | 페이지 이동 |
 | `TAP|x|y` | 설계 좌표 터치(손가락과 같이 깨우기·고스트 규칙을 거침), `TAP|done`/`TAP|ignored` |
 | `PAN|dx|dy` | 지도 끌기 |

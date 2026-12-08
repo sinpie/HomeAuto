@@ -40,7 +40,15 @@ class LancapLink(private val net: NetworkInfo) {
         fun lancapEvent(s: String) = s == "PING" || s == "ELEVERR" || s == "OFFICEERR" ||
             s.startsWith("ELEV|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") || s.startsWith("WIFI|") ||
             s.startsWith("DOOR|") || s.startsWith("CAR|") ||   // lobby door calls and car arrivals (receive only)
-            s.startsWith("SET|")   // shared settings relayed by LANcap from another panel
+            s.startsWith("SET|") ||   // shared settings relayed by LANcap from another panel
+            s.startsWith("RES|ANSWER|") || s.startsWith("RES|OPEN|")   // replies to this panel's intercom relay commands
+
+        // Intercom relay commands (LANcap stage 2, LANcap/ebyte/INTERCOM_RELAY.md section 9). Approved by the user
+        // 2026-12-08: answer a lobby call ringing on this panel, open that lobby door, hang up. Sent only from here.
+        fun answerCommand(station: String): String? =
+            station.takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) }?.let { "ANSWER|$it" }
+        const val OPEN_COMMAND = "OPEN"
+        const val HANGUP_COMMAND = "HANGUP"
 
         fun hmac(key: ByteArray, data: ByteArray): ByteArray =
             Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(key, "HmacSHA256")); doFinal(data) }
@@ -126,6 +134,9 @@ class LancapLink(private val net: NetworkInfo) {
     fun status(): LancapStatus = synchronized(lock) { status }
     fun pop(): String? = events.poll()
     fun redial() { redialFlag = true }
+    /** Debug (LANCAPHOST): connect to this host:port instead of waiting for a beacon; null = beacons. Lost on restart. */
+    @Volatile var testPeer: Pair<String, Int>? = null
+        set(v) { field = v; redialFlag = true }
     /** Queue one command for the live link; false when not connected or the queue is full. */
     fun send(text: String): Boolean {
         if (text.isEmpty() || text.length >= LINE) return false
@@ -199,13 +210,21 @@ class LancapLink(private val net: NetworkInfo) {
                     udpPort = beaconPort
                     if (udp == null) { Thread.sleep(1000); continue }
                 }
-                packet.length = 64
-                try { udp.receive(packet) } catch (_: SocketTimeoutException) { continue }
-                val beacon = String(packet.data, 0, packet.length, Charsets.US_ASCII).trimEnd('\r', '\n')
-                val from: InetAddress = packet.address
-                val m = BEACON.matchEntire(beacon) ?: continue
-                val port = m.groupValues[1].toInt()
-                if (port !in 1..65535) continue
+                val tp = testPeer
+                val from: InetAddress; val port: Int
+                if (tp != null) {
+                    if (tried && nowMs() - lastTry < RETRY_MS) { Thread.sleep(200); continue }
+                    from = try { InetAddress.getByName(tp.first) } catch (_: Exception) { Thread.sleep(1000); continue }
+                    port = tp.second
+                } else {
+                    packet.length = 64
+                    try { udp.receive(packet) } catch (_: SocketTimeoutException) { continue }
+                    val beacon = String(packet.data, 0, packet.length, Charsets.US_ASCII).trimEnd('\r', '\n')
+                    from = packet.address
+                    val m = BEACON.matchEntire(beacon) ?: continue
+                    port = m.groupValues[1].toInt()
+                    if (port !in 1..65535) continue
+                }
                 if (tried && nowMs() - lastTry < RETRY_MS) continue   // slow down after a failure or drop
                 tried = true; lastTry = nowMs()
                 val sock = Socket()

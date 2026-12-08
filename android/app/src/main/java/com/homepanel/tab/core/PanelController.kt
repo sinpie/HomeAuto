@@ -77,6 +77,7 @@ class SkyNow(val t: Long, val demo: Boolean, val lat: Double, val lon: Double, v
 interface PanelHost {
     fun setBrightness(percent: Int)       // window brightness; 100 also wakes the screen (visitor call)
     fun bridgeOut(line: String)           // to the USB-bridge equivalent (debug port client), e.g. "CMD|E|call"
+    fun ringtone(on: Boolean)             // visitor-call chime; called every tick, acts on a change
 }
 
 class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val weatherSvc: Weather, val sky: SkyCache,
@@ -88,6 +89,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         const val GHOST_RADIUS = 40f    // design px
         const val REPLY_TIMEOUT_MS = 6000L; const val NOTICE_MS = 4000L; const val RING_SHOW_MS = 60000L
         const val VIDEO_RING_SHOW_MS = 180000L   // a lobby call: LANcap ends it (DOOR|end); LANcap's own limit is 180 s
+        const val AUTO_HANGUP_MS = 10000L        // after RES|OPEN|SENT (the real wallpad hangs up about 2.5 s after opening)
+        const val OPEN_GAP_MS = 3000L            // LANcap takes one OPEN per 3 s (else RES|OPEN|DENY|toosoon)
+        const val ANSWER_WAIT_MS = 10000L        // no RES for ANSWER or OPEN within this: give up
+        const val LINK_LOST_MS = 6000L           // LANcap holds the call 5 s for a reconnect
         const val CAPTURE_WAIT_MS = 20000L       // after the popup is closed the video runs on only for the photo
         const val DEMO_HOME_FLOOR = 12
         const val SNAPSHOT_FRESH_MS = 30000L
@@ -228,7 +233,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         stopCallVideo()
         val e = CallEntry(false, System.currentTimeMillis(), door, station)
         if (demo) demoCalls.add(0, e) else calls.add(e)
-        ringEntry = e; ringStation = station; ringVideo = false; ringPhoto = false
+        ringEntry = e; ringStation = station; ringVideo = false; ringPhoto = false; ringSilenced = false
         rings.add(0, Ring(door, nowMs()))
         while (rings.size > 8) rings.removeAt(rings.size - 1)
         ++totalRings
@@ -240,6 +245,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     }
     fun dismissRing() {
         activeRing = -1; ringStation = ""; ringEntry = null
+        talk = Talk.NONE; hangupAt = 0L; openPending = false; talkError = ""
         lastTouchAt = nowMs(); if (!dimmed) host.setBrightness(brightness); dirty = true
         if (video.capture != null || videoEntry == null) stopCallVideo()   // else it runs on until the first picture (the photo)
     }
@@ -280,6 +286,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             "talk", "open" -> {
                 val mine = if (ringStation == st) ringEntry else calls.entries.firstOrNull { !it.car && it.station == st && System.currentTimeMillis() - it.at < 600000 }
                 updateEntry(mine) { it.copy(outcome = if (f[1] == "open" || it.outcome == "open") "open" else "talk") }
+                if (by == "panel" && talk != Talk.NONE && ringStation == st) return   // our own answer or door, echoed
                 if (activeRing >= 0 && ringStation == st) {   // answered elsewhere: the call is that device's now
                     dismissRing()
                     notice(if (by == "wallpad") (if (f[1] == "open") "월패드에서 문을 열었습니다" else "월패드에서 호출을 받았습니다") else "다른 단말에서 호출을 받았습니다")
@@ -289,6 +296,102 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         }
         dirty = true
     }
+    // ---------- answering a lobby call on this panel (LANcap intercom relay, approved 2026-12-08) ----------
+    // ANSWER|<station> -> RES|ANSWER|OK: LANcap relays the call to this panel (voice on the video link). OPEN -> RES|OPEN|SENT:
+    // the lobby station's TCP took the open command (whether the door opened is not known). The panel hangs up by itself
+    // AUTO_HANGUP_MS after the last SENT (the user's rule: ending the call is the panel's job, not LANcap's).
+    enum class Talk { NONE, ANSWERING, TALKING }
+    var talk = Talk.NONE; private set
+    var ringing = false; private set          // the chime is on
+    private var ringSilenced = false          // answer pressed for the call on screen: no more chime for it
+    var talkError = ""; private set           // why the last answer or open failed, shown in the call popup
+    var hangupAt = 0L; private set            // nowMs() of the automatic HANGUP, 0 = none
+    var openPending = false; private set      // OPEN sent, no reply yet
+    private var answerSentAt = 0L
+    private var openSentAt = 0L
+    private var linkLostAt = 0L               // LANcap link down during the call
+    private var hangupShown = -1L             // countdown second on screen
+
+    /** Seconds left before the automatic hang up, -1 = none. */
+    fun hangupSecondsLeft(): Long = if (hangupAt == 0L) -1 else maxOf(0L, (hangupAt - nowMs() + 999) / 1000)
+    fun canOpenDoor() = talk == Talk.TALKING && !openPending && nowMs() - openSentAt >= OPEN_GAP_MS
+
+    fun answerCall() {
+        if (demo || talk != Talk.NONE || activeRing < 0) return
+        ringSilenced = true
+        val cmd = LancapLink.answerCommand(ringStation) ?: return
+        if (!lancap.send(cmd)) { talkError = "LANcap에 연결되지 않았습니다"; dirty = true; return }
+        talk = Talk.ANSWERING; answerSentAt = nowMs(); talkError = ""; linkLostAt = 0L
+        lastTouchAt = nowMs(); dirty = true
+    }
+    fun openDoor() {
+        if (!canOpenDoor()) return
+        if (!lancap.send(LancapLink.OPEN_COMMAND)) { talkError = "LANcap에 연결되지 않았습니다"; dirty = true; return }
+        openPending = true; openSentAt = nowMs(); talkError = ""; dirty = true
+    }
+    /** Ends this panel's call (if any) and closes the popup. */
+    fun hangUp() {
+        if (talk != Talk.NONE) lancap.send(LancapLink.HANGUP_COMMAND)
+        dismissRing()
+    }
+    private fun resLine(l: String) {
+        val f = l.split('|')
+        val why = f.getOrNull(3) ?: ""
+        when (f.getOrNull(1)) {
+            "ANSWER" -> {
+                if (talk == Talk.NONE) return
+                when (f.getOrNull(2)) {
+                    "OK" -> {
+                        if (talk == Talk.ANSWERING) updateEntry(ringEntry) { if (it.outcome == "open") it else it.copy(outcome = "talk") }
+                        talk = Talk.TALKING; talkError = ""; linkLostAt = 0L
+                    }
+                    "LOST" -> { endTalk(if (why == "wallpad") "월패드가 통화를 가져갔습니다" else "다른 단말이 통화를 가져갔습니다") }
+                    "FAIL" -> endTalk(answerFailText(why))
+                    else -> return
+                }
+            }
+            "OPEN" -> {
+                if (talk != Talk.TALKING) return
+                openPending = false
+                when (f.getOrNull(2)) {
+                    "SENT" -> {
+                        hangupAt = nowMs() + AUTO_HANGUP_MS; hangupShown = -1L
+                        updateEntry(ringEntry) { it.copy(outcome = "open") }
+                    }
+                    "DENY" -> talkError = if (why == "toosoon") "잠시 뒤 다시 누르세요" else "문을 열 수 없습니다 ($why)"
+                    else -> return
+                }
+            }
+            else -> return
+        }
+        dirty = true
+    }
+    private fun endTalk(error: String) { talk = Talk.NONE; hangupAt = 0L; openPending = false; talkError = error; dirty = true }
+    private fun answerFailText(why: String) = when (why) {
+        "off" -> "LANcap 통화 중계가 꺼져 있습니다"
+        "nocall", "gone" -> "호출이 이미 끝났습니다"
+        "busy", "sides", "kill" -> "다른 단말이 통화 중입니다"
+        "wallpad" -> "월패드가 통화를 받았습니다"
+        "timeout" -> "공동현관이 응답하지 않습니다"
+        else -> "통화를 받을 수 없습니다 ($why)"
+    }
+    private fun checkTalk() {
+        val now = nowMs()
+        if (talk == Talk.ANSWERING && now - answerSentAt > ANSWER_WAIT_MS) endTalk("LANcap 응답이 없습니다")
+        if (openPending && now - openSentAt > ANSWER_WAIT_MS) { openPending = false; talkError = "문 열기 응답이 없습니다"; dirty = true }
+        if (talk != Talk.NONE) {
+            // LANcap keeps the call when the link comes back within 5 s (and repeats RES|ANSWER|OK); after that it is gone
+            if (lancapStatus.connected) linkLostAt = 0L
+            else if (linkLostAt == 0L) linkLostAt = now
+            else if (now - linkLostAt > LINK_LOST_MS) endTalk("LANcap 연결이 끊겨 통화가 끝났습니다")
+        }
+        if (hangupAt != 0L) {
+            if (now - hangupAt >= 0) { hangUp(); notice("문을 연 뒤 통화를 끊었습니다"); return }
+            val left = hangupSecondsLeft()
+            if (left != hangupShown) { hangupShown = left; dirty = true }
+        }
+    }
+
     private fun carLine(l: String) {
         val m = CAR_LINE.matchEntire(l) ?: return
         calls.add(CallEntry(true, System.currentTimeMillis(), time = m.groupValues[2], plate = m.groupValues[3], kind = m.groupValues[1]))
@@ -731,6 +834,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             l == "OFFICEERR" -> { office.pending = false; office.failedAt = nowMs() }
             l.length == 6 && l.startsWith("RING|") && l[5] in '0'..'2' -> { addRing(l[5] - '0'); return }
             l.startsWith("DOOR|") -> { doorLine(l); return }
+            fromLancap && l.startsWith("RES|") -> { resLine(l); return }
             l.startsWith("CAR|") -> { carLine(l); return }
             else -> return
         }
@@ -766,8 +870,11 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         }
         val ageMin = if (elev.snapshot) (nowMs() - elev.changedAt) / 60000 else 0
         if (elevStale() != staleShown || ageMin != ageShown) { staleShown = elevStale(); ageShown = ageMin; dirty = true }
-        if (activeRing >= 0 && nowMs() - activeRingAt > (if (ringStation.isNotEmpty()) VIDEO_RING_SHOW_MS else RING_SHOW_MS)) dismissRing()
+        if (activeRing >= 0 && nowMs() - activeRingAt > (if (ringStation.isNotEmpty()) VIDEO_RING_SHOW_MS else RING_SHOW_MS)) hangUp()
         checkCallVideo()
+        checkTalk()
+        ringing = activeRing >= 0 && !ringSilenced   // rings until answer / open pressed, closed or ended
+        host.ringtone(ringing)
         if (noticeAt != 0L && now - noticeAt > 3000) { noticeAt = 0; dirty = true }
         if ((bridge || lancapLive) && !online()) { bridge = false; lancapLive = false; clearLiveState(); dirty = true }
         else {
@@ -901,7 +1008,12 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 out += "DEV|done"
             }
             line == "ASSETS" -> out += "ASSETS|ok"
-            line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|lancap_rssi|$lancapRssi|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches|ring_station|${ringStation.ifEmpty { "-" }}|video|${video.state}|frames|${video.frames}|photo|$ringPhoto|calls|${callEntries().size}"
+            line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|lancap_rssi|$lancapRssi|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches|ring_station|${ringStation.ifEmpty { "-" }}|video|${video.state}|frames|${video.frames}|photo|$ringPhoto|calls|${callEntries().size}|ringtone|$ringing|talk|$talk|hangup_s|${hangupSecondsLeft()}|talk_error|${talkError.ifEmpty { "-" }}"
+            line.startsWith("LANCAPHOST|") -> {   // test only: LANcap at host:port (a fake one over adb reverse), empty = beacons
+                val v = line.substring(11).trim().split(':')
+                lancap.testPeer = if (v.size == 2 && v[1].toIntOrNull() in 1..65535) v[0] to v[1].toInt() else null
+                out += "LANCAPHOST|${lancap.testPeer?.let { "${it.first}:${it.second}" } ?: "beacon"}"
+            }
             line.startsWith("VIDEOHOST|") -> { videoHost = line.substring(10).trim(); out += "VIDEOHOST|${videoHost.ifEmpty { "lancap" }}" }
             line == "CALLS" -> {
                 for (e in callEntries().take(8)) out += "CALLS|" + CallFormat.line(e).replace('\t', '|')

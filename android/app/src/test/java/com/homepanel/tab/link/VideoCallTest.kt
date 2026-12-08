@@ -17,12 +17,12 @@ class VideoCallTest {
     private val np = fromHex("1112131415161718")!!
     private val kenc = hmac(key, "venc|".toByteArray() + nl + np)
     private val kmac = hmac(key, "vmac|".toByteArray() + nl + np)
-    // seq 1, plaintext "S8003" + 40 x "x" (two keystream blocks), made with the algorithm of fake_viewer.py
-    private val body = fromHex("0000000151cb8c13fbc5086fdcf14b5773d8e828339ce88330335f886cf01da5cfa8eaaa77c48c9127936d62c3a0cbd3d242aec6adba6cbccbc5192ff803b33a20")!!
+    // seq 1, plaintext "S9003" + 40 x "x" (two keystream blocks), made with the algorithm of fake_viewer.py
+    private val body = fromHex("0000000151ca8c13fbc5086fdcf14b5773d8e828339ce88330335f886cf01da5cfa8eaaa77c48c9127936d62c3a0cbd3d252be89fe02f1d97400ca4c6e9211e462")!!
 
     @Test fun recordOpensLikeTheReferenceViewer() {
         val pt = VideoLink.openRecord(body, 1, kenc, kmac)
-        assertArrayEquals(("S8003" + "x".repeat(40)).toByteArray(), pt)
+        assertArrayEquals(("S9003" + "x".repeat(40)).toByteArray(), pt)
     }
     @Test fun voiceRecordUpIsSealedLikeTheReferenceViewer() {
         // seq 3, plaintext "A" + bytes 0..39 (two keystream blocks), made with fake_viewer.py's send_up algorithm
@@ -58,11 +58,20 @@ class VideoCallTest {
         assertTrue("red $r $g $b", r > 240 && g < 10 && b < 10)
     }
     @Test fun lancapAcceptsDoorAndCarLines() {
-        assertTrue(LancapLink.lancapEvent("DOOR|ring|8003"))
+        assertTrue(LancapLink.lancapEvent("DOOR|ring|9003"))
         assertTrue(LancapLink.lancapEvent("CAR|in|18:32|1234"))
+        assertTrue(LancapLink.lancapEvent("RES|ANSWER|FAIL|off"))
+        assertTrue(LancapLink.lancapEvent("RES|OPEN|SENT"))
+        assertTrue(!LancapLink.lancapEvent("RES|OTHER|x"))
+    }
+    @Test fun intercomCommands() {
+        assertEquals("ANSWER|9003", LancapLink.answerCommand("9003"))
+        assertNull(LancapLink.answerCommand(""))
+        assertNull(LancapLink.answerCommand("9003|OPEN"))   // no second field smuggled into the line
+        assertEquals("OPEN", LancapLink.OPEN_COMMAND); assertEquals("HANGUP", LancapLink.HANGUP_COMMAND)
     }
     @Test fun callHistoryLinesRoundTrip() {
-        val v = CallEntry(false, 1765100000000, 1, "8003", "talk", "v1765100000000.jpg")
+        val v = CallEntry(false, 1765100000000, 1, "9003", "talk", "v1765100000000.jpg")
         val c = CallEntry(true, 1765100100000, time = "18:32", plate = "1234", kind = "in")
         assertEquals(v, CallFormat.parse(CallFormat.line(v)))
         assertEquals(c, CallFormat.parse(CallFormat.line(c)))
