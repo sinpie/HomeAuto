@@ -1,0 +1,22 @@
+[Unit]
+Description=LANcap relay: the wallpad's traffic through the broker instead of the kernel bridge (WALLPAD_PROXY.md)
+After=lancap-bridge.service
+Requires=lancap-bridge.service
+# Three failures within a minute: it stays stopped and the kernel bridge carries the traffic (ExecStopPost).
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecCondition=/usr/local/sbin/lancap-relay-run check
+ExecStart=/usr/local/sbin/lancap-relay-run
+# Whatever ended it (crash, kill, watchdog, stop): the kernel bridge takes over again at once.
+ExecStopPost=/usr/local/sbin/lancap-bridge attach
+Restart=always
+RestartSec=1
+WatchdogSec=3
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target

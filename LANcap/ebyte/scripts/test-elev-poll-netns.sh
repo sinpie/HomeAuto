@@ -61,11 +61,11 @@ while True:
         c.sendall(bytes.fromhex("000000000a1212020003000001") + bytes([12, 0]))
     c.close()
 EOF
-# fake wallpad: one status request from a normal socket (source port 50001), like the real wallpad's screen poll
+# fake wallpad: one status request from a normal socket (a source port 50000-50999, new each time like the real wallpad), like the real wallpad's screen poll
 cat > "$T/wallpad.py" <<'EOF'
 import socket
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("10.99.0.2", 50001)); s.connect(("10.99.0.1", 7020))
+s.bind(("10.99.0.2", __import__("random").randrange(50000, 51000))); s.connect(("10.99.0.1", 7020))
 import sys
 req = sys.argv[1] if len(sys.argv) > 1 else "2f01e005120a120101000000ff"
 s.sendall(bytes.fromhex(req))
@@ -74,6 +74,16 @@ EOF
 
 echo "== bridge with poll filter"
 ip netns exec lc_box sh "$SBIN/lancap-bridge" start
+# LANCAP_TEST_RELAY=1: the same test with lancap-relay forwarding instead of the kernel bridge (WALLPAD_PROXY.md)
+if [ "${LANCAP_TEST_RELAY:-0}" = 1 ]; then
+	# broker links on (as on the board): lancap-events reads the relay's state file from the same config
+	printf 'WIRE_RELAY=1\nRELAY_STATE=%s\n' "$T/relay.state" >> "${LANCAP_CONF:-$T/lancap.conf}"
+	# veth leaves TCP/UDP checksums to the NIC; a packet socket would forward them unfinished (real NICs finish them)
+	ip netns exec lc_srv ethtool -K srv0 tx off >/dev/null; ip netns exec lc_wp ethtool -K wp0 tx off >/dev/null
+	ip netns exec lc_box env LANCAP_CONF="${LANCAP_CONF:-$T/lancap.conf}" LANCAP_RELAY_BIN="$HERE/work/relay-build/lancap-relay-host" sh "$SBIN/lancap-relay-run" >"$T/relay.log" 2>&1 & PIDS+=($!)
+	for i in $(seq 50); do grep -q forwarding "$T/relay.log" && break; sleep 0.1; done
+	grep -q forwarding "$T/relay.log" && echo "(lancap-relay forwards instead of the bridge)" || { echo "FAIL lancap-relay did not start: $(cat "$T/relay.log")"; RC=1; }
+fi
 [ -e /run/lancap-poll-filter ] && pass "bridge installed the reply filter" || { fail "no reply filter (kernel without tc clsact/u32?)"; exit 1; }
 ip netns exec lc_box tc filter show dev lan0 egress
 

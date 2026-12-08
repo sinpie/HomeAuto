@@ -135,6 +135,8 @@
 #   new link gets RES|ANSWER|OK again (a call still being taken over is cancelled at once). The panel's voice continues
 #   the wallpad's RTP sequence numbers and 8 kHz timestamps (wallpad packets dropped meanwhile look like loss).
 #                  RES|OPEN|SENT                    the caller's TCP acknowledged OPEN (whether the door opened is NOT known)
+#   Ending a call some time after OPEN is the panel's job (it sends HANGUP; user 2026-12-08): LANcap ends a call only
+#   when the panel hangs up or goes away, the caller ends it, or the kill switch/port roles stop the relay.
 #                  RES|OPEN|DENY|<reason>            nocall station toosoon notlearned format notseen
 #   To the OTHER panels: DOOR|talk|<station>|panel (and DOOR|open|<station>|panel); DOOR|end|<station> to all at the end.
 #   Video link: the other panels' viewers get E (answered on another panel); the answering panel's viewers (same address
@@ -259,6 +261,7 @@ my %car_seen;      # car alerts already passed on => when (a TCP retransmission 
 my %door_idx;      # caller station => RING index for the panels (0 home door, 1 lobby 1F, 2 parking-level door)
 for (split /,/, $cfg{INTERCOM_DOORS} // '') { $door_idx{$1} = $2 if /^(\w{1,16}):([0-2])$/ }
 my $door_max = cfg_int('INTERCOM_MAX', 180, 30);    # a call with no signalling for this long is over
+my %ip_id;   # packed IPv4 source => last IP identification seen from it or sent as it (the call's two devices; cleared per call)
 my $video_on = ($cfg{VIDEO} // '1') ne '0';
 my $video_port = cfg_int('VIDEO_PORT', 8893, 1);
 my ($vls, $v_ka) = (undef, NEVER);   # video listening socket, last keepalive
@@ -291,7 +294,7 @@ sub quit {
 	my ($rc) = @_;
 	POSIX::_exit($rc) if $quitting++;
 	kill 'TERM', grep { $_ } @kids, $vpid, $wcap_pid;
-	system("tc filter del dev $_ ingress prio 10 2>/dev/null") for grep { defined } ($cfg{WAN_IF}, $cfg{LAN_IF});
+	for my $if (grep { defined } ($cfg{WAN_IF}, $cfg{LAN_IF})) { system("tc filter del dev $if $_ prio 10 2>/dev/null") for qw(ingress egress) }
 	POSIX::_exit($rc);
 }
 $SIG{__DIE__} = sub { return if $^S; print STDERR $_[0]; quit(1) };   # not inside an eval: leave as above
@@ -557,6 +560,20 @@ my ($cur_smac, $cur_dmac) = ('', '');   # Ethernet addresses of the frame being 
 # Learned from the wallpad's own status requests (nothing is guessed): addresses, next-hop MAC and the request bytes.
 my ($wp_ip, $wp_mac, $srv_ip, $hop_mac, $status_req);
 my ($last_wp_conn, $got_status) = (NEVER, 0);
+# Broker links (WALLPAD_PROXY.md §4.7): while lancap-relay ends the wallpad's TCP connections itself (its state file
+# exists), the wallpad's elevator status requests are answered by the relay from the newest server reply. Then the
+# replies seen on the wallpad port may be such copies, so status replies are read ONLY where the server's frames arrive
+# (the apartment port), and the poll keeps that reply fresh while the wallpad's elevator screen is open.
+my $links_file = $cfg{RELAY_STATE} // '/run/lancap-relay.state';
+my $links_maybe = ($cfg{WIRE_RELAY} // '0') eq '1' && ($cfg{BROKER_LINKS} // '1') eq '1';
+my ($links_v, $links_t) = (0, NEVER);
+sub links_on {   # checked at most once a second
+	return 0 unless $links_maybe;
+	($links_v, $links_t) = (-e $links_file ? 1 : 0, time) if time != $links_t;
+	return $links_v;
+}
+my $wp_view = NEVER;   # the wallpad's last elevator status request (its elevator screen is open)
+sub wp_viewing { links_on() && time - $wp_view < 30 }
 my $last_odd;   # last status reply logged as "not a plain floor number"
 sub ip_ok {
 	my @o = split /\./, $_[0];
@@ -727,8 +744,10 @@ my $poll_next = 0;
 my $poll_fast = cfg_int('ELEV_POLL_FAST', 1, 1);
 my $poll_hold = cfg_int('ELEV_POLL_HOLD', 60, 1);
 my ($last_key, $last_change) = ('', NEVER);
+my $poll_view = cfg_int('ELEV_POLL_VIEW', 9, 2);
 sub poll_interval {
 	my $i = $poll_sec;
+	$i = $poll_view if $poll_view < $i && wp_viewing();   # the wallpad's screen is open: its answers come from this poll
 	$i = $poll_fast if $poll_fast < $i && time - $last_change < $poll_hold;
 	return $i;
 }
@@ -850,6 +869,7 @@ sub learn_update {   # the wallpad sent a status request: refresh the learned se
 	save_learned() if $poll_on;
 }
 
+my $lan_reply = 0;   # payload() was called for a frame of the wallpad port capture
 sub payload {
 	my ($src, $sport, $dst, $dport, $p) = @_;
 	my @b = unpack('C*', $p);
@@ -882,10 +902,15 @@ sub payload {
 		} elsif ($k == 0xff) {
 			# The poll replays exactly this request (its first 12 bytes are not understood: maybe the apartment id).
 			learn_update($src, $cur_smac, $dst, $cur_dmac, $p);
-			$poll_next = time + poll_interval() if $poll_next < time + poll_interval();
+			$wp_view = time;
+			# Without broker links the wallpad's own request refreshed the value: the poll waits. With them it may have been
+			# answered from the relay's copy: the poll keeps to its interval (ELEV_POLL_VIEW while the screen is open).
+			$poll_next = time + poll_interval() if !links_on() && $poll_next < time + poll_interval();
+			$poll_next = time + poll_interval() if links_on() && $poll_next > time + poll_interval();
 		} else {
 			logmsg("unknown request: $hex");
 		}
+	} elsif ($sport == $port && $lan_reply && links_on()) {   # on the wallpad port: maybe the relay's copy (see links_on)
 	} elsif ($sport == $port && @b == 15 && $b[9] == 0x03) {   # status reply (ours or the wallpad's: both are free data)
 		$got_status = 1;
 		my ($floor, $s) = ($b[13], $b[14]);
@@ -935,7 +960,7 @@ sub parse_ip {   # IPv4/TCP packet bytes -> hash, or undef
 	return if $doff < 20 || $tot < $ihl + $doff;
 	return { sa => join('.', unpack('C4', substr($pk, 12, 4))), da => join('.', unpack('C4', substr($pk, 16, 4))),
 		sp => $sp, dp => $dp, seq => $sq, ack => $ak, fl => $fl, win => $win, o => substr($pk, $ihl + 20, $doff - 20),
-		ttl => ord(substr($pk, 8, 1)), p => substr($pk, $ihl + $doff, $tot - $ihl - $doff) };
+		ttl => ord(substr($pk, 8, 1)), id => unpack('n', substr($pk, 4, 2)), p => substr($pk, $ihl + $doff, $tot - $ihl - $doff) };
 }
 sub make_stream { { buf => '', hdr => undef, hex => '', done => 0, at => 0, cb => $_[0] } }
 sub stream_flush {
@@ -992,7 +1017,7 @@ sub on_wallpad_pkt {   # wallpad port capture: frames with an Ethernet header
 	@$t{qw(dmac smac)} = ($cur_dmac, $cur_smac);
 	return h323_seg($t, 'lan') if $t->{sp} == $h323_port || $t->{dp} == $h323_port;
 	return car_seg($t) if $t->{dp} == $car_port;
-	payload($t->{sa}, $t->{sp}, $t->{da}, $t->{dp}, $t->{p}) if length $t->{p};
+	if (length $t->{p}) { $lan_reply = 1; payload($t->{sa}, $t->{sp}, $t->{da}, $t->{dp}, $t->{p}); $lan_reply = 0 }
 }
 sub on_apt_h323_pkt {   # relay only: a signalling frame that ARRIVED on the apartment port (the caller's side)
 	my ($pk) = @_;
@@ -1538,9 +1563,9 @@ sub poll_tick {
 		poll_start('call', $d);   # the waiters stay until the answer
 		return;
 	}
-	return if time < $poll_next || -e '/run/lancap-poll-off' || !%conns;
+	return if time < $poll_next || -e '/run/lancap-poll-off' || (!%conns && !wp_viewing());   # nobody looks: no query
 	return unless defined $status_req && defined $wp_ip && $wp_mac =~ /:/ && $hop_mac =~ /:/;   # nothing learned yet
-	return if time - $last_wp_conn < 5;   # the wallpad's own connection may be open
+	return if time - $last_wp_conn < 5 && !links_on();   # the wallpad's own connection may be open
 	unless (sides_ready()) {
 		logmsg('poll: waiting until the port roles are confirmed, nothing is sent') unless $sides_warned++;
 		return;
@@ -1553,11 +1578,17 @@ sub poll_tick {
 	$filter_warned = 0;
 	poll_start('status');
 }
-sub on_poll_pkt {   # apartment port capture: only the server's answers to our source ports
+sub on_poll_pkt {   # apartment port capture: the server's answers to our source ports (and to the wallpad: broker links)
 	my ($pk) = @_;
-	return if $c_state eq 'idle' || length($pk) < 54 || substr($pk, 12, 2) ne "\x08\x00";
+	return if length($pk) < 54 || substr($pk, 12, 2) ne "\x08\x00";
 	my $t = parse_ip(substr($pk, 14)) or return;
-	return unless $t->{sa} eq $srv_ip && $t->{da} eq $wp_ip && $t->{sp} == $port && $t->{dp} == $c_port;
+	return unless defined $wp_ip && $t->{da} eq $wp_ip && $t->{sp} == $port;
+	if ($t->{dp} < $pbase || $t->{dp} >= $pbase + 64) {   # a reply to the wallpad's own request, where it arrives
+		payload($t->{sa}, $t->{sp}, $t->{da}, $t->{dp}, $t->{p}) if length $t->{p} && links_on();
+		return;
+	}
+	return if $c_state eq 'idle';
+	return unless $t->{sa} eq $srv_ip && $t->{dp} == $c_port;
 	my $fl = $t->{fl};
 	if ($fl & 4) { $c_state = 'idle'; return poll_fail('RST from the server') }   # no RST back to a RST
 	if ($c_state eq 'syn') {
@@ -1611,6 +1642,7 @@ sub ts_opt {   # TCP timestamps option -> (tsval, tsecr), or ()
 }
 sub relay_track {   # every signalling segment: both sides' sequence numbers, addresses, and the wallpad's unacknowledged bytes
 	my ($t, $to_wp, $ck) = @_;
+	$ip_id{pack('C4', split /\./, $t->{sa})} = $t->{id} if $rl && defined $t->{id};   # what the relay sends as this device goes on from here
 	my $hc = $h323_tcp{$ck};
 	unless ($hc) {
 		if (keys(%h323_tcp) >= 8) {   # bounded: forget the oldest connection that is not the call now
@@ -1671,17 +1703,27 @@ sub tpl_fill {   # template of an old call -> this call; undef when the referenc
 	my ($tpl, $oref, $nref, $flip) = @_;   # $flip: the template is the caller's (call reference flag the other way)
 	my $L = length $oref;
 	return undef unless $L == length($nref) && $L >= 4 && length($tpl) >= 4;
-	my @cl;   # runs of bytes that differ (gaps of up to 4 equal bytes inside a run), widened to at least 8 bytes
+	my @cl;   # runs of bytes that differ
 	for my $i (grep { substr($oref, $_, 1) ne substr($nref, $_, 1) } 0 .. $L - 1) {
-		if (@cl && $i - $cl[-1][1] <= 5) { $cl[-1][1] = $i + 1 } else { push @cl, [$i, $i + 1] }
+		if (@cl && $i == $cl[-1][1]) { $cl[-1][1] = $i + 1 } else { push @cl, [$i, $i + 1] }
 	}
-	for (@cl) { while ($_->[1] - $_->[0] < 8 && ($_->[0] > 0 || $_->[1] < $L)) { $_->[0]-- if $_->[0] > 0; $_->[1]++ if $_->[1] < $L } }
-	my @m;   # widened runs that overlap are merged (a replacement must not hide the next one's bytes)
-	for (@cl) { if (@m && $_->[0] <= $m[-1][1]) { $m[-1][1] = $_->[1] if $_->[1] > $m[-1][1] } else { push @m, [@$_] } }
-	my $out = $tpl;
-	for (@m) {
-		my ($os, $ns) = (substr($oref, $_->[0], $_->[1] - $_->[0]), substr($nref, $_->[0], $_->[1] - $_->[0]));
-		for (my $p = index($out, $os); $p >= 0; $p = index($out, $os, $p + length $ns)) { substr($out, $p, length $os) = $ns }
+	# Each run is looked for in the template through a window of at least 8 bytes (a shorter string could match by
+	# chance). The window slides over the run: the bytes around a field differ from message to message (real call
+	# 2026-12-08: the call identifier follows other bytes in CONNECT than in INFORMATION), so the first position whose
+	# bytes the template holds is taken, the centred one first. A field the template does not hold is left alone.
+	# Windows are applied in order to the reference as already changed ($cur), so overlapping windows stay consistent.
+	my ($out, $cur) = ($tpl, $oref);
+	for (@cl) {
+		my ($a, $b) = @$_;
+		my $n = $b - $a >= 8 ? $b - $a : $L < 8 ? $L : 8;
+		my $c = $a - int(($n - ($b - $a)) / 2);
+		my ($lo, $hi) = ($b - $n < 0 ? 0 : $b - $n, $a + $n > $L ? $L - $n : $a);
+		$c = $lo if $c < $lo; $c = $hi if $c > $hi;
+		my ($s) = grep { index($out, substr($cur, $_, $n)) >= 0 } sort { abs($a - $c) <=> abs($b - $c) || $a <=> $b } $lo .. $hi;
+		next unless defined $s;
+		my ($os, $ns) = (substr($cur, $s, $n), substr($nref, $s, $n));
+		for (my $p = index($out, $os); $p >= 0; $p = index($out, $os, $p + $n)) { substr($out, $p, $n) = $ns }
+		substr($cur, $s, $n) = $ns;
 	}
 	my $crl = ord(substr($nref, 1, 1)) & 0x0f;   # Q.931 header: 08, call reference length, call reference
 	if ($crl && $crl == (ord(substr($tpl, 1, 1)) & 0x0f) && length($out) > 2 + $crl) {
@@ -1749,6 +1791,7 @@ sub wire_send {
 	my $s = $wire_sock{$if} //= do {
 		my $ix = do { open(my $h, '<', "/sys/class/net/$if/ifindex") or return 0; my $v = <$h>; chomp $v; $v + 0 };
 		socket(my $k, 17, 3, 0) or do { logmsg("relay: raw socket: $!"); return 0 };
+		setsockopt($k, 263, 20, pack('i', 1)) or do { logmsg("relay: PACKET_QDISC_BYPASS: $!"); return 0 };   # past the call's own egress filters
 		[$k, $ix];
 	};
 	$f .= "\0" x (60 - length $f) if length $f < 60;
@@ -1758,7 +1801,9 @@ sub wire_send {
 }
 sub ip_frame {   # Ethernet + IPv4 around an L4 segment (TCP 6 / UDP 17), addresses as the real device's frames carry them
 	my ($smac, $dmac, $sip, $dip, $proto, $l4, $ttl) = @_;
-	my $ip = pack('CCnnnCCn', 0x45, 0, 20 + length $l4, int(rand 65536), 0x4000, $ttl || 64, $proto, 0) . $sip . $dip;
+	# As the real devices (call 2026-12-08): DF on TCP, not on RTP; the identification goes on from the sender's last frame.
+	my $id = $ip_id{$sip} = defined $ip_id{$sip} ? ($ip_id{$sip} + 1) & 0xffff : int(rand 65536);
+	my $ip = pack('CCnnnCCn', 0x45, 0, 20 + length $l4, $id, $proto == 6 ? 0x4000 : 0, $ttl || 64, $proto, 0) . $sip . $dip;
 	substr($ip, 10, 2) = pack('n', inet_csum($ip));
 	return join('', map { my $m = $_; $m =~ s/://g; pack('H*', $m) } ($dmac, $smac)) . pack('n', 0x0800) . $ip . $l4;
 }
@@ -1808,10 +1853,13 @@ sub relay_from_caller {   # a segment from the caller after the takeover: acknow
 # caller -> wallpad, wallpad port: wallpad -> caller). The captures still see them (they read before tc); LANcap's own
 # frames go out on the other side and are not affected. Priority 10 belongs to the relay alone.
 sub relay_filters {
+	# The caller <-> wallpad frames of this call are dropped where they LEAVE the board (egress of the other port): that
+	# holds for the kernel bridge and for lancap-relay alike (a packet socket reads a frame before ingress tc, so an
+	# ingress filter would not stop the relay). LANcap's own frames skip these filters (wire_send: PACKET_QDISC_BYPASS).
 	my ($on) = @_;
-	my @f = ([$cfg{WAN_IF}, $rl->{cip}, $rl->{wip}], [$cfg{LAN_IF}, $rl->{wip}, $rl->{cip}]);
+	my @f = ([$cfg{LAN_IF}, $rl->{cip}, $rl->{wip}], [$cfg{WAN_IF}, $rl->{wip}, $rl->{cip}]);
 	unless ($on) {
-		system("tc filter del dev $_->[0] ingress prio 10 2>/dev/null") for @f;
+		for my $x (@f) { system("tc filter del dev $x->[0] $_ prio 10 2>/dev/null") for qw(ingress egress) }
 		$rl->{filters} = 0;
 		return 1;
 	}
@@ -1819,16 +1867,16 @@ sub relay_filters {
 	for (@f) {
 		my ($if, $s, $d) = @$_;
 		system("tc qdisc add dev $if clsact 2>/dev/null");   # "exists" is fine
-		system('tc', 'filter', 'add', 'dev', $if, 'ingress', 'protocol', 'ip', 'prio', '10', 'u32', 'match', 'ip', 'src', "$s/32",
+		system('tc', 'filter', 'add', 'dev', $if, 'egress', 'protocol', 'ip', 'prio', '10', 'u32', 'match', 'ip', 'src', "$s/32",
 			'match', 'ip', 'dst', "$d/32", 'action', 'drop') == 0 or return 0;
 		# The wallpad's packets captured up to now may have reached the caller: its RTP stream is continued after them
 		# (counting one too many leaves a gap in the sequence numbers, which a receiver takes as a lost packet; one too
 		# few would repeat a number).
-		$rl->{fwall} = Time::HiRes::time() if $if eq $cfg{LAN_IF};
+		$rl->{fwall} = Time::HiRes::time() if $if eq $cfg{WAN_IF};
 	}
 	for (@f) {   # check that both are really there
 		my ($if, $s, $d) = @$_;
-		my $o = `tc filter show dev $if ingress 2>/dev/null`;
+		my $o = `tc filter show dev $if egress 2>/dev/null`;
 		my ($hs, $hd) = map { sprintf '%02x%02x%02x%02x', split /\./ } ($s, $d);
 		return 0 unless $o =~ /\Q$hs\E\/ffffffff at 12/ && $o =~ /\Q$hd\E\/ffffffff at 16/ && $o =~ /drop/;
 	}
@@ -1941,7 +1989,11 @@ sub relay_open {   # OPEN from panel $c
 	my $ck = $rl->{ck};
 	logmsg("relay: OPEN from $c->{peer} sent to the caller");
 	# "SENT" when the caller's TCP acknowledged it: whether the door really opened is not reported by anything seen so far
-	to_caller(tpkt($msg), 0, sub { $stat{relay_opens}++; relay_res($c, 'RES|OPEN|SENT') if live($c); door_state($ck, 'open', 'panel', $c) });
+	to_caller(tpkt($msg), 0, sub {
+		$stat{relay_opens}++;
+		relay_res($c, 'RES|OPEN|SENT') if live($c);
+		door_state($ck, 'open', 'panel', $c);
+	});
 }
 sub relay_hangup {   # the panel hangs up (or went away): RELEASE COMPLETE + FIN to the caller, then the call is over
 	my ($why) = @_;
@@ -1971,6 +2023,7 @@ sub relay_cleanup {
 	logmsg("relay: call finished ($stat{relay_frames} frames sent by the relay since start)") if $rl->{state} ne 'watch';
 	wcap_stop();
 	delete $h323_tcp{$rl->{ck}};
+	%ip_id = ();
 	$rl = undef;
 }
 sub relay_tick {
@@ -2056,6 +2109,7 @@ sub wcap_read {
 		next unless ($b0 >> 6) == 2 && ($b1 & 0x7f) == 4;
 		$rl->{rtpw} = { sp => $sp, dp => $dp, seq => $sq, ts => $ts, ssrc => $ssrc, at => now(),
 			smac => mac_str(substr($fr, 6, 6)), dmac => mac_str(substr($fr, 0, 6)), ttl => ord(substr($fr, 22, 1)) };
+		$ip_id{substr($fr, 26, 4)} = unpack('n', substr($fr, 18, 2));
 	}
 }
 sub relay_audio_in {   # caller -> the panel that has the call
@@ -2282,17 +2336,20 @@ load_learned() if $poll_on;
 load_settings();
 $wps = make_stream(\&on_wallpad_pkt);
 my ($pcap, $pps);
-if ($poll_on) {
-	my $pf = "tcp src port $port and dst portrange $pbase-" . ($pbase + 63);
+if ($poll_on || $links_maybe) {
+	# With broker links the replies to the wallpad are read here too (only while the links are on, see links_on).
+	my $pf = $links_maybe ? "tcp src port $port and (dst portrange $pbase-" . ($pbase + 63) . " or tcp[tcpflags] & tcp-push != 0)"
+		: "tcp src port $port and dst portrange $pbase-" . ($pbase + 63);
 	push @kids, open($pcap, '-|', 'tcpdump', '--immediate-mode', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{WAN_IF}, $pf) || die "lancap-events: tcpdump (poll): $!\n";
 	$pps = make_stream(\&on_poll_pkt);
-	logmsg("elevator poll ON: every ${poll_sec}s (${poll_fast}s for ${poll_hold}s after a change), source ports $pbase-" . ($pbase + 63) . ", replies read on $cfg{WAN_IF}");
+	logmsg("elevator poll " . ($poll_on ? 'ON' : 'off') . ": every ${poll_sec}s (${poll_fast}s for ${poll_hold}s after a change"
+		. ($links_maybe ? ", ${poll_view}s while the wallpad's elevator screen is open" : '') . "), source ports $pbase-" . ($pbase + 63) . ", replies read on $cfg{WAN_IF}");
 }
 logmsg("up to $panel_max panels; elevator calls " . ($call_on ? 'ON' : 'off'));
 store_set('call', 'idle');
 # Intercom relay: filters a crash may have left behind go first (priority 10 is the relay's alone); templates are learned
 # from every call even with the relay off.
-system("tc filter del dev $_ ingress prio 10 2>/dev/null") for $cfg{WAN_IF}, $cfg{LAN_IF};
+for my $if ($cfg{WAN_IF}, $cfg{LAN_IF}) { system("tc filter del dev $if $_ prio 10 2>/dev/null") for qw(ingress egress) }
 tpl_load();
 if ($relay_on) {
 	push @kids, open($icap, '-|', 'tcpdump', '--immediate-mode', '-l', '-n', '-xx', '-B', '256', '-Q', 'in', '-i', $cfg{WAN_IF}, "tcp port $h323_port")

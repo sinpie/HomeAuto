@@ -73,7 +73,7 @@ EOF
 cat > "$T/wallpad.py" <<'EOF'
 import socket
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("10.99.0.2", 50001)); s.connect(("10.99.0.1", 7020))
+s.bind(("10.99.0.2", __import__("random").randrange(50000, 51000))); s.connect(("10.99.0.1", 7020))
 s.sendall(bytes.fromhex("2f01e005120a120101000000ff")); s.recv(64); s.close()
 EOF
 # The wallpad's capture: replies to the poll ports must never arrive there.
@@ -98,6 +98,16 @@ arps() { for i in 11 12 13 14 15; do ip netns exec lc_srv ping -c1 -W1 10.99.0.$
 echo "== 1. wrong config, nothing learned: ARP requests from the apartment side swap the roles"
 conf lan0 wan0
 ip netns exec lc_box sh "$SBIN/lancap-bridge" start >/dev/null
+# LANCAP_TEST_RELAY=1: the same test with lancap-relay forwarding instead of the kernel bridge (WALLPAD_PROXY.md)
+if [ "${LANCAP_TEST_RELAY:-0}" = 1 ]; then
+	# broker links on (as on the board): lancap-events reads the relay's state file from the same config
+	printf 'WIRE_RELAY=1\nRELAY_STATE=%s\n' "$T/relay.state" >> "${LANCAP_CONF:-$T/lancap.conf}"
+	# veth leaves TCP/UDP checksums to the NIC; a packet socket would forward them unfinished (real NICs finish them)
+	ip netns exec lc_srv ethtool -K srv0 tx off >/dev/null; ip netns exec lc_wp ethtool -K wp0 tx off >/dev/null
+	ip netns exec lc_box env LANCAP_CONF="${LANCAP_CONF:-$T/lancap.conf}" LANCAP_RELAY_BIN="$HERE/work/relay-build/lancap-relay-host" sh "$SBIN/lancap-relay-run" >"$T/relay.log" 2>&1 & PIDS+=($!)
+	for i in $(seq 50); do grep -q forwarding "$T/relay.log" && break; sleep 0.1; done
+	grep -q forwarding "$T/relay.log" && echo "(lancap-relay forwards instead of the bridge)" || { echo "FAIL lancap-relay did not start: $(cat "$T/relay.log")"; RC=1; }
+fi
 filter_on wan0 && pass "bridge put the reply filter on wan0 (the config's wallpad port)" || fail "no filter on wan0"
 start_events "$T/ev1.log"
 ctl status | grep -q 'not confirmed yet' && pass "roles not confirmed at start" || { fail "status at start"; ctl status; }

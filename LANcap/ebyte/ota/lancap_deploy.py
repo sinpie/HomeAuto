@@ -28,6 +28,8 @@ OVERLAY = ROOT / "LANcap" / "ebyte" / "rootfs" / "overlay"
 PATTERNS = [("usr/local/sbin", "*", 0o755), ("etc/systemd/system", "lancap-*.service", 0o644),
             ("etc/lancap", "lancap.conf", 0o644)]
 TEXT_NOTE = "lancap-ota (a binary) and the kernel are not part of this: use lancap_ota.py update"
+# Built, not in git (scripts/build-relay.sh in WSL): copied when present.
+BUILT = [(ROOT / "LANcap" / "ebyte" / "work" / "relay-build" / "lancap-relay", "usr/local/sbin/lancap-relay", 0o755)]
 
 
 def local_files():
@@ -38,6 +40,11 @@ def local_files():
             if p.is_file():
                 data = p.read_bytes().replace(b"\r\n", b"\n")
                 out[f"{sub}/{p.name}"] = (data, mode)
+    for src, dst, mode in BUILT:
+        if src.is_file():
+            out[dst] = (src.read_bytes(), mode)
+        else:
+            print(f"note: {src} not built (scripts/build-relay.sh): /{dst} is not copied")
     return out
 
 

@@ -58,6 +58,16 @@ if [ "${1:-start}" = filter ]; then
 	exit 0
 fi
 
+# The relay (lancap-relay, WALLPAD_PROXY.md) stopped: the kernel bridge carries the traffic again (systemd ExecStopPost).
+if [ "${1:-start}" = attach ]; then
+	ip link show "$BR" >/dev/null 2>&1 || exec "$0" start
+	for i in "$WAN_IF" "$LAN_IF"; do
+		[ -e "/sys/class/net/$i/master" ] || ip link set "$i" master "$BR"
+	done
+	echo "lancap-bridge: $WAN_IF <-> $LAN_IF via $BR again (the relay is not running)"
+	exit 0
+fi
+
 if [ "${1:-start}" = stop ]; then
 	rm -f /run/lancap-poll-filter
 	tc qdisc del dev "$WAN_IF" clsact 2>/dev/null || true

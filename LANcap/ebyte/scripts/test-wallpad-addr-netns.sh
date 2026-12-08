@@ -72,7 +72,7 @@ cat > "$T/wallpad.py" <<'EOF'
 import socket, sys
 src = sys.argv[1] if len(sys.argv) > 1 else "10.99.0.2"
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind((src, 50001)); s.connect(("10.99.0.1", 7020))
+s.bind((src, __import__("random").randrange(50000, 51000))); s.connect(("10.99.0.1", 7020))
 s.sendall(bytes.fromhex("2f01e005120a120101000000ff")); s.recv(64); s.close()
 EOF
 # frames from an address: ARP flushed first so a who-has ... tell <addr> goes out, then a ping
@@ -94,6 +94,16 @@ status() { ip netns exec wa_box sh -c "printf status | socat - UNIX-CONNECT:$T/c
 	ip netns exec wa_box python3 -c "import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(b'status');print(s.recv(65536).decode())" "$T/ctl.sock"; }
 
 ip netns exec wa_box sh "$SBIN/lancap-bridge" start
+# LANCAP_TEST_RELAY=1: the same test with lancap-relay forwarding instead of the kernel bridge (WALLPAD_PROXY.md)
+if [ "${LANCAP_TEST_RELAY:-0}" = 1 ]; then
+	# broker links on (as on the board): lancap-events reads the relay's state file from the same config
+	printf 'WIRE_RELAY=1\nRELAY_STATE=%s\n' "$T/relay.state" >> "${LANCAP_CONF:-$T/lancap.conf}"
+	# veth leaves TCP/UDP checksums to the NIC; a packet socket would forward them unfinished (real NICs finish them)
+	ip netns exec wa_srv ethtool -K srv0 tx off >/dev/null; ip netns exec wa_wp ethtool -K wp0 tx off >/dev/null
+	ip netns exec wa_box env LANCAP_CONF="${LANCAP_CONF:-$T/lancap.conf}" LANCAP_RELAY_BIN="$HERE/work/relay-build/lancap-relay-host" sh "$SBIN/lancap-relay-run" >"$T/relay.log" 2>&1 & PIDS+=($!)
+	for i in $(seq 50); do grep -q forwarding "$T/relay.log" && break; sleep 0.1; done
+	grep -q forwarding "$T/relay.log" && echo "(lancap-relay forwards instead of the bridge)" || { echo "FAIL lancap-relay did not start: $(cat "$T/relay.log")"; RC=1; }
+fi
 [ -e /run/lancap-poll-filter ] || { fail "no reply filter (kernel without tc clsact/u32?)"; exit 1; }
 ip netns exec wa_srv python3 "$T/server.py" >"$T/server.log" 2>&1 & PIDS+=($!)
 BOX_MACS=$(for i in lan0 wan0 br0; do ip -n wa_box -br link show $i 2>/dev/null | awk '{print $3}'; done)

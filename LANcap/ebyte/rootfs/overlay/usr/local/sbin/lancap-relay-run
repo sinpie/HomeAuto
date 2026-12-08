@@ -1,0 +1,16 @@
+#!/bin/sh
+# Start lancap-relay on the two wired ports (WALLPAD_PROXY.md). The port roles do not matter to it (it forwards both
+# ways and finds the wallpad's port from the wallpad's MAC), only the two names. WIRE_RELAY=1 (lancap.conf / local.conf) turns it on; the systemd unit checks that first.
+set -eu
+. "${LANCAP_CONF:-/etc/lancap/lancap.conf}"
+[ -r "${LANCAP_LOCAL_CONF:-/var/lib/lancap/local.conf}" ] && . "${LANCAP_LOCAL_CONF:-/var/lib/lancap/local.conf}"
+if [ "${1:-}" = check ]; then [ "${WIRE_RELAY:-0}" = 1 ]; exit $?; fi
+# Broker links (BROKER_LINKS=1, default): the learned set says who the wallpad is; RELAY_STATE tells lancap-events.
+if [ "${BROKER_LINKS:-1}" = 1 ]; then
+	ports="${SPLICE_PORTS:-7001 1720}"
+	# The intercom relay (way A) works on the wallpad's own TCP connection: not together with a broker link on 1720.
+	[ "${INTERCOM_RELAY:-0}" = 1 ] && ports=$(echo " $ports " | sed "s/ ${INTERCOM_PORT:-1720} / /g")
+	export RELAY_LEARNED="${LEARN_FILE:-/var/lib/lancap/learned.conf}" RELAY_STATE="${RELAY_STATE:-/run/lancap-relay.state}"
+	export RELAY_SPLICE="$ports" RELAY_ELEV_PORT="${ELEV_PORT:-7020}" RELAY_ELEV_CACHE="${ELEV_CACHE_SEC:-12}"
+fi
+exec "${LANCAP_RELAY_BIN:-/usr/local/sbin/lancap-relay}" "$WAN_IF" "$LAN_IF"

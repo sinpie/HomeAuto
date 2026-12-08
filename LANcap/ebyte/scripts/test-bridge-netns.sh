@@ -41,6 +41,16 @@ EOF
 
 echo "== start bridge"
 ip netns exec lc_box env LANCAP_CONF="$T/lancap.conf" sh "$SBIN/lancap-bridge" start
+# LANCAP_TEST_RELAY=1: the same test with lancap-relay forwarding instead of the kernel bridge (WALLPAD_PROXY.md)
+if [ "${LANCAP_TEST_RELAY:-0}" = 1 ]; then
+	# broker links on (as on the board): lancap-events reads the relay's state file from the same config
+	printf 'WIRE_RELAY=1\nRELAY_STATE=%s\n' "$T/relay.state" >> "${LANCAP_CONF:-$T/lancap.conf}"
+	# veth leaves TCP/UDP checksums to the NIC; a packet socket would forward them unfinished (real NICs finish them)
+	ip netns exec lc_srv ethtool -K srv0 tx off >/dev/null; ip netns exec lc_wp ethtool -K wp0 tx off >/dev/null
+	ip netns exec lc_box env LANCAP_CONF="${LANCAP_CONF:-$T/lancap.conf}" LANCAP_RELAY_BIN="$HERE/work/relay-build/lancap-relay-host" sh "$SBIN/lancap-relay-run" >"$T/relay.log" 2>&1 & PIDS+=($!)
+	for i in $(seq 50); do grep -q forwarding "$T/relay.log" && break; sleep 0.1; done
+	grep -q forwarding "$T/relay.log" && echo "(lancap-relay forwards instead of the bridge)" || { echo "FAIL lancap-relay did not start: $(cat "$T/relay.log")"; RC=1; }
+fi
 
 ip netns exec lc_srv tcpdump -q -n -i srv0 -U -w "$T/srv.pcap" 2>/dev/null & PIDS+=($!)
 ip netns exec lc_wp  tcpdump -q -n -i wp0  -U -w "$T/wp.pcap"  2>/dev/null & PIDS+=($!)

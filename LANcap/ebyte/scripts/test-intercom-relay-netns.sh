@@ -86,6 +86,9 @@ def read_msgs(sock, buf):   # -> (messages, rest); None when the connection clos
     return out, buf
 def uuie(kind, guid, text=None):   # user-user element: a made-up H.225-like body with the call identifier inside
     body = bytes.fromhex("05") + bytes([kind]) + bytes.fromhex("8006000891") + guid
+    # As in the real wallpad's CONNECT (2026-12-08): other bytes follow the identifier than in INFORMATION, then another
+    # per-call value 5 bytes on (here the identifier backwards; there the conference identifier, 5 bytes before it).
+    if kind == 0x22: body += bytes.fromhex("808b041f00") + guid[::-1]
     if text: body += bytes([0x10, len(text)]) + text.encode() + bytes.fromhex("06800180")
     return b"\x7e" + len(body).to_bytes(2, "big") + body
 def cref_of(m): return m[2:4]
@@ -98,7 +101,7 @@ import os, socket, struct, sys, threading, time
 T = sys.argv[1]; sys.path.insert(0, T)
 from common import *
 log = open(f"{T}/wp.log", "a", buffering=1)
-e = socket.socket(); e.bind(("10.99.0.2", 50001)); e.connect(("10.99.0.1", 7020))   # proves the wallpad (port roles)
+e = socket.socket(); e.bind(("10.99.0.2", __import__("random").randrange(50000, 51000))); e.connect(("10.99.0.1", 7020))   # proves the wallpad (port roles)
 e.sendall(bytes.fromhex("2f01e005120a120101000000ff")); e.recv(64); e.close()
 au = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); au.bind(("10.99.0.2", 40000))
 vi = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); vi.bind(("10.99.0.2", 40002))
@@ -149,7 +152,8 @@ import os, random, socket, struct, sys, threading, time
 T, n, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]; sys.path.insert(0, T)
 from common import *
 log = open(f"{T}/lobby{n}.log", "w", buffering=1)
-cref, guid = bytes([random.randrange(1, 127), random.randrange(256)]), os.urandom(16)
+cref = bytes([random.randrange(1, 127), random.randrange(256)])
+guid = bytes.fromhex("11223344556677889900") + os.urandom(6)   # like the real time-based identifiers: only the end changes
 au = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); au.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); au.bind(("10.99.0.163", 40000))
 vi = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); vi.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); vi.bind(("10.99.0.163", 40002))
 stop = threading.Event()
@@ -233,6 +237,16 @@ EOF
 frames() { ip netns exec ir_box python3 "$T/ctl.py" "$T/ctl.sock"; }
 
 ip netns exec ir_box sh "$SBIN/lancap-bridge" start
+# LANCAP_TEST_RELAY=1: the same test with lancap-relay forwarding instead of the kernel bridge (WALLPAD_PROXY.md)
+if [ "${LANCAP_TEST_RELAY:-0}" = 1 ]; then
+	# broker links on (as on the board): lancap-events reads the relay's state file from the same config
+	printf 'WIRE_RELAY=1\nRELAY_STATE=%s\n' "$T/relay.state" >> "${LANCAP_CONF:-$T/lancap.conf}"
+	# veth leaves TCP/UDP checksums to the NIC; a packet socket would forward them unfinished (real NICs finish them)
+	ip netns exec ir_srv ethtool -K srv0 tx off >/dev/null; ip netns exec ir_wp ethtool -K wp0 tx off >/dev/null
+	ip netns exec ir_box env LANCAP_CONF="${LANCAP_CONF:-$T/lancap.conf}" LANCAP_RELAY_BIN="$HERE/work/relay-build/lancap-relay-host" sh "$SBIN/lancap-relay-run" >"$T/relay.log" 2>&1 & PIDS+=($!)
+	for i in $(seq 50); do grep -q forwarding "$T/relay.log" && break; sleep 0.1; done
+	grep -q forwarding "$T/relay.log" && echo "(lancap-relay forwards instead of the bridge)" || { echo "FAIL lancap-relay did not start: $(cat "$T/relay.log")"; RC=1; }
+fi
 BOX_MACS=$(for i in lan0 wan0 br0; do ip -n ir_box -br link show $i 2>/dev/null | awk '{print $3}'; done)
 ip netns exec ir_wp tcpdump -n -e -i wp0 -U -l >"$T/wp.txt" 2>/dev/null & PIDS+=($!)
 ip netns exec ir_srv tcpdump -n -e -i srv0 -U -l >"$T/srv.txt" 2>/dev/null & PIDS+=($!)
@@ -243,8 +257,8 @@ sleep 2
 : > "$T/cmd1"; : > "$T/cmd2"
 ip netns exec ir_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 --cmdfile "$T/cmd1" >"$T/pad1.txt" 2>&1 & PAD1=$!; PIDS+=($PAD1)
 ip netns exec ir_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.2 --bind 127.0.0.2 --cmdfile "$T/cmd2" >"$T/pad2.txt" 2>&1 & PIDS+=($!)
-ip netns exec ir_box python3 "$HERE/tests/fake_viewer.py" --connect 127.0.0.1 --talk 30 --seconds 200 >"$T/va.txt" 2>&1 & PIDS+=($!)
-ip netns exec ir_box python3 "$HERE/tests/fake_viewer.py" --connect 127.0.0.1 --bind 127.0.0.2 --seconds 200 >"$T/vb.txt" 2>&1 & PIDS+=($!)
+ip netns exec ir_box python3 "$HERE/tests/fake_viewer.py" --connect 127.0.0.1 --talk 30 --seconds 300 >"$T/va.txt" 2>&1 & PIDS+=($!)
+ip netns exec ir_box python3 "$HERE/tests/fake_viewer.py" --connect 127.0.0.1 --bind 127.0.0.2 --seconds 300 >"$T/vb.txt" 2>&1 & PIDS+=($!)
 echo learn > "$T/mode1"; echo learn > "$T/mode2"; echo panel > "$T/mode3"; echo panel > "$T/mode4"; echo race > "$T/mode5"; echo panel > "$T/mode6"
 ip netns exec ir_wp python3 "$T/wallpad.py" "$T" >"$T/wp.err" 2>&1 & PIDS+=($!)
 for i in $(seq 100); do grep -q 'ports confirmed' "$T/ev.log" && break; sleep 0.1; done
@@ -273,7 +287,7 @@ cmd 1 'ANSWER|9003'; waitf c3_got_CONNECT 50; sleep 0.3
 cmd 2 'ANSWER|9003'; sleep 2.5
 cmd 1 'OPEN'; waitf c3_got_OPEN 50; sleep 0.5
 cmd 1 'HANGUP'; waitf c3_done
-sleep 1; FILT3=$(ip netns exec ir_box tc filter show dev wan0 ingress; ip netns exec ir_box tc filter show dev lan0 ingress)
+sleep 1; FILT3=$(ip netns exec ir_box tc filter show dev wan0 egress; ip netns exec ir_box tc filter show dev lan0 egress)
 echo "== call 4: panel 1 answers, the caller ends the call"
 ip netns exec ir_srv python3 "$T/lobby.py" "$T" 4 caller & PIDS+=($!)
 wait_ring 4; sleep 1
@@ -297,7 +311,7 @@ ip netns exec ir_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 --cmd
 for i in $(seq 50); do grep -q 'call is back' "$T/ev.log" && break; sleep 0.1; done; sleep 1
 cmd 1b 'OPEN'; waitf c6_got_OPEN 50; sleep 0.5
 KS=1; touch /run/lancap-poll-off; sleep 1.5
-FILT6=$(ip netns exec ir_box tc filter show dev wan0 ingress; ip netns exec ir_box tc filter show dev lan0 ingress); F6A=$(frames)
+FILT6=$(ip netns exec ir_box tc filter show dev wan0 egress; ip netns exec ir_box tc filter show dev lan0 egress); F6A=$(frames)
 rm -f /run/lancap-poll-off; KS=
 touch "$T/c6_release"; waitf c6_done; sleep 1; F6B=$(frames)
 
@@ -346,7 +360,7 @@ grep -q 'kill switch: the caller and the wallpad are joined again' "$T/ev.log" &
 echo "$FILT6" | grep -q 'pref 10' && fail "call 6: filter left under the kill switch: $FILT6" || pass "call 6: kill switch removed the filters"
 [ "$F6A" = "$F6B" ] && pass "call 6: no relay frame after the kill switch" || fail "call 6 frames after the kill switch: $F6A -> $F6B"
 
-L=$(ip netns exec ir_box tc filter show dev wan0 ingress; ip netns exec ir_box tc filter show dev lan0 ingress)
+L=$(ip netns exec ir_box tc filter show dev wan0 egress; ip netns exec ir_box tc filter show dev lan0 egress)
 echo "$L" | grep -q 'pref 10' && fail "filters left at the end" || pass "no relay filter left"
 N=0; for m in $BOX_MACS; do N=$((N + $(grep -c "^[0-9:.]* $m >" "$T/wp.txt" "$T/srv.txt" | awk -F: '{s+=$2} END {print s+0}'))); done
 [ "$N" = 0 ] && pass "no frame with a box MAC on either wired port" || fail "$N frames with a box MAC"
