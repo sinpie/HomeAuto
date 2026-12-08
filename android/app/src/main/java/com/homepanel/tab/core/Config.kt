@@ -14,6 +14,10 @@ class Config(private val p: SharedPreferences) : LocationStore {
     var brightness: Int get() = p.getInt("brightness", 80); set(v) { p.edit().putInt("brightness", v).apply() }
     // Idle brightness in percent; 0 = the backlight's minimum (the screen stays on). The screen is never turned off.
     var dimLevel: Int get() = p.getInt("dim_level", 0); set(v) { p.edit().putInt("dim_level", v.coerceIn(0, 100)).apply() }
+    // LANcap's Wi-Fi setup network password (LANcap SETUP_PSK, pushed by android_panel.py config) and the home Wi-Fi
+    // name LANcap last reported (fills in the setup form; the tablet cannot read its own saved Wi-Fi password)
+    var setupPsk: String get() = p.getString("setup_psk", "") ?: ""; set(v) { p.edit().putString("setup_psk", v).apply() }
+    var lancapSsid: String get() = p.getString("lancap_ssid", "") ?: ""; set(v) { if (v != lancapSsid) p.edit().putString("lancap_ssid", v).apply() }
     var debugPort: Int get() = p.getInt("debug_port", 8890); set(v) { p.edit().putInt("debug_port", v).apply() }
 
     fun setConfiguredPlace(name: String, lat: Double, lon: Double) {

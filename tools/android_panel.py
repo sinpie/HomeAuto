@@ -2,7 +2,8 @@
 
 The tablet app listens on 127.0.0.1:8890 on the tablet only; `adb forward` makes it reachable from this PC.
 Nothing private is in the APK: the EW11 address, LANcap key and the configured place are read here from
-HomePanel/local_config.h (not in git) and pushed into the app's private storage.
+HomePanel/local_config.h (not in git) and pushed into the app's private storage; LANcap's Wi-Fi setup network
+password (SETUP_PSK) from LANcap/ebyte/local.env (not in git), when it is there.
 
   py -3 tools/android_panel.py config            # push local_config.h settings (EW11, LANcap, place)
   py -3 tools/android_panel.py cmd NET DEV STATE # send debug lines, print the replies
@@ -44,6 +45,21 @@ def read_local_config(path=ROOT / 'HomePanel' / 'local_config.h'):
     return values
 
 
+def read_lancap_env(path=ROOT / 'LANcap' / 'ebyte' / 'local.env'):
+    """KEY=value lines of LANcap's local.env (quotes removed); empty when the file is not there."""
+    values = {}
+    if not path.exists():
+        return values
+    for line in path.read_text(encoding='utf-8').splitlines():
+        m = re.match(r'\s*([A-Z_][A-Z0-9_]*)=(.*)$', line)
+        if m:
+            v = m.group(2).strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'':
+                v = v[1:-1]
+            values[m.group(1)] = v
+    return values
+
+
 def config_lines(values):
     """CONFIG lines for the app (only the values that are set)."""
     lines = []
@@ -56,6 +72,9 @@ def config_lines(values):
     place = values.get('WEATHER_PLACE', '')
     if place:
         lines.append(f"CONFIG|place|{place.replace('|', ' ')}|{values.get('WEATHER_LAT', '0')}|{values.get('WEATHER_LON', '0')}")
+    setup = values.get('SETUP_PSK', '')
+    if setup:   # hex: the password may hold '|'
+        lines.append(f"CONFIG|setup|{setup.encode('ascii').hex()}")
     return lines
 
 
@@ -107,7 +126,7 @@ def main():
     link = Link(a.serial, a.port)
     try:
         if a.what == 'config':
-            lines = config_lines(read_local_config())
+            lines = config_lines({**read_local_config(), **{k: v for k, v in read_lancap_env().items() if k == 'SETUP_PSK'}})
             if not lines:
                 sys.exit('local_config.h has no values to push')
             for line in lines:

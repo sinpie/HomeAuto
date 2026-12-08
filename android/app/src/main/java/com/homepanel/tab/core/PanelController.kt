@@ -78,6 +78,9 @@ interface PanelHost {
     fun setBrightness(percent: Int)       // window brightness; 100 also wakes the screen (visitor call)
     fun bridgeOut(line: String)           // to the USB-bridge equivalent (debug port client), e.g. "CMD|E|call"
     fun ringtone(on: Boolean)             // visitor-call chime; called every tick, acts on a change
+    fun joinSetupWifi(ssid: String, psk: String)   // LANcap's setup network for the app alone: answer with wifi.setupNetwork()
+    fun leaveSetupWifi()
+    fun scanWifi()                        // nearby Wi-Fi names: answer with wifi.scanned() (maybe twice: cached, fresh)
 }
 
 class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val weatherSvc: Weather, val sky: SkyCache,
@@ -817,6 +820,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 }
                 if (c == 2) { elev.dir = 0; if (elev.calling) elev.arrivedAt = nowMs(); elev.calling = false; elev.busCallAt = 0 }
             }
+            fromLancap && WifiSetup.parse(l) != null -> { wifi.line(WifiSetup.parse(l)!!); return }   // MODE/OK/ERR/LAST
             fromLancap && l.startsWith("WIFI|") -> {   // LANcap's Wi-Fi signal, dBm (-100..-1)
                 val v = l.substring(5).toIntOrNull()
                 if (v != null && v in -100..-1 && v != lancapRssi) { lancapRssi = v; if (page == Page.SETTINGS) dirty = true }
@@ -909,6 +913,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     private var shownPackets = 0L; private var shownLines = 0L; private var settingsTick = 0L; private var wasPending = false
     private var ipShown: Pair<Double, Double>? = null; private var ipFailedShown = false
     var lancapStatus = lancap.status(); private set
+    val wifi = WifiSetup(lancap, host, config, { notice(it) }) { dirty = true }
+    private var lancapGoneAt = 0L
+    /** LANcap enabled but not connected for 3 minutes: LANcap may be in its Wi-Fi setup network (WifiSetup). */
+    fun lancapMissingLong() = lancapGoneAt != 0L && nowMs() - lancapGoneAt > 180_000
 
     /** Called every 250 ms on the main thread. */
     fun tick() {
@@ -917,6 +925,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         demoTick()
         wallpad = wallpadLink.snapshot()
         val lcs = lancap.status(); lancapStatus = lcs
+        if (lcs.connected || !lcs.enabled) lancapGoneAt = 0 else if (lancapGoneAt == 0L) lancapGoneAt = nowMs()
+        wifi.tick(if (lcs.connected) lcs.peer else null)
         val lcSig = if (lcs.connected) lcs.peer else ""
         if (pendingShare != null) {   // a change not yet confirmed sent (made offline, or its link broke)
             if (lcSig != shareLink) shareTry()   // new link (or none): queue it again
@@ -1028,6 +1038,21 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 lancap.testPeer = if (v.size == 2 && v[1].toIntOrNull() in 1..65535) v[0] to v[1].toInt() else null
                 out += "LANCAPHOST|${lancap.testPeer?.let { "${it.first}:${it.second}" } ?: "beacon"}"
             }
+            // debug: the Wi-Fi setup form without typing: WIFISETUP (state), WIFISETUP|open|ssid|psk|submit|close|forget|<value>
+            line == "WIFISETUP" -> out += wifi.state()
+            line.startsWith("WIFISETUP|") -> {
+                val f = line.split('|')
+                val value = line.substringAfter('|').substringAfter('|', "")   // the rest, '|' included
+                when (f[1]) {
+                    "open" -> wifi.begin()
+                    "ssid" -> wifi.ssid = value
+                    "psk" -> wifi.psk = value
+                    "submit" -> wifi.submit(lancap.status().connected)
+                    "close" -> wifi.close()
+                    "forget" -> config.lancapSsid = ""   // the remembered home Wi-Fi name (test data)
+                }
+                out += wifi.state()
+            }
             line.startsWith("VIDEOHOST|") -> { videoHost = line.substring(10).trim(); out += "VIDEOHOST|${videoHost.ifEmpty { "lancap" }}" }
             line == "CALLS" -> {
                 for (e in callEntries().take(8)) out += "CALLS|" + CallFormat.line(e).replace('\t', '|')
@@ -1044,15 +1069,19 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         publish()
         return out
     }
-    // CONFIG|dim|<percent>, CONFIG|ew11|<host>|<port>, CONFIG|lancap|<64 hex>|<beacon port>, CONFIG|place|<name>|<lat>|<lon>, CONFIG|show
+    // CONFIG|setup|<hex>, CONFIG|dim|<percent>, CONFIG|ew11|<host>|<port>, CONFIG|lancap|<64 hex>|<beacon port>, CONFIG|place|<name>|<lat>|<lon>, CONFIG|show
     private fun configLine(line: String): String {
         val p = line.split('|')
         when (p.getOrNull(1)) {
             "ew11" -> { config.ew11Host = p.getOrElse(2) { "" }; config.ew11Port = p.getOrNull(3)?.toIntOrNull() ?: 8899 }
             "lancap" -> { config.lancapKey = p.getOrElse(2) { "" }; config.beaconPort = p.getOrNull(3)?.toIntOrNull() ?: 8892 }
             "place" -> { config.setConfiguredPlace(p.getOrElse(2) { "" }, p.getOrNull(3)?.toDoubleOrNull() ?: 0.0, p.getOrNull(4)?.toDoubleOrNull() ?: 0.0); weatherSvc.useConfigured() }
+            "setup" -> {   // CONFIG|setup|<hex of LANcap's SETUP_PSK> (hex: the password may hold '|'), empty = none
+                val v = LancapLink.fromHex(p.getOrElse(2) { "" })?.toString(Charsets.US_ASCII) ?: return "ERROR|config"
+                config.setupPsk = v; return "OK"
+            }
             "dim" -> { config.dimLevel = p.getOrNull(2)?.toIntOrNull() ?: 0; if (dimmed) host.setBrightness(config.dimLevel); return "OK" }
-            "show" -> return "CONFIG|ew11|${if (config.ew11Host.isEmpty()) "none" else "set"}|${config.ew11Port}|lancap_key|${if (config.lancapKey.length == 64) "set" else "none"}|beacon|${config.beaconPort}|dim|${config.dimLevel}"
+            "show" -> return "CONFIG|ew11|${if (config.ew11Host.isEmpty()) "none" else "set"}|${config.ew11Port}|lancap_key|${if (config.lancapKey.length == 64) "set" else "none"}|beacon|${config.beaconPort}|dim|${config.dimLevel}|setup_psk|${if (config.setupPsk.isEmpty()) "none" else "set"}"
             else -> return "ERROR|config"
         }
         applyConfig()

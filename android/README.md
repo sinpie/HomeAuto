@@ -48,6 +48,7 @@ py -3 tools\android_panel.py config
 ```
 
 값 자체는 화면에 출력하지 않습니다(`CONFIG|show`도 EW11은 `set`/`none`으로만).
+LANcap 설정 망 비밀번호(`SETUP_PSK`)는 `LANcap/ebyte/local.env`(git 제외)에 있으면 함께 보냅니다(`CONFIG|setup|<hex>`).
 
 ## 화면 밝기 규칙 (사용자 요구 2026-12-07)
 
@@ -63,6 +64,25 @@ py -3 tools\android_panel.py config
 
 설정 화면의 `LANcap … WiFi -54dBm`은 LANcap이 보내는 `WIFI|<dBm>` 줄로 표시합니다(모르면 `-dBm`, 링크가 끊기면 지움).
 LANcap은 연결 직후와 3 dB 이상 바뀔 때 보내고, P4도 같은 줄을 설정 화면 LANcap 칸에 표시합니다.
+
+## LANcap Wi-Fi 설정 (2026-12-09, 사용자 요청)
+
+LANcap에 집 Wi-Fi 이름·비밀번호를 넘김(`LANcap/ebyte/WIFI_SETUP.md` §2.1, `core/WifiSetup.kt`). 버스 송신과 무관.
+
+- 설정 화면 "LANcap Wi-Fi" 버튼(LANcap이 3분 넘게 없으면 강조) → 이름·비밀번호 입력 → 보내기.
+- 탭이 저장한 Wi-Fi 비밀번호는 Android가 앱에 주지 않으므로 **비밀번호는 입력**. 이름은 LANcap이 알려 준 마지막 이름
+  (`WIFI|MODE|…|<ssid hex>`, 23바이트 미만일 때)으로 미리 채우고, "목록"으로 주변 Wi-Fi(같은 이름은 한 줄, 가장 센 신호,
+  센 순서, 숨은 망·33바이트 이상·`lancap-wifi-setup` 제외, 5줄 높이를 손가락으로 끌어 스크롤)에서 고를 수 있음. 목록은 위치 권한(처음 열 때 묻음)과
+  위치 기능 켜짐이 필요(Android 10 규칙). 없으면 직접 입력.
+- LANcap이 연결돼 있으면 지금 링크로, 없으면 설정 망 `lancap-wifi-setup`(WPA2, `SETUP_PSK`)에 앱만 잠깐 붙어
+  (`WifiNetworkSpecifier`, Android 확인 창 한 번) 10.77.0.1:8891로 링크(같은 키) → 보낸 뒤 망을 놓아 집 Wi-Fi로 복귀.
+  SM-T500(Android 10)은 Wi-Fi 두 개를 동시에 못 쓰므로 그동안 집 Wi-Fi(EW11·날씨)가 끊김.
+- 줄: `WIFI|BEGIN`, `WIFI|SSID|<hex ≤48자>`…, `WIFI|PSK|<hex>`…, `WIFI|APPLY|<ssid 바이트>|<psk 바이트>`(한 줄 63바이트 한도).
+  `WIFI|OK`는 "저장함"일 뿐이고, **성공은 집 망에서 `WIFI|MODE|sta|<그 이름>`을 받았을 때**(2분). `WIFI|ERR|이유`,
+  `WIFI|LAST|fail|wrong_key/not_found/no_dhcp`는 화면에 이유로 표시.
+- 확인(2026-12-09): 단위 시험, PC 가짜 LANcap으로 지금 링크 경로 끝까지(조각 5줄 → 같은 이름·길이로 복원 → OK →
+  링크 끊김 → 다시 붙어 `MODE|sta`(23바이트로 잘린 이름) → 완료), 입력 화면·키보드 배치, 위치 권한 창, 주변 목록(중복 정리·스크롤·고르면 비밀번호 칸으로).
+  **설정 망 경로는 LANcap 쪽 구현 전이라 확인 못 함**(Android 확인 창·설정 망에서 소켓 묶기·복귀).
 
 ## 설정 공유 (다른 탭·P4와 실시간 동기)
 
@@ -181,10 +201,11 @@ py -3 tools\android_panel.py shot shot.png
 | `VIDEOSOFT|1` / `VIDEOSOFT|0` | 시험용: 다음 호출부터 플랫폼 디코더가 있어도 앱 내장 H.263 디코더를 씀 / 되돌림 |
 | `VIDEOHOST|host:port` | 시험용: 영상 접속 주소를 바꿈(빈 값 = LANcap). 앱을 다시 시작하면 사라짐 |
 | `LANCAPHOST|host:port` | 시험용: LANcap 이벤트 링크를 비콘 대신 이 주소로(가짜 LANcap + `adb reverse`), 빈 값 = 비콘. 앱을 다시 시작하면 사라짐 |
+| `WIFISETUP`, `WIFISETUP|open/ssid|…/psk|…/submit/close/forget` | 시험용: LANcap Wi-Fi 입력 창을 손 대신 조작, 상태(`step`·`mode`·`last_fail`·`setup_psk` set/none·`msg`). `forget` = 기억한 이름 지움 |
 | `PAGE|HOME` 등 | 페이지 이동 |
 | `TAP|x|y` | 설계 좌표 터치(손가락과 같이 깨우기·고스트 규칙을 거침), `TAP|done`/`TAP|ignored` |
 | `PAN|dx|dy` | 지도 끌기 |
-| `CONFIG|ew11|host|port`, `CONFIG|lancap|<64hex>|port`, `CONFIG|place|이름|lat|lon`, `CONFIG|dim|<0..100>`, `CONFIG|show` | 설정 |
+| `CONFIG|ew11|host|port`, `CONFIG|lancap|<64hex>|port`, `CONFIG|place|이름|lat|lon`, `CONFIG|dim|<0..100>`, `CONFIG|setup|<hex>`(LANcap 설정 망 비밀번호), `CONFIG|show` | 설정 |
 | `PING`, `ELEV|…`, `RING|…`, `OFFICE|…`, `DOOR|…`, `CAR|…` | `tools/ha_bridge.py`와 같은 브리지 줄(`DOOR`·`CAR`는 시험용) |
 | `SHOT` | 대신 `adb exec-out screencap -p` |
 
@@ -194,7 +215,8 @@ py -3 tools\android_panel.py shot shot.png
 |---|---|
 | `core/PanelController.kt` | 화면 상태·동작·밝기 규칙·디버그 명령 (`app.cpp`) |
 | `link/WallpadLink.kt` | EW11 버스 수신·명령 빌더·대기열·응답 확인 (`wallpad_link.cpp`). 버스 송신은 이 파일에만 |
-| `link/LancapLink.kt` | LANcap 비콘·HMAC 인증·암호화 줄 (`wallpad_link.cpp`의 lancap) |
+| `link/LancapLink.kt` | LANcap 비콘·HMAC 인증·암호화 줄 (`wallpad_link.cpp`의 lancap), 설정 망 경로(`Route`) |
+| `core/WifiSetup.kt` | LANcap Wi-Fi 설정 흐름(입력·주변 목록·설정 망·확인) |
 | `link/VideoLink.kt` | LANcap 호출 영상(TCP 8893)·H.263 디코딩(플랫폼 또는 앱)·음성 재생과 마이크 음성 보내기 |
 | `link/NativeCodecs.kt`, `cpp/` | 앱 내장 코덱: G.723.1(LGPL 2.1), H.263 디코더 (JNI `libhomecodec.so`) |
 | `core/CallLog.kt` | 방문 호출·차량 입차 기록(파일, 사진) |

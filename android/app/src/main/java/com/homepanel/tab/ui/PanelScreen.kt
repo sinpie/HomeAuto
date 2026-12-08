@@ -28,6 +28,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.TextUnitType
 import com.homepanel.tab.R
@@ -72,6 +76,7 @@ fun PanelScreen(c: PanelController, painter: Painter, screens: Screens, map: Map
                 }
                 val slop = 12 * painter.u
                 val pickerDrag = c.pickerOpen && !map.searchOpen && start.y > (if (screens.portrait) 142f else 100f)
+                val listDrag = screens.wifiListRect?.contains(start) == true   // LANcap Wi-Fi pick list
                 var moved = false; var pinched = false; var pinchStart = 0f
                 var last = down.position
                 while (true) {
@@ -94,6 +99,7 @@ fun PanelScreen(c: PanelController, painter: Painter, screens: Screens, map: Map
                     val p = pressed[0].position
                     if (!moved && abs(p.x - down.position.x) + abs(p.y - down.position.y) > slop) moved = true
                     if (moved && pickerDrag) { map.drag(p.x - last.x, p.y - last.y); c.refresh() }
+                    if (moved && listDrag) { screens.scrollWifiList(-(p.y - last.y) / painter.u); c.refresh() }
                     last = p
                     pressed[0].consume()
                 }
@@ -108,6 +114,7 @@ fun PanelScreen(c: PanelController, painter: Painter, screens: Screens, map: Map
             DrawStats.lastUs = us; DrawStats.maxUs = maxOf(DrawStats.maxUs, us); DrawStats.frames++
         }
         SearchField(c, screens, map, wPx, hPx)
+        WifiFields(c, screens, wPx, hPx)
     }
 }
 
@@ -139,3 +146,34 @@ private fun SearchField(c: PanelController, screens: Screens, map: MapView, wPx:
     }
 }
 
+
+// The LANcap Wi-Fi form's two text fields (name, password) over the boxes Screens drew; only while it is editable.
+@Composable
+private fun WifiFields(c: PanelController, screens: Screens, wPx: Float, hPx: Float) {
+    val density = LocalDensity.current
+    @Suppress("UNUSED_VARIABLE") val v3 = c.version
+    val keyboard = LocalSoftwareKeyboardController.current
+    if (c.wifi.listOpen) { LaunchedEffect(Unit) { keyboard?.hide() }; return }   // the pick list is up
+    val rects = screens.wifiFields ?: return
+    val w = c.wifi
+    val u = minOf(wPx / screens.designW, hPx / screens.designH)
+    val ox = (wPx - screens.designW * u) / 2; val oy = (hPx - screens.designH * u) / 2
+    val nameFocus = remember { FocusRequester() }; val pskFocus = remember { FocusRequester() }
+    val style = TextStyle(color = color(TEXT), fontSize = TextUnit(19 * u / density.density / density.fontScale, TextUnitType.Sp))
+    @Composable
+    fun field(r: Rect, value: String, onChange: (String) -> Unit, focus: FocusRequester, password: Boolean, last: Boolean) = with(density) {
+        Box(Modifier.offset((ox + r.left * u).toDp(), (oy + r.top * u).toDp()).size((r.width * u).toDp(), (r.height * u).toDp()),
+            contentAlignment = Alignment.CenterStart) {
+            BasicTextField(value, onChange, Modifier.focusRequester(focus), singleLine = true, textStyle = style,
+                cursorBrush = SolidColor(color(ACCENT)),
+                visualTransformation = if (password && !w.showPsk) PasswordVisualTransformation() else VisualTransformation.None,
+                keyboardOptions = KeyboardOptions(autoCorrect = false, keyboardType = if (password) KeyboardType.Password else KeyboardType.Text,
+                    imeAction = if (last) ImeAction.Done else ImeAction.Next),
+                keyboardActions = KeyboardActions(onNext = { pskFocus.requestFocus() },
+                    onDone = { keyboard?.hide(); w.submit(c.lancapStatus.connected); c.refresh() }))
+        }
+    }
+    field(rects.first, w.ssid, { w.ssid = it; c.refresh() }, nameFocus, false, false)
+    field(rects.second, w.psk, { w.psk = it; c.refresh() }, pskFocus, true, true)
+    LaunchedEffect(Unit) { (if (w.ssid.isEmpty()) nameFocus else pskFocus).requestFocus(); keyboard?.show() }
+}

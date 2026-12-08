@@ -14,6 +14,9 @@ import com.homepanel.tab.core.PanelController
 import com.homepanel.tab.core.ROOM_NAMES
 import com.homepanel.tab.core.RoomView
 import com.homepanel.tab.core.SkyCache
+import com.homepanel.tab.core.WifiSetup
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.drawscope.clipRect
 import com.homepanel.tab.core.WEEKDAYS
 import com.homepanel.tab.link.CommandKind
 import com.homepanel.tab.link.CommandState
@@ -89,6 +92,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         }
         drawNotice()
         if (c.gasConfirm) drawGasConfirm()
+        wifiFields = null; wifiListRect = null
+        if (c.wifi.open && c.activeRing < 0) drawWifiSetup()
         if (c.activeRing >= 0) DrawStats.time("ring") { drawRingOverlay() }
         else if (photoOpen.isNotEmpty()) drawPhoto()
         p.drawFlash()
@@ -867,7 +872,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             "LANcap ${if (lc.connected) lc.peer else "-.-.-.-"}", "월패드 ${c.wallpadAddr.ifEmpty { "-.-.-.-" }}")
         val bottom = arrayOf(
             if (ws.state == LinkState.CONNECTED) "${if (ws.rssi != 0) "WiFi ${ws.rssi}dBm" else "WiFi -dBm"} · 패킷 ${ws.packets % 10000}" else c.wallpadStatusText(),
-            if (lc.connected) "WiFi ${if (c.lancapRssi != 0) "${c.lancapRssi}" else "-"}dBm · 패킷 ${lc.lines % 10000}" else if (lc.enabled) "연결 대기" else "꺼짐", "")
+            if (lc.connected) "WiFi ${if (c.lancapRssi != 0) "${c.lancapRssi}" else "-"}dBm · 패킷 ${lc.lines % 10000}"
+            else if (c.lancapMissingLong()) "3분 넘게 없음" else if (lc.enabled) "연결 대기" else "꺼짐", "")
         val ink = intArrayOf(if (c.wallpadLive()) ACCENT else MUTED, if (lc.connected) ACCENT else MUTED, if (c.wallpadAddr.isNotEmpty()) TEXT else FAINT)
         val colW = FloatArray(3) { max(p.textWidth(top[it], Font.CAPTION), p.textWidth(bottom[it], Font.SMALL)) }
         val gap = 22f
@@ -901,8 +907,118 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         if (c.demo) {
             p.button(x + 48 + bw, btnY, bw, 56, "방문 호출 시험", WHITE, 34, TEXT, IconId.BELL)
             p.hit(x + 48 + bw, btnY, bw, 56) { _, _ -> c.testRing() }
+        } else if (lc.enabled) {   // give LANcap a Wi-Fi profile; stands out once LANcap has been gone 3 minutes
+            val missing = c.lancapMissingLong()
+            p.button(x + 48 + bw, btnY, bw, 56, "LANcap Wi-Fi", if (missing) ACCENT else WHITE, if (missing) 256 else 34, if (missing) ON_ACCENT else TEXT, IconId.GEAR)
+            p.hit(x + 48 + bw, btnY, bw, 56) { _, _ -> c.wifi.begin() }
         }
         note("체험 모드는 화면에서만 동작하며 실제 기기를 제어하지 않습니다", FAINT)
+    }
+
+    // ---------- LANcap Wi-Fi setup ----------
+    /** Where the text fields go (design px) while the form is editable, else null: PanelScreen puts real fields there. */
+    var wifiFields: Pair<Rect, Rect>? = null; private set
+    var wifiPskToggle: Rect? = null; private set
+    private fun drawWifiSetup() {
+        val w = c.wifi
+        p.dim(); p.modal()
+        // near the top: the keyboard covers the lower part of the screen (the window is not resized)
+        val pw = 560f; val ph = 316f
+        val x = designW / 2 - pw / 2; val y = if (portrait) 120f else 14f
+        p.shape(x, y, pw, ph, 30, GLASS, 240)
+        p.shape(x, y, pw, ph, 30, WHITE, 60, 1.5f)
+        p.icon(IconId.GEAR, S24, x + 28, y + 24, ACCENT)
+        p.text(x + 62, y + 20, "LANcap Wi-Fi", TEXT, Font.TITLE)
+        val via = if (c.lancapStatus.connected && w.lancapMode != "setup") "지금 연결로 보냄" else "설정 망(${WifiSetup.SETUP_SSID})으로 보냄"
+        p.rightText(x + pw - 28, y + 30, via, FAINT, Font.SMALL)
+        val fx = x + 160; val fw = pw - 160 - 28; val fh = 52f
+        val f1 = y + 74; val f2 = y + 138
+        p.text(x + 28, f1 + fh / 2 - Font.CAPTION.height / 2f, "Wi-Fi 이름", MUTED, Font.CAPTION)
+        p.text(x + 28, f2 + fh / 2 - Font.CAPTION.height / 2f, "비밀번호", MUTED, Font.CAPTION)
+        val editing = w.step == WifiSetup.Step.EDIT
+        for (fy in floatArrayOf(f1, f2)) p.shape(fx, fy, fw, fh, 14, WHITE, if (editing) 30 else 14, if (editing) 1.2f else 0f)
+        if (editing && w.listOpen) {   // the pick list covers the fields: no text fields meanwhile
+            p.fitText(fx + 14, f1 + fh / 2 - Font.BODY.height / 2f, fw - 100, w.ssid, TEXT, Font.BODY)
+        } else if (editing) {
+            wifiFields = Rect(fx + 14, f1, fx + fw - 84, f1 + fh) to Rect(fx + 14, f2, fx + fw - 76, f2 + fh)
+            p.centerText(fx + fw - 80, f1 + fh / 2 - Font.CAPTION.height / 2f, 80, "목록", ACCENT, Font.CAPTION)
+            p.hit(fx + fw - 84, f1 - 6, 84, fh + 12, flash = false) { _, _ -> w.openList(); c.refresh() }
+            val tg = Rect(fx + fw - 72, f2, fx + fw, f2 + fh)
+            wifiPskToggle = tg
+            p.centerText(tg.left, f2 + fh / 2 - Font.CAPTION.height / 2f, tg.width, if (w.showPsk) "숨김" else "보기", ACCENT, Font.CAPTION)
+            p.hit(tg.left, tg.top - 6, tg.width, tg.height + 12, flash = false) { _, _ -> w.showPsk = !w.showPsk; c.refresh() }
+        } else {
+            p.fitText(fx + 14, f1 + fh / 2 - Font.BODY.height / 2f, fw - 28, w.ssid, TEXT, Font.BODY)
+            p.text(fx + 14, f2 + fh / 2 - Font.BODY.height / 2f, if (w.psk.isEmpty()) "" else "••••••••", FAINT, Font.BODY)
+        }
+        val ink = when { w.messageBad -> DANGER; w.step == WifiSetup.Step.DONE -> ACCENT; w.busy || w.step == WifiSetup.Step.CHECKING -> WARN; else -> FAINT }
+        p.fitText(x + 28, y + 202, pw - 56, w.message, ink, Font.CAPTION)
+        val by = y + ph - 24 - 56; val bw = (pw - 56 - 16) / 2
+        when (w.step) {
+            WifiSetup.Step.EDIT -> {
+                p.button(x + 28, by, bw, 56, "취소", WHITE, 34, TEXT)
+                p.hit(x + 28, by, bw, 56) { _, _ -> w.close() }
+                p.button(x + 44 + bw, by, bw, 56, "보내기", ACCENT, 256, ON_ACCENT, IconId.CHECK)
+                p.hit(x + 44 + bw, by, bw, 56) { _, _ -> w.submit(c.lancapStatus.connected) }
+                if (w.listOpen) drawWifiList(fx, f1 + fh + 6, fw)
+            }
+            WifiSetup.Step.DONE -> {
+                p.button(x + 28 + bw / 2 + 8, by, bw, 56, "확인", ACCENT, 256, ON_ACCENT, IconId.CHECK)
+                p.hit(x + 28 + bw / 2 + 8, by, bw, 56) { _, _ -> w.close() }
+            }
+            WifiSetup.Step.FAILED -> {
+                p.button(x + 28, by, bw, 56, "닫기", WHITE, 34, TEXT)
+                p.hit(x + 28, by, bw, 56) { _, _ -> w.close() }
+                p.button(x + 44 + bw, by, bw, 56, "다시 입력", ACCENT, 256, ON_ACCENT)
+                p.hit(x + 44 + bw, by, bw, 56) { _, _ -> w.edit() }
+            }
+            else -> {   // joining, linking, sending, checking: only stopping (checking keeps going in the background)
+                val label = if (w.step == WifiSetup.Step.CHECKING) "닫기" else "중단"
+                p.button(x + 28 + bw / 2 + 8, by, bw, 56, label, WHITE, 34, TEXT)
+                p.hit(x + 28 + bw / 2 + 8, by, bw, 56) { _, _ -> if (w.step == WifiSetup.Step.CHECKING) w.hide() else w.close() }
+            }
+        }
+    }
+
+    // Nearby Wi-Fi names under the name field, strongest first, scrolled with a finger (PanelScreen); a tap outside
+    // closes it.
+    var wifiListRect: Rect? = null; private set
+    private var wifiListMax = 0f
+    fun scrollWifiList(dy: Float) { c.wifi.listScroll = (c.wifi.listScroll + dy).coerceIn(0f, wifiListMax) }
+    private fun drawWifiList(x: Float, y: Float, w: Float) {
+        val wf = c.wifi
+        p.hit(-1e4f, -1e4f, 3e4f, 3e4f, flash = false) { _, _ -> wf.closeList(); c.refresh() }
+        val rowH = 48f; val visible = 5
+        val all = wf.networks
+        val noteH = if (wf.listNote.isNotEmpty()) rowH else 0f
+        val viewH = noteH + minOf(all.size, visible) * rowH
+        val h = maxOf(rowH, viewH) + 12
+        p.shape(x, y, w, h, 16, GLASS, 252)
+        p.shape(x, y, w, h, 16, ACCENT, 120, 1.2f)
+        var ry = y + 6
+        if (noteH > 0) { p.fitText(x + 16, ry + rowH / 2 - Font.CAPTION.height / 2f, w - 32, wf.listNote, MUTED, Font.CAPTION); ry += rowH }
+        val top = ry; val bottom = y + h - 6
+        wifiListMax = maxOf(0f, all.size * rowH - (bottom - top))
+        wf.listScroll = wf.listScroll.coerceIn(0f, wifiListMax)
+        wifiListRect = Rect(x, top, x + w, bottom)
+        p.d.clipRect(p.px(x), p.py(top), p.px(x + w), p.py(bottom)) {
+            for ((k, n) in all.withIndex()) {
+                val r0 = top + k * rowH - wf.listScroll
+                if (r0 + rowH <= top || r0 >= bottom) continue
+                if (k > 0) p.span(x + 16, r0, w - 32, WHITE, 20)
+                val ink = if (n.ssid == wf.ssid) ACCENT else TEXT
+                val sig = "${n.rssi}dBm"
+                p.fitText(x + 16, r0 + rowH / 2 - Font.BODY.height / 2f, w - 32 - p.textWidth(sig, Font.SMALL) - 12, n.ssid, ink, Font.BODY)
+                p.rightText(x + w - 16, r0 + rowH / 2 - Font.SMALL.height / 2f, sig, if (n.rssi >= -67) MUTED else FAINT, Font.SMALL)
+                val t = maxOf(r0, top); val b = minOf(r0 + rowH, bottom)   // only the part in view takes taps
+                p.hit(x, t, w, b - t, flash = false) { _, _ -> wf.pick(n.ssid); c.refresh() }
+            }
+        }
+        if (wifiListMax > 0) {   // scroll bar
+            val trackH = bottom - top; val barH = maxOf(24f, trackH * trackH / (trackH + wifiListMax))
+            val barY = top + (trackH - barH) * wf.listScroll / wifiListMax
+            p.shape(x + w - 6, barY, 3, barH, 1.5f, WHITE, 90)
+        }
     }
 
     // ---------- overlays ----------

@@ -34,6 +34,7 @@ class LancapLink(private val net: NetworkInfo) {
         const val STEP_MS = 5000L     // HELLO and OK must each arrive within this
         const val SILENT_MS = 30000L  // LANcap pings every 10 s: drop after 30 s without a frame
         const val RETRY_MS = 5000L    // after a failed or dropped connection
+        const val SETUP_RETRY_MS = 2000L   // over the Wi-Fi setup network (the user is waiting)
         const val POLL_MS = 50        // read wait: a queued command goes out within this
         private val BEACON = Regex("""LANCAP\|1\|(\d{1,5})""")
 
@@ -49,6 +50,29 @@ class LancapLink(private val net: NetworkInfo) {
             station.takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) }?.let { "ANSWER|$it" }
         const val OPEN_COMMAND = "OPEN"
         const val HANGUP_COMMAND = "HANGUP"
+
+        // Wi-Fi profile for LANcap (LANcap/ebyte/WIFI_SETUP.md section 2.1): a line holds at most 63 bytes, so the
+        // profile goes in pieces: WIFI|BEGIN, WIFI|SSID|<hex> .., WIFI|PSK|<hex> .., WIFI|APPLY|<ssid bytes>|<psk bytes>.
+        // ssid 1..32 bytes (UTF-8); psk 8..63 printable ASCII or 64 hex (an open network is refused). Not Bus traffic.
+        const val WIFI_PIECE = 48     // hex characters per SSID/PSK line
+        fun wifiProfileError(ssid: String, psk: String): String? {
+            val sb = ssid.toByteArray(Charsets.UTF_8).size
+            return when {
+                sb == 0 -> "Wi-Fi 이름을 넣어 주세요"
+                sb > 32 -> "Wi-Fi 이름이 너무 깁니다 (32바이트까지)"
+                psk.isEmpty() -> "비밀번호를 넣어 주세요 (열린 망은 쓸 수 없습니다)"
+                psk.length == 64 && psk.all { Character.digit(it, 16) >= 0 } -> null
+                psk.any { it.code < 0x20 || it.code > 0x7e } -> "비밀번호에 쓸 수 없는 글자가 있습니다"
+                psk.length < 8 || psk.length > 63 -> "비밀번호는 8~63자입니다"
+                else -> null
+            }
+        }
+        fun wifiCommands(ssid: String, psk: String): List<String>? {
+            if (wifiProfileError(ssid, psk) != null) return null
+            val s = ssid.toByteArray(Charsets.UTF_8); val k = psk.toByteArray(Charsets.US_ASCII)
+            return listOf("WIFI|BEGIN") + toHex(s).chunked(WIFI_PIECE).map { "WIFI|SSID|$it" } +
+                toHex(k).chunked(WIFI_PIECE).map { "WIFI|PSK|$it" } + "WIFI|APPLY|${s.size}|${k.size}"
+        }
 
         fun hmac(key: ByteArray, data: ByteArray): ByteArray =
             Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(key, "HmacSHA256")); doFinal(data) }
@@ -118,7 +142,7 @@ class LancapLink(private val net: NetworkInfo) {
     @Volatile private var redialFlag = false
     @Volatile private var configGen = 0
     private val events = ArrayBlockingQueue<String>(16)
-    private val commands = ArrayBlockingQueue<String>(2)   // UI -> link, small and flushed on every connect
+    private val commands = ArrayBlockingQueue<String>(12)  // UI -> link, small and flushed on every connect
     private var thread: Thread? = null
     private val random = SecureRandom()
 
@@ -139,6 +163,19 @@ class LancapLink(private val net: NetworkInfo) {
     /** Debug (LANCAPHOST): connect to this host:port instead of waiting for a beacon; null = beacons. Lost on restart. */
     @Volatile var testPeer: Pair<String, Int>? = null
         set(v) { field = v; redialFlag = true }
+    /** A way to LANcap other than the default network: its Wi-Fi setup network (lancap-wifi-setup), which the
+     *  tablet joins for the app alone. Sockets come from that network; no beacon is needed (fixed address). */
+    interface Route { val host: String; val port: Int; fun socket(): Socket }
+    @Volatile var route: Route? = null
+        set(v) { field = v; redialFlag = true }
+    /** Queue lines that must go out together (in order); false when not connected or there is no room for all. */
+    fun sendAll(lines: List<String>): Boolean {
+        if (lines.isEmpty() || lines.any { it.isEmpty() || it.length >= LINE }) return false
+        if (!synchronized(lock) { status.connected }) return false
+        if (commands.remainingCapacity() < lines.size) return false   // one producer (the UI thread): room stays
+        lines.forEach { commands.offer(it) }
+        return true
+    }
     /** Queue one command for the live link; false when not connected or the queue is full. */
     fun send(text: String): Boolean {
         if (text.isEmpty() || text.length >= LINE) return false
@@ -201,11 +238,13 @@ class LancapLink(private val net: NetworkInfo) {
         while (true) {
             try {
                 val k = synchronized(lock) { key }
-                if (k == null || !net.up() || net.localIp() == null) {
+                val rt = route
+                if (k == null || (rt == null && (!net.up() || net.localIp() == null))) {
                     udp?.close(); udp = null
                     Thread.sleep(500); continue
                 }
-                if (udp == null || udpPort != beaconPort) {
+                val gap = if (rt != null) SETUP_RETRY_MS else RETRY_MS
+                if (rt == null && (udp == null || udpPort != beaconPort)) {
                     udp?.close()
                     udp = try {
                         DatagramSocket(null).apply { reuseAddress = true; broadcast = true; soTimeout = 500; bind(InetSocketAddress(beaconPort)) }
@@ -220,22 +259,26 @@ class LancapLink(private val net: NetworkInfo) {
                     // A dropped link (a Wi-Fi blip) comes back at once, without waiting for a beacon or RETRY_MS:
                     // LANcap keeps a call for only 5 s for the panel that has it.
                     from = quick.first; port = quick.second
+                } else if (rt != null) {
+                    if (tried && nowMs() - lastTry < gap) { Thread.sleep(200); continue }
+                    from = try { InetAddress.getByName(rt.host) } catch (_: Exception) { Thread.sleep(1000); continue }
+                    port = rt.port
                 } else if (tp != null) {
-                    if (tried && nowMs() - lastTry < RETRY_MS) { Thread.sleep(200); continue }
+                    if (tried && nowMs() - lastTry < gap) { Thread.sleep(200); continue }
                     from = try { InetAddress.getByName(tp.first) } catch (_: Exception) { Thread.sleep(1000); continue }
                     port = tp.second
                 } else {
                     packet.length = 64
-                    try { udp.receive(packet) } catch (_: SocketTimeoutException) { continue }
+                    try { udp!!.receive(packet) } catch (_: SocketTimeoutException) { continue }
                     val beacon = String(packet.data, 0, packet.length, Charsets.US_ASCII).trimEnd('\r', '\n')
                     from = packet.address
                     val m = BEACON.matchEntire(beacon) ?: continue
                     port = m.groupValues[1].toInt()
                     if (port !in 1..65535) continue
                 }
-                if (quick == null && tried && nowMs() - lastTry < RETRY_MS) continue   // slow down after a failure or drop
+                if (quick == null && tried && nowMs() - lastTry < gap) continue   // slow down after a failure or drop
                 tried = true; lastTry = nowMs()
-                val sock = Socket()
+                val sock = try { rt?.socket() ?: Socket() } catch (_: Exception) { Thread.sleep(1000); continue }
                 try { sock.connect(InetSocketAddress(from, port), 3000) } catch (_: Exception) { sock.close(); continue }
                 sock.tcpNoDelay = true; sock.soTimeout = POLL_MS
                 // buffered: lines are read a byte at a time (a timeout leaves the buffer as it was)
@@ -251,7 +294,7 @@ class LancapLink(private val net: NetworkInfo) {
                     sessions++
                     set(true, from.hostAddress ?: "")
                     var seq = 1L
-                    while (net.up() && !redialFlag && gen == configGen) {   // redial is noticed at the next line (PING every 10 s)
+                    while ((rt != null || net.up()) && !redialFlag && gen == configGen) {   // redial is noticed at the next line (PING every 10 s)
                         val line = readLine(s, FRAME, SILENT_MS) ?: break
                         val text = openFrame(line, seq, s.kenc, s.kmac)
                         if (text == null) { count(false); break }   // gap, replay, forgery
@@ -259,7 +302,7 @@ class LancapLink(private val net: NetworkInfo) {
                         if (!lancapEvent(text)) { count(false); continue }
                         count(events.offer(text))
                     }
-                    if (net.up() && !redialFlag && gen == configGen) again = from to port   // dropped, not redialled
+                    if ((rt != null || net.up()) && !redialFlag && gen == configGen) again = from to port   // dropped, not redialled
                 } catch (_: Exception) {
                     if (s.authed) again = from to port
                 } finally {

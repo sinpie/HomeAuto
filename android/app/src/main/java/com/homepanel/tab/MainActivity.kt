@@ -1,7 +1,13 @@
 package com.homepanel.tab
 
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import com.homepanel.tab.core.WifiSetup
 import android.os.PowerManager
 import android.os.Bundle
 import android.os.Handler
@@ -108,7 +114,7 @@ class MainActivity : ComponentActivity(), PanelHost {
     override fun onResume() { super.onResume(); controller.resumed(); loop.removeCallbacks(tick); loop.post(tick) }
     override fun onPause() { loop.removeCallbacks(tick); chime.stop(); super.onPause() }   // the tick starts it again on resume
     override fun onDestroy() {
-        multicast?.release(); wifiLock?.release(); super.onDestroy()
+        leaveSetupWifi(); multicast?.release(); wifiLock?.release(); super.onDestroy()
         // The links, the weather and the debug port run on threads that have no stop. Finished for good (Back on this
         // root screen): end the process, so a relaunch does not start a second LANcap link (the two would replace each
         // other at LANcap over and over), a second EW11 connection and a debug port that cannot bind.
@@ -124,6 +130,60 @@ class MainActivity : ComponentActivity(), PanelHost {
     override fun bridgeOut(line: String) = debug.broadcast(line)
     private val chime = Chime()
     override fun ringtone(on: Boolean) = chime.set(on)
+
+    // LANcap's Wi-Fi setup network, joined for this app alone (Android 10+: no internet, the user confirms in a system
+    // dialog; the tablet leaves its home Wi-Fi meanwhile and goes back to it when this request is released). Only the
+    // LANcap link's sockets use it (Route), so nothing else is sent there.
+    private var setupRequest: ConnectivityManager.NetworkCallback? = null
+    override fun joinSetupWifi(ssid: String, psk: String) {
+        leaveSetupWifi()
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return controller.wifi.setupNetwork(null)
+        val request = try {
+            NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(WifiNetworkSpecifier.Builder().setSsid(ssid).setWpa2Passphrase(psk).build())
+                .build()
+        } catch (_: IllegalArgumentException) { return controller.wifi.setupNetwork(null) }
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(n: Network) {
+                val route = object : com.homepanel.tab.link.LancapLink.Route {
+                    override val host = WifiSetup.SETUP_HOST
+                    override val port = WifiSetup.SETUP_PORT
+                    override fun socket(): java.net.Socket = n.socketFactory.createSocket()   // bound to that network
+                }
+                loop.post { if (setupRequest === this) controller.wifi.setupNetwork(route) }
+            }
+            override fun onUnavailable() { loop.post { if (setupRequest === this) { setupRequest = null; controller.wifi.setupNetwork(null) } } }
+            override fun onLost(n: Network) { loop.post { if (setupRequest === this) controller.wifi.setupNetworkLost() } }
+        }
+        setupRequest = cb
+        try { cm.requestNetwork(request, cb, 60_000) }
+        catch (_: Exception) { setupRequest = null; controller.wifi.setupNetwork(null) }
+    }
+    override fun scanWifi() {
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION), 2); return   // answer: below
+        }
+        if (getSystemService(android.location.LocationManager::class.java)?.isLocationEnabled == false)
+            return controller.wifi.scanned(null, "탭의 위치 기능을 켜야 주변 Wi-Fi가 보입니다 · 직접 입력할 수도 있습니다")
+        val wm = applicationContext.getSystemService(WifiManager::class.java) ?: return controller.wifi.scanned(null, "Wi-Fi를 쓸 수 없습니다")
+        fun read() = try { wm.scanResults.map { it.SSID to it.level } } catch (_: SecurityException) { null }
+        controller.wifi.scanned(read(), "주변 Wi-Fi 목록을 읽지 못했습니다")   // what the system found lately, at once
+        @Suppress("DEPRECATION") val started = wm.startScan()                // Android limits this to 4 per 2 minutes
+        if (started) loop.postDelayed({ controller.wifi.scanned(read(), "주변 Wi-Fi 목록을 읽지 못했습니다") }, 4000)
+    }
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != 2) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) scanWifi()
+        else controller.wifi.scanned(null, "위치 권한이 없어 주변 Wi-Fi를 볼 수 없습니다 · 직접 입력해 주세요")
+    }
+    override fun leaveSetupWifi() {
+        val cb = setupRequest ?: return
+        setupRequest = null
+        try { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) } catch (_: Exception) {}
+    }
 
     private fun debugLine(line: String): List<String> {
         val p = painter
