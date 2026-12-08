@@ -134,6 +134,8 @@ class LancapLink(private val net: NetworkInfo) {
     fun status(): LancapStatus = synchronized(lock) { status }
     fun pop(): String? = events.poll()
     fun redial() { redialFlag = true }
+    /** Authenticated sessions so far: a change means the link was made again (lines sent meanwhile were missed). */
+    @Volatile var sessions = 0L; private set
     /** Debug (LANCAPHOST): connect to this host:port instead of waiting for a beacon; null = beacons. Lost on restart. */
     @Volatile var testPeer: Pair<String, Int>? = null
         set(v) { field = v; redialFlag = true }
@@ -194,6 +196,7 @@ class LancapLink(private val net: NetworkInfo) {
         var udp: DatagramSocket? = null
         var udpPort = 0
         var lastTry = 0L; var tried = false
+        var again: Pair<InetAddress, Int>? = null   // the LANcap of a session that just dropped: try it once at once
         val packet = DatagramPacket(ByteArray(64), 64)
         while (true) {
             try {
@@ -212,7 +215,12 @@ class LancapLink(private val net: NetworkInfo) {
                 }
                 val tp = testPeer
                 val from: InetAddress; val port: Int
-                if (tp != null) {
+                val quick = again; again = null
+                if (quick != null) {
+                    // A dropped link (a Wi-Fi blip) comes back at once, without waiting for a beacon or RETRY_MS:
+                    // LANcap keeps a call for only 5 s for the panel that has it.
+                    from = quick.first; port = quick.second
+                } else if (tp != null) {
                     if (tried && nowMs() - lastTry < RETRY_MS) { Thread.sleep(200); continue }
                     from = try { InetAddress.getByName(tp.first) } catch (_: Exception) { Thread.sleep(1000); continue }
                     port = tp.second
@@ -225,7 +233,7 @@ class LancapLink(private val net: NetworkInfo) {
                     port = m.groupValues[1].toInt()
                     if (port !in 1..65535) continue
                 }
-                if (tried && nowMs() - lastTry < RETRY_MS) continue   // slow down after a failure or drop
+                if (quick == null && tried && nowMs() - lastTry < RETRY_MS) continue   // slow down after a failure or drop
                 tried = true; lastTry = nowMs()
                 val sock = Socket()
                 try { sock.connect(InetSocketAddress(from, port), 3000) } catch (_: Exception) { sock.close(); continue }
@@ -240,6 +248,7 @@ class LancapLink(private val net: NetworkInfo) {
                     redialFlag = false
                     commands.clear()
                     s.authed = true
+                    sessions++
                     set(true, from.hostAddress ?: "")
                     var seq = 1L
                     while (net.up() && !redialFlag && gen == configGen) {   // redial is noticed at the next line (PING every 10 s)
@@ -250,7 +259,9 @@ class LancapLink(private val net: NetworkInfo) {
                         if (!lancapEvent(text)) { count(false); continue }
                         count(events.offer(text))
                     }
+                    if (net.up() && !redialFlag && gen == configGen) again = from to port   // dropped, not redialled
                 } catch (_: Exception) {
+                    if (s.authed) again = from to port
                 } finally {
                     set(false, "")      // first: send() refuses from here on
                     s.authed = false

@@ -93,6 +93,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         const val OPEN_GAP_MS = 3000L            // LANcap takes one OPEN per 3 s (else RES|OPEN|DENY|toosoon)
         const val ANSWER_WAIT_MS = 10000L        // no RES for ANSWER or OPEN within this: give up
         const val LINK_LOST_MS = 6000L           // LANcap holds the call 5 s for a reconnect
+        const val REJOIN_WAIT_MS = 3000L         // after a reconnect during a call: RES|ANSWER|OK within this, else it is over
+        const val VIDEO_RETRY_MS = 2000L
         const val CAPTURE_WAIT_MS = 20000L       // after the popup is closed the video runs on only for the photo
         const val DEMO_HOME_FLOOR = 12
         const val SNAPSHOT_FRESH_MS = 30000L
@@ -310,6 +312,9 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     private var answerSentAt = 0L
     private var openSentAt = 0L
     private var linkLostAt = 0L               // LANcap link down during the call
+    private var talkSession = 0L              // LancapLink.sessions when LANcap last confirmed the call
+    private var rejoinAt = 0L                 // the link was made again during the call: RES|ANSWER|OK expected
+    private var videoRetryAt = 0L
     private var hangupShown = -1L             // countdown second on screen
 
     /** Seconds left before the automatic hang up, -1 = none. */
@@ -321,7 +326,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         ringSilenced = true
         val cmd = LancapLink.answerCommand(ringStation) ?: return
         if (!lancap.send(cmd)) { talkError = "LANcap에 연결되지 않았습니다"; dirty = true; return }
-        talk = Talk.ANSWERING; answerSentAt = nowMs(); talkError = ""; linkLostAt = 0L
+        talk = Talk.ANSWERING; answerSentAt = nowMs(); talkError = ""; linkLostAt = 0L; talkSession = lancap.sessions; rejoinAt = 0L
         lastTouchAt = nowMs(); dirty = true
     }
     fun openDoor() {
@@ -343,7 +348,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 when (f.getOrNull(2)) {
                     "OK" -> {
                         if (talk == Talk.ANSWERING) updateEntry(ringEntry) { if (it.outcome == "open") it else it.copy(outcome = "talk") }
-                        talk = Talk.TALKING; talkError = ""; linkLostAt = 0L
+                        talk = Talk.TALKING; talkError = ""; linkLostAt = 0L; talkSession = lancap.sessions; rejoinAt = 0L
                     }
                     "LOST" -> { endTalk(if (why == "wallpad") "월패드가 통화를 가져갔습니다" else "다른 단말이 통화를 가져갔습니다") }
                     "FAIL" -> endTalk(answerFailText(why))
@@ -366,6 +371,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         }
         dirty = true
     }
+    private fun callLost() { dismissRing(); notice("연결이 끊겨 통화가 끝났습니다") }
     private fun endTalk(error: String) { talk = Talk.NONE; hangupAt = 0L; openPending = false; talkError = error; dirty = true }
     private fun answerFailText(why: String) = when (why) {
         "off" -> "LANcap 통화 중계가 꺼져 있습니다"
@@ -383,7 +389,15 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             // LANcap keeps the call when the link comes back within 5 s (and repeats RES|ANSWER|OK); after that it is gone
             if (lancapStatus.connected) linkLostAt = 0L
             else if (linkLostAt == 0L) linkLostAt = now
-            else if (now - linkLostAt > LINK_LOST_MS) endTalk("LANcap 연결이 끊겨 통화가 끝났습니다")
+            else if (now - linkLostAt > LINK_LOST_MS) { callLost(); return }
+            // The link was made again: LANcap says RES|ANSWER|OK again if it kept the call. If not, the call ended while
+            // the link was down (its DOOR|end was missed): close it here.
+            if (lancapStatus.connected && lancap.sessions != talkSession) {
+                if (rejoinAt == 0L) rejoinAt = now
+                else if (now - rejoinAt > REJOIN_WAIT_MS) { callLost(); return }
+            }
+            // The video link carries the voice: after a drop it is made again for the call
+            if (!video.active() && now - videoRetryAt > VIDEO_RETRY_MS) { videoRetryAt = now; startCallVideo() }
         }
         if (hangupAt != 0L) {
             if (now - hangupAt >= 0) { hangUp(); notice("문을 연 뒤 통화를 끊었습니다"); return }
