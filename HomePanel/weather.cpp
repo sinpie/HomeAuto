@@ -83,15 +83,16 @@ bool string(const char* from, const char* end, const char* key, char* out, size_
   memcpy(out, p + 1, len); out[len] = 0;
   return true;
 }
-// Numeric array "key":[a,b,null,..] -> values (null keeps the previous value).
+// Numeric array "key":[a,b,null,..] -> values. A null repeats the previous number; a null before any number leaves
+// out[] as the caller preset it (e.g. -1 = unknown), so an all-null array stays unknown instead of becoming 0.
 int numbers(const char* from, const char* end, const char* key, float* out, int max) {
   const char* p = findKey(from, end, key);
   if(!p || *p != '[') return 0;
   ++p;
-  int n = 0; float last = 0;
+  int n = 0; float last = 0; bool seen = false;
   while(*p && *p != ']' && n < max) {
-    if(!strncmp(p, "null", 4)) { out[n++] = last; p += 4; }
-    else { char* e; last = strtof(p, &e); if(e == p) break; out[n++] = last; p = e; }
+    if(!strncmp(p, "null", 4)) { if(seen) out[n] = last; ++n; p += 4; }
+    else { char* e; last = strtof(p, &e); if(e == p) break; seen = true; out[n++] = last; p = e; }
     while(*p == ',' || *p == ' ') ++p;
   }
   return n;

@@ -196,11 +196,12 @@ py -3 tools\android_panel.py shot shot.png
 | `DEV` / `ASSETS` | P4와 같은 형식 |
 | `AUTOSTART` | `ready` 또는 `needs_overlay_permission` |
 | `PERF` | 그리기 시간(마지막·최대)·프레임 수·힙·구간별 최대(`PERF\|section\|이름\|max_us\|n`: nav, page_*, sun_moon, hourly, weekly, moon, ring ..). 최댓값 초기화 |
-| `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts`·`ring_station`·`video`(IDLE/CONNECTING/LIVE/ENDED/FAILED)·`frames`·`photo`·`calls`·`ringtone`(벨소리 울림)·`talk`(NONE/ANSWERING/TALKING)·`hangup_s`(자동 끊기까지 초, -1 없음)·`talk_error` |
+| `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts`·`ring_station`·`video`(IDLE/CONNECTING/LIVE/ENDED/FAILED)·`frames`·`photo`·`calls`·`ringtone`(벨소리 울림)·`talk`(NONE/ANSWERING/TALKING)·`hangup_s`(자동 끊기까지 초, -1 없음)·`talk_error`·`wifi_lock`(WiFi 저지연 잠금 잡음) |
 | `CALLS` | 최근 기록 8개(`CALLS|V|<epoch ms>|<문>|<장치>|<talk/open>|<사진>`, `CALLS|C|<epoch ms>|in|<hh:mm>|<4자리>`)와 영상 상태, `CALLS|decoder|<platform:이름/app>|forced_app|…|codecs|<라이브러리 읽힘>|no_picture|<그림 없이 끝난 수>|voice_in|<재생 프레임>|voice_out|<보낸 프레임>|mic|<-/on/no_permission/failed/ended:…>` |
 | `VIDEOSOFT|1` / `VIDEOSOFT|0` | 시험용: 다음 호출부터 플랫폼 디코더가 있어도 앱 내장 H.263 디코더를 씀 / 되돌림 |
 | `VIDEOHOST|host:port` | 시험용: 영상 접속 주소를 바꿈(빈 값 = LANcap). 앱을 다시 시작하면 사라짐 |
 | `LANCAPHOST|host:port` | 시험용: LANcap 이벤트 링크를 비콘 대신 이 주소로(가짜 LANcap + `adb reverse`), 빈 값 = 비콘. 앱을 다시 시작하면 사라짐 |
+| `WIFILOCK|on/off/auto` | 시험용: WiFi 저지연 잠금 강제 켬·끔 / 자동(기본, 앱을 다시 시작하면 자동). 답 `WIFILOCK|mode|…|held|…` |
 | `WIFISETUP`, `WIFISETUP|open/ssid|…/psk|…/submit/close/forget` | 시험용: LANcap Wi-Fi 입력 창을 손 대신 조작, 상태(`step`·`mode`·`last_fail`·`setup_psk` set/none·`msg`). `forget` = 기억한 이름 지움 |
 | `PAGE|HOME` 등 | 페이지 이동 |
 | `TAP|x|y` | 설계 좌표 터치(손가락과 같이 깨우기·고스트 규칙을 거침), `TAP|done`/`TAP|ignored` |
@@ -231,6 +232,23 @@ py -3 tools\android_panel.py shot shot.png
 - 스레드: 버스·LANcap·날씨·지도는 각자 스레드, 화면은 메인 스레드에서 250ms마다 스냅샷을 읽고 바뀌었을 때만 다시 그림.
 - WiFi: 멀티캐스트 잠금(LANcap 비콘이 UDP 방송), `WIFI_MODE_FULL_LOW_LATENCY` 잠금(아래 "명령 확인").
 
+## 소모전류 (2026-12-09)
+
+실측(SM-T500, AC 충전기): 화면 어두움 = 배터리 +238 mA(충전), 밝음(80%) = **-307 mA(꽂혀 있어도 줄어듦)**.
+차이 약 545 mA는 대부분 화면. 탭이 잡은 충전 전류 한도가 500 mA라 밝을 때 못 따라감 → 충전기·케이블을 원래 것(15 W,
+2 A 이상)으로 바꾸는 게 가장 큼(사용자 몫). 늘 꽂아 두므로 기기의 배터리 보호(85%)도 권함.
+
+앱에서 한 것:
+- LANcap 링크: 명령을 50 ms마다 찾으며 시간 초과 예외로 깨던 것(초당 20번, CPU 한 코어의 7%) → 명령은 쓰기 스레드
+  (`lancap-tx`)가 대기열에서 바로 보내고, 읽기는 1초씩 기다림. CPU 거의 0, 명령 4줄이 40 ms 안에 나감(가짜 LANcap).
+- WiFi 저지연 잠금(`WIFI_MODE_FULL_LOW_LATENCY`, WiFi 절전 끔)은 화면이 밝을 때·호출·통화·Wi-Fi 설정·월패드 명령
+  대기·엘리베이터 호출 대기 중에만. 어두운 대기 중에는 절전 허용. 디버그 `WIFILOCK|on/off/auto`, `STATE`의 `wifi_lock`.
+- 확인(어두운 화면, 같은 빌드에서 잠금 켬·끔 8분씩 두 번 번갈아): 절전 상태 버스 패킷 약 15,600개 오류 0
+  (켬 상태와 같은 수준), LANcap 294줄 모두 받음(거절·재연결 0), ping 200번 모두 응답. 지연은 중간 3 → 55 ms,
+  최대 17 → 134 ms. **아낀 전류는 못 잼**(시험 중 배터리 98%로 충전이 멈춰 충전 전류로 비교 불가).
+  실제 현관 벨을 절전 상태에서 따로 세지는 못함(벨도 같은 버스 패킷).
+- 그리기: 어두운 홈 화면은 1분에 2번만 다시 그림(바뀔 때만).
+
 ## 명령 확인 (탭 WiFi 지연)
 
 탭의 WiFi 왕복이 30~100ms라 장치 응답이 다른 월패드 조회 **뒤에** 도착하는 경우가 많았습니다(실측 2026-12-07:
@@ -238,7 +256,7 @@ py -3 tools\android_panel.py shot shot.png
 
 - 응답 종류가 명령에만 나오는 것은 늦게 와도 인정: 설정 온도(`B0 7F` + 우리 그룹·값), 난방 켜기/끄기(`B0 7D` + 그룹·값),
   가스 잠그기(`B0 78`). 조명·콘센트·환기는 응답 형식이 일반 조회와 같아 늦은 응답을 인정하지 않음(단위 시험 있음).
-- WiFi 저지연 잠금.
+- WiFi 저지연 잠금(화면이 밝을 때·호출·명령 대기 중에만, 아래 "소모전류").
 
 수정 뒤 실기기 설정 온도 ±1 6회: 모두 완료, 시도 1~3회, 1.0~3.7초.
 

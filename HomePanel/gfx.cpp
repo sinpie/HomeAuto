@@ -180,6 +180,12 @@ void glass(int x,int y,int w,int h,int r,unsigned alpha) {
   if(!skipGlass) drawGlass(g);
 }
 void divider(int x,int y,int w) { span(x, y, w, WHITE, 28); }
+void blit(int x,int y,const uint16_t* px,int w,int h,int stride) {
+  const int x0 = std::max(0, x), x1 = std::min(SCREEN_W, x + w);
+  if(x0 >= x1) return;
+  for(int r = std::max(0, -y); r < h && y + r < SCREEN_H; ++r)
+    memcpy(target + (y + r) * SCREEN_W + x0, px + r * stride + (x0 - x), size_t(x1 - x0) * 2);
+}
 
 // ---------- text ----------
 uint32_t nextChar(const char*& s) {
@@ -187,8 +193,9 @@ uint32_t nextChar(const char*& s) {
   if(b<128) return b;
   int n=(b&0xE0)==0xC0?1:((b&0xF0)==0xE0?2:3);
   uint32_t c=b&((1<<(6-n))-1);
-  while(n-- && *s) c=(c<<6)|(uint8_t(*s++)&63);
-  return c;
+  // Take only continuation bytes (10xxxxxx): a stray lead byte must not swallow the next characters.
+  while(n-- && (uint8_t(*s)&0xC0)==0x80) c=(c<<6)|(uint8_t(*s++)&63);
+  return n<0 ? c : 0xFFFD;   // cut short: replacement character (drawn as the missing-glyph box)
 }
 const Glyph* findGlyph(const Font& f,uint32_t c) {
   int lo=0, hi=f.count-1;

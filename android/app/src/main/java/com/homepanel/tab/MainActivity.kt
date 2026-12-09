@@ -80,6 +80,7 @@ class MainActivity : ComponentActivity(), PanelHost {
         // LANcap's beacon is a UDP broadcast: WiFi drops those in power save without a multicast lock
         multicast = getSystemService(WifiManager::class.java)?.createMulticastLock("lancap")?.apply { setReferenceCounted(false); acquire() }
         // WiFi power save delays packets by tens of ms: the bus send slot is ~30 ms, so keep the radio awake
+        // (held only while needed: PanelController.lowLatency)
         wifiLock = getSystemService(WifiManager::class.java)?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "bus")?.apply { setReferenceCounted(false); acquire() }
 
         val config = Config(getSharedPreferences("panel", MODE_PRIVATE))
@@ -160,6 +161,12 @@ class MainActivity : ComponentActivity(), PanelHost {
         setupRequest = cb
         try { cm.requestNetwork(request, cb, 60_000) }
         catch (_: Exception) { setupRequest = null; controller.wifi.setupNetwork(null) }
+    }
+    private var wifiLockHeld = true
+    override fun lowLatency(on: Boolean) {
+        if (on == wifiLockHeld) return
+        wifiLockHeld = on
+        wifiLock?.let { if (on) it.acquire() else it.release() }
     }
     override fun scanWifi() {
         if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {

@@ -80,6 +80,7 @@ interface PanelHost {
     fun ringtone(on: Boolean)             // visitor-call chime; called every tick, acts on a change
     fun joinSetupWifi(ssid: String, psk: String)   // LANcap's setup network for the app alone: answer with wifi.setupNetwork()
     fun leaveSetupWifi()
+    fun lowLatency(on: Boolean)           // WiFi without power save (bus timing); called every tick, acts on a change
     fun scanWifi()                        // nearby Wi-Fi names: answer with wifi.scanned() (maybe twice: cached, fresh)
 }
 
@@ -913,6 +914,12 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     private var shownPackets = 0L; private var shownLines = 0L; private var settingsTick = 0L; private var wasPending = false
     private var ipShown: Pair<Double, Double>? = null; private var ipFailedShown = false
     var lancapStatus = lancap.status(); private set
+    // WiFi power save delays packets to the tablet (0.1~1 s): the bus command slot needs it off, the dark idle screen
+    // does not. Off only while dark with nothing going on; "on"/"off" = debug override (WIFILOCK).
+    var wifiAwake = true; private set
+    var wifiLockMode = "auto"
+    private fun needWifiAwake() = !dimmed || activeRing >= 0 || talk != Talk.NONE || wifi.busy ||
+        wallpad.command.state == CommandState.SENDING || wallpad.queue.isNotEmpty() || elev.pending
     val wifi = WifiSetup(lancap, host, config, { notice(it) }) { dirty = true }
     private var lancapGoneAt = 0L
     /** LANcap enabled but not connected for 3 minutes: LANcap may be in its Wi-Fi setup network (WifiSetup). */
@@ -927,6 +934,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val lcs = lancap.status(); lancapStatus = lcs
         if (lcs.connected || !lcs.enabled) lancapGoneAt = 0 else if (lancapGoneAt == 0L) lancapGoneAt = nowMs()
         wifi.tick(if (lcs.connected) lcs.peer else null)
+        wifiAwake = when (wifiLockMode) { "on" -> true; "off" -> false; else -> needWifiAwake() }
+        host.lowLatency(wifiAwake)
         val lcSig = if (lcs.connected) lcs.peer else ""
         if (pendingShare != null) {   // a change not yet confirmed sent (made offline, or its link broke)
             if (lcSig != shareLink) shareTry()   // new link (or none): queue it again
@@ -1011,7 +1020,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             line == "NET" -> {
                 val lc = lancap.status()
                 out += "NET|mode|android"
-                out += "NET|lancap|enabled|${if (lc.enabled) 1 else 0}|beacon|${config.beaconPort}|connected|${if (lc.connected) 1 else 0}|peer|${lc.peer.ifEmpty { "0.0.0.0" }}|lines|${lc.lines}|rejected|${lc.rejected}|ago_ms|${if (lc.lastAt != 0L) nowMs() - lc.lastAt else 0}"
+                out += "NET|lancap|enabled|${if (lc.enabled) 1 else 0}|beacon|${config.beaconPort}|connected|${if (lc.connected) 1 else 0}|peer|${lc.peer.ifEmpty { "0.0.0.0" }}|lines|${lc.lines}|rejected|${lc.rejected}|ago_ms|${if (lc.lastAt != 0L) nowMs() - lc.lastAt else 0}|sessions|${lancap.sessions}"
                 out += "NET|state|${wallpad.state.ordinal}|${wallpad.state}|packets|${wallpad.packets}|bad|${wallpad.badBytes}"
                 out += "NET|ip|${wallpad.ip}|rssi|${wallpad.rssi}|ew11|${config.ew11Host}:${config.ew11Port}"
                 out += "NET|done"
@@ -1032,7 +1041,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 out += "DEV|done"
             }
             line == "ASSETS" -> out += "ASSETS|ok"
-            line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|lancap_rssi|$lancapRssi|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches|ring_station|${ringStation.ifEmpty { "-" }}|video|${video.state}|frames|${video.frames}|photo|$ringPhoto|calls|${callEntries().size}|ringtone|$ringing|talk|$talk|hangup_s|${hangupSecondsLeft()}|talk_error|${talkError.ifEmpty { "-" }}"
+            line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|lancap_rssi|$lancapRssi|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches|ring_station|${ringStation.ifEmpty { "-" }}|video|${video.state}|frames|${video.frames}|photo|$ringPhoto|calls|${callEntries().size}|ringtone|$ringing|talk|$talk|hangup_s|${hangupSecondsLeft()}|talk_error|${talkError.ifEmpty { "-" }}|wifi_lock|$wifiAwake"
             line.startsWith("LANCAPHOST|") -> {   // test only: LANcap at host:port (a fake one over adb reverse), empty = beacons
                 val v = line.substring(11).trim().split(':')
                 lancap.testPeer = if (v.size == 2 && v[1].toIntOrNull() in 1..65535) v[0] to v[1].toInt() else null
@@ -1040,6 +1049,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             }
             // debug: the Wi-Fi setup form without typing: WIFISETUP (state), WIFISETUP|open|ssid|psk|submit|close|forget|<value>
             line == "WIFISETUP" -> out += wifi.state()
+            line.startsWith("WIFILOCK") -> {   // debug: WIFILOCK|on/off/auto (measuring), WIFILOCK = state
+                line.substringAfter('|', "").takeIf { it in setOf("on", "off", "auto") }?.let { wifiLockMode = it }
+                out += "WIFILOCK|mode|$wifiLockMode|held|$wifiAwake"
+            }
             line.startsWith("WIFISETUP|") -> {
                 val f = line.split('|')
                 val value = line.substringAfter('|').substringAfter('|', "")   // the rest, '|' included

@@ -7,7 +7,13 @@
 #include <NetworkUdp.h>
 #include <esp_random.h>
 #include <mbedtls/md.h>
+#include <esp_heap_caps.h>
+#include <algorithm>
+#include "h263.h"
+#include <esp_wifi.h>
+#include <esp_hosted.h>
 #include <freertos/queue.h>
+#include <Preferences.h>
 
 // Samsung SDS wallpad packets (as observed on this home's bus, 9600 8E1):
 //   a packet starts with a byte >= 0x80; the last byte is the XOR of the
@@ -33,12 +39,19 @@ WallpadSnapshot shared = {};
 const char* targetHost = nullptr;
 uint16_t targetPort = 0;
 bool useWifi = false;
-const char* wifiSsid = nullptr;
-const char* wifiPassword = nullptr;
+char wifiSsid[33] = "";              // the profile in use (Preferences "wifi" or local_config.h); link task only
+char wifiPassword[65] = "";
+char wifiPrevSsid[33] = "", wifiPrevPassword[65] = "";   // kept while a new profile is tried
 volatile uint8_t wifiReason = 0;     // last disconnect reason reported by the AP / driver
 volatile bool ownDisconnect = false;
 volatile uint32_t wifiAttempts = 0;
 uint32_t wifiStartedAt = 0;
+volatile uint32_t wifiGotIpAt = 0;   // millis() of the last "got IP" event (a change counts only one after it began)
+// Settings screen <-> link task (under lock): the request, the scan and the change result.
+WifiSetup wifiShared = {};
+bool wifiScanWanted = false;
+bool wifiRequest = false; char wifiReqSsid[33], wifiReqPassword[65];
+uint32_t wifiTryAt = 0;              // millis() the new profile was begun (link task)
 
 uint8_t buf[64];
 int len = 0;
@@ -74,7 +87,10 @@ void startQueuedLocked();
 void startWifi() {
   ownDisconnect = true;  // the reason-8 event this causes is not the failure we want to see
   WiFi.disconnect();
-  WiFi.begin(wifiSsid, wifiPassword);
+  WiFi.begin(wifiSsid, *wifiPassword ? wifiPassword : nullptr);   // no password: an open network
+  // No modem sleep: mains powered, and with sleep the lobby camera stream arrived at about 1 picture/s (the radio
+  // wakes only at beacons while lwIP's TCP window is small); EW11 and LANcap replies also come back sooner.
+  WiFi.setSleep(false);
   wifiStartedAt = millis();
   ++wifiAttempts;
 }
@@ -352,6 +368,82 @@ void feed(uint8_t b) {
   parse();
 }
 
+// ---- Wi-Fi settings (link task, core 0): scan, try a new profile, fall back ----
+void wifiStore(const char* ssid, const char* password) {   // "" = forget (local_config.h again after a restart)
+  Preferences p;
+  if(!p.begin("wifi", false)) return;
+  if(*ssid) { p.putString("ssid", ssid); p.putString("pass", password); } else p.clear();
+  p.end();
+}
+void wifiScanNow() {
+  portENTER_CRITICAL(&lock); wifiShared.scanning = true; portEXIT_CRITICAL(&lock);
+  const int n = WiFi.scanNetworks();   // blocking, a few seconds; the bus link is TCP and catches up
+  WifiNet found[WIFI_SCAN_MAX] = {};
+  int count = 0;
+  for(int i = 0; i < n; ++i) {
+    const String name = WiFi.SSID(i);
+    if(!name.length() || name.length() > 32) continue;   // hidden networks: type the name instead
+    const int8_t rssi = int8_t(WiFi.RSSI(i));
+    const bool open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+    int at = -1;
+    for(int k = 0; k < count; ++k) if(!strcmp(found[k].ssid, name.c_str())) { at = k; break; }
+    if(at >= 0) { if(rssi > found[at].rssi) { found[at].rssi = rssi; found[at].open = open; } continue; }
+    if(count < WIFI_SCAN_MAX) at = count++;
+    else {   // full: replace the weakest if this one is stronger
+      int weakest = 0;
+      for(int k = 1; k < count; ++k) if(found[k].rssi < found[weakest].rssi) weakest = k;
+      if(rssi <= found[weakest].rssi) continue;
+      at = weakest;
+    }
+    snprintf(found[at].ssid, sizeof(found[at].ssid), "%s", name.c_str()); found[at].rssi = rssi; found[at].open = open;
+  }
+  WiFi.scanDelete();
+  std::sort(found, found + count, [](const WifiNet& a, const WifiNet& b) { return a.rssi > b.rssi; });
+  portENTER_CRITICAL(&lock);
+  memcpy(wifiShared.nets, found, sizeof(found)); wifiShared.count = count;
+  wifiShared.scanning = false; ++wifiShared.scanSeq;
+  portEXIT_CRITICAL(&lock);
+}
+void wifiService() {
+  if(!useWifi) return;
+  portENTER_CRITICAL(&lock);
+  const bool scan = wifiScanWanted; wifiScanWanted = false;
+  const bool req = wifiRequest; wifiRequest = false;
+  char ssid[33], pass[65];
+  if(req) { memcpy(ssid, wifiReqSsid, sizeof(ssid)); memcpy(pass, wifiReqPassword, sizeof(pass)); }
+  portEXIT_CRITICAL(&lock);
+  if(scan) wifiScanNow();
+  if(req) {   // try the new profile; the old one is kept until the new one works
+    memcpy(wifiPrevSsid, wifiSsid, sizeof(wifiPrevSsid)); memcpy(wifiPrevPassword, wifiPassword, sizeof(wifiPrevPassword));
+    memcpy(wifiSsid, ssid, sizeof(wifiSsid)); memcpy(wifiPassword, pass, sizeof(wifiPassword));
+    memset(pass, 0, sizeof(pass));
+    wifiTryAt = millis() | 1;
+    wifiReason = 0;   // the failure reported must be this attempt's
+    startWifi();
+  }
+  if(!wifiTryAt) return;
+  // Kept: an address on the new network after it was begun (a stale "connected" from the old one does not count).
+  const bool fresh = wifiGotIpAt && int32_t(wifiGotIpAt - wifiTryAt) >= 0;
+  if(fresh && WiFi.status() == WL_CONNECTED && WiFi.SSID() == wifiSsid) {
+    wifiTryAt = 0;
+    wifiStore(wifiSsid, wifiPassword);
+    memset(wifiPrevPassword, 0, sizeof(wifiPrevPassword));
+    portENTER_CRITICAL(&lock);
+    wifiShared.change = WIFI_CHANGE_OK; wifiShared.fromSettings = true;
+    memcpy(wifiShared.ssid, wifiSsid, sizeof(wifiShared.ssid));
+    portEXIT_CRITICAL(&lock);
+  } else if(millis() - wifiTryAt > WIFI_TRY_MS) {   // not within the time: back to the previous profile
+    wifiTryAt = 0;
+    const uint8_t reason = wifiReason;
+    memcpy(wifiSsid, wifiPrevSsid, sizeof(wifiSsid)); memcpy(wifiPassword, wifiPrevPassword, sizeof(wifiPassword));
+    memset(wifiPrevPassword, 0, sizeof(wifiPrevPassword));
+    startWifi();
+    portENTER_CRITICAL(&lock);
+    wifiShared.change = WIFI_CHANGE_FAILED; wifiShared.reason = reason;
+    portEXIT_CRITICAL(&lock);
+  }
+}
+
 void linkTask(void*) {
   NetworkClient client;
   uint32_t lastByte = 0;
@@ -369,6 +461,7 @@ void linkTask(void*) {
   };
   for(;;) {
     expireZones();
+    wifiService();
     if(!linkUp()) {
       failPending();
       client.stop();
@@ -395,7 +488,7 @@ void linkTask(void*) {
     publish(WALLPAD_CONNECTED, uint32_t(ip));
     if(!cmdRequested && shared.queued) {
       portENTER_CRITICAL(&lock);
-      startQueuedLocked();
+      if(!cmdRequested) startQueuedLocked();   // checked again: the UI may have started one since the check above
       portEXIT_CRITICAL(&lock);
     }
     if(cmdRequested) {
@@ -449,7 +542,8 @@ void linkTask(void*) {
 //   16 bytes; nonces 8 random bytes; hex lowercase. After AUTH the panel sends only commands (lancapSend):
 //   C|<seq>|<ciphertext hex>|<tag hex>, seq 1,2,3.. per connection, tag = HMAC(kmac, "P2L|" seq ciphertext),
 //   keystream block = HMAC(kenc, "P" seq block) (9-byte input). Commands: CALL|D / CALL|U (elevator down / up),
-//   SET|key|value (a shared setting; LANcap also sends SET lines, applied by app.cpp).
+//   SET|key|value (a shared setting; LANcap also sends SET lines, applied by app.cpp), and for a lobby call (stage 2,
+//   user 2026-12-08, no voice on the P4): ANSWER|<station>, OPEN, HANGUP (results RES|ANSWER|.., RES|OPEN|..).
 //   A command is sent only on a live, authenticated link and dropped at once if the link breaks: never later.
 namespace {
 constexpr int LANCAP_LINE = 64;               // plaintext event line, NUL included (<= 63 bytes)
@@ -472,7 +566,8 @@ bool lancapEvent(const char* s) {
          !strncmp(s, "ELEV|", 5) || !strncmp(s, "RING|", 5) || !strncmp(s, "OFFICE|", 7) ||
          !strncmp(s, "WALLPAD|", 8) || !strncmp(s, "SET|", 4) ||
          !strncmp(s, "WIFI|", 5) ||                               // WIFI|<dBm>: LANcap's own Wi-Fi signal
-         !strncmp(s, "DOOR|", 5) || !strncmp(s, "CAR|", 4);       // lobby door calls, car alerts
+         !strncmp(s, "DOOR|", 5) || !strncmp(s, "CAR|", 4) ||    // lobby door calls, car alerts
+         !strncmp(s, "RES|ANSWER|", 11) || !strncmp(s, "RES|OPEN|", 9);   // results of ANSWER / OPEN
 }
 void lancapSet(bool connected, uint32_t peer) {
   portENTER_CRITICAL(&lock);
@@ -486,7 +581,10 @@ void lancapCount(bool accepted) {
 }
 
 void hmac256(const uint8_t* key, size_t keyLen, const uint8_t* data, size_t n, uint8_t out[32]) {
-  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, keyLen, data, n, out);
+  // On failure (out of memory) the output would be stale stack bytes, possibly a MAC that matches: fill it with
+  // random bytes instead, so a failed MAC never verifies and the link drops.
+  if(mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, keyLen, data, n, out) != 0)
+    esp_fill_random(out, 32);
 }
 int hexDigit(char c) {
   if(c >= '0' && c <= '9') return c - '0';
@@ -542,14 +640,15 @@ void lancapPump() {
 }
 
 // One line (without \r\n) within timeoutMs. false: timeout, closed, or longer than cap-1.
-bool readLine(NetworkClient& c, char* buf, int cap, uint32_t timeoutMs) {
+// pump: the event link's reader also sends queued commands meanwhile (only the lancap task may: that client is its own).
+bool readLine(NetworkClient& c, char* buf, int cap, uint32_t timeoutMs, bool pump = true) {
   int len = 0;
   const uint32_t start = millis();
   while(millis() - start < timeoutMs) {
     const int ch = c.read();
     if(ch < 0) {
       if(!c.connected()) return false;
-      lancapPump();
+      if(pump) lancapPump();
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
@@ -561,30 +660,38 @@ bool readLine(NetworkClient& c, char* buf, int cap, uint32_t timeoutMs) {
   return false;
 }
 
-// HELLO -> AUTH -> OK. On success the session keys are in kenc/kmac.
-bool handshake(NetworkClient& c, uint8_t kenc[32], uint8_t kmac[32]) {
+// HELLO -> AUTH -> OK. On success the session keys are in kenc/kmac. video: the video link's labels ("VP|", "VL|",
+// "venc|", "vmac|") instead of the event link's, so neither session can stand in for the other.
+bool handshake(NetworkClient& c, uint8_t kenc[32], uint8_t kmac[32], bool video = false) {
   char line[LANCAP_FRAME];
-  if(!readLine(c, line, sizeof(line), LANCAP_STEP_MS)) return false;
+  if(!readLine(c, line, sizeof(line), LANCAP_STEP_MS, !video)) return false;
   if(strncmp(line, "HELLO|LANcap|", 13) || strlen(line + 13) != 16) return false;
-  uint8_t nl[8], np[8], msg[4 + 16], mac[32];
+  uint8_t nl[8], np[8], msg[5 + 16], mac[32];
   if(!fromHex(line + 13, 16, nl)) return false;
   esp_fill_random(np, sizeof(np));
-  memcpy(msg, "P|", 2); memcpy(msg + 2, nl, 8); memcpy(msg + 10, np, 8);
-  hmac256(lancapKey, 32, msg, 18, mac);
+  // Video labels: "VP|", "VL|", then "venc|", "vmac|" (lower case v, as lancap-events and fake_viewer.py use).
+  auto label = [&](const char* l) {
+    size_t n = 0;
+    if(video) msg[n++] = l[1] == '|' ? 'V' : 'v';
+    memcpy(msg + n, l, strlen(l));
+    return n + strlen(l);
+  };
+  size_t k = label("P|"); memcpy(msg + k, nl, 8); memcpy(msg + k + 8, np, 8);
+  hmac256(lancapKey, 32, msg, k + 16, mac);
   char hexNp[17], hexMac[33], out[64];
   toHex(np, 8, hexNp); toHex(mac, 16, hexMac);
   const int n = snprintf(out, sizeof(out), "AUTH|%s|%s\n", hexNp, hexMac);
   if(c.write(reinterpret_cast<const uint8_t*>(out), n) != size_t(n)) return false;
-  if(!readLine(c, line, sizeof(line), LANCAP_STEP_MS)) return false;
+  if(!readLine(c, line, sizeof(line), LANCAP_STEP_MS, !video)) return false;
   uint8_t got[16];
   if(strncmp(line, "OK|", 3) || strlen(line + 3) != 32 || !fromHex(line + 3, 32, got)) return false;
-  memcpy(msg, "L|", 2); memcpy(msg + 2, np, 8); memcpy(msg + 10, nl, 8);
-  hmac256(lancapKey, 32, msg, 18, mac);
+  k = label("L|"); memcpy(msg + k, np, 8); memcpy(msg + k + 8, nl, 8);
+  hmac256(lancapKey, 32, msg, k + 16, mac);
   if(!sameBytes(mac, got, 16)) return false;                  // not the LANcap that holds our key
-  memcpy(msg, "enc|", 4); memcpy(msg + 4, nl, 8); memcpy(msg + 12, np, 8);
-  hmac256(lancapKey, 32, msg, 20, kenc);
-  memcpy(msg, "mac|", 4);
-  hmac256(lancapKey, 32, msg, 20, kmac);
+  k = label("enc|"); memcpy(msg + k, nl, 8); memcpy(msg + k + 8, np, 8);
+  hmac256(lancapKey, 32, msg, k + 16, kenc);
+  k = label("mac|"); memcpy(msg + k, nl, 8); memcpy(msg + k + 8, np, 8);
+  hmac256(lancapKey, 32, msg, k + 16, kmac);
   return true;
 }
 
@@ -650,6 +757,7 @@ void lancapTask(void*) {
     lancapTx = &tx;
     lancapSet(true, uint32_t(from));
     uint32_t seq = 1;
+    const uint32_t since = millis();
     char line[LANCAP_FRAME], text[LANCAP_LINE];
     while(linkUp() && !lancapRedialFlag && readLine(c, line, sizeof(line), LANCAP_SILENT_MS)) {   // redial is noticed at the next line (PING every 10 s)
       if(!openFrame(line, seq, kenc, kmac, text, sizeof(text))) { lancapCount(false); break; }   // gap, replay, forgery
@@ -663,10 +771,239 @@ void lancapTask(void*) {
     xQueueReset(lancapCmdQueue);   // a command that never got out is dropped, not sent later
     c.stop();
     memset(kenc, 0, sizeof(kenc)); memset(kmac, 0, sizeof(kmac));
-    lastTry = millis();
+    // A link that lasted 10 s or more and then dropped: connect again at the next beacon, not after LANCAP_RETRY_MS.
+    // LANcap keeps a panel's lobby call only 5 s for a panel that comes back (stage 2). Short-lived links (and failed
+    // handshakes above) keep the spacing, so a link that keeps breaking cannot loop.
+    lastTry = millis() - (millis() - since >= 10000 ? LANCAP_RETRY_MS : 0);
+  }
+}
+
+// ---- LANcap video (canonical: "Video" in the lancap-events header) ----
+// After the handshake (video labels) LANcap sends binary records: length(4 BE, of what follows) seq(4 BE, 1, 2, ..)
+// ciphertext tag(16). tag = HMAC(kmac, "VID|" seq ciphertext) cut to 16, checked first; keystream block b =
+// HMAC(kenc, "V" seq b). Plaintext: S<station> (rings), F<flags><rtp ts 4><H.263 picture> (flags bit 0 intra),
+// E<reason> (no more pictures for this call), K (keepalive every 10 s), A.. (voice, stage 2: ignored). The panel sends
+// nothing after AUTH.
+constexpr uint16_t VIDEO_PORT = 8893;
+constexpr uint32_t VIDEO_SILENT_MS = 30000;   // K every 10 s
+constexpr size_t VIDEO_RECORD_MAX = 70000;    // LANcap's own limit for a record
+constexpr int VIDEO_BUFFERS = 3;              // shown, held by the UI, written: never the same one
+portMUX_TYPE videoLock = portMUX_INITIALIZER_UNLOCKED;
+volatile bool videoOn = false;
+volatile uint32_t videoGen = 0;               // a new start or stop: the running session ends
+TaskHandle_t videoTaskHandle = nullptr;
+H263Decoder videoDecoder;
+uint16_t* videoPixels[VIDEO_BUFFERS] = {};
+int videoShown = -1, videoHeld = -1;          // buffer indexes (under videoLock)
+uint16_t videoW = 0, videoH = 0;
+uint32_t videoPictureSeq = 0;
+VideoStatus video = {};                       // under videoLock
+
+void* psramAlloc(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
+void psramFree(void* p) { heap_caps_free(p); }
+void videoError(const char* e) {
+  portENTER_CRITICAL(&videoLock);
+  snprintf(video.error, sizeof(video.error), "%s", e);
+  portEXIT_CRITICAL(&videoLock);
+}
+// Exactly n bytes within timeoutMs; false on timeout, close, or when this session is no longer wanted.
+bool readExact(NetworkClient& c, uint8_t* buf, size_t n, uint32_t timeoutMs, uint32_t gen) {
+  size_t got = 0;
+  const uint32_t start = millis();
+  while(got < n) {
+    if(!videoOn || gen != videoGen || millis() - start > timeoutMs) return false;
+    const int a = c.available();
+    if(a <= 0) {
+      if(!c.connected()) return false;
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
+    }
+    const int r = c.read(buf + got, std::min(size_t(a), n - got));
+    if(r > 0) got += size_t(r);
+  }
+  return true;
+}
+// HMAC(kmac, "VID|" seq ciphertext) without copying the ciphertext. On an error: random bytes (never verifies).
+void videoTag(const uint8_t kmac[32], uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]) {
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  uint8_t head[8]; memcpy(head, "VID|", 4); putBE(head + 4, seq);
+  const bool ok = mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) == 0 &&
+                  mbedtls_md_hmac_starts(&ctx, kmac, 32) == 0 && mbedtls_md_hmac_update(&ctx, head, 8) == 0 &&
+                  mbedtls_md_hmac_update(&ctx, ct, n) == 0 && mbedtls_md_hmac_finish(&ctx, out) == 0;
+  mbedtls_md_free(&ctx);
+  if(!ok) esp_fill_random(out, 32);
+}
+// One decoded picture -> a free RGB565 buffer -> shown.
+void videoPublish() {
+  const int w = videoDecoder.width(), h = videoDecoder.height();
+  const int num = w <= 176 ? 2 : 1, den = w > 352 ? 2 : 1;
+  int target = -1;
+  portENTER_CRITICAL(&videoLock);
+  for(int i = 0; i < VIDEO_BUFFERS; ++i) if(i != videoShown && i != videoHeld) { target = i; break; }
+  portEXIT_CRITICAL(&videoLock);
+  if(target < 0) return;
+  videoDecoder.toRgb565(videoPixels[target], VIDEO_BOX_W, num, den);
+  portENTER_CRITICAL(&videoLock);
+  videoShown = target; videoW = uint16_t(w * num / den); videoH = uint16_t(h * num / den);
+  if(++videoPictureSeq == 0) videoPictureSeq = 1;
+  video.w = uint16_t(w); video.h = uint16_t(h);
+  portEXIT_CRITICAL(&videoLock);
+}
+bool videoMemory() {
+  if(videoPixels[0]) return true;
+  if(!videoDecoder.begin(psramAlloc, psramFree)) return false;
+  for(int i = 0; i < VIDEO_BUFFERS; ++i) {
+    videoPixels[i] = static_cast<uint16_t*>(psramAlloc(size_t(VIDEO_BOX_W) * VIDEO_BOX_H * 2));
+    if(!videoPixels[i]) {
+      for(int j = 0; j < i; ++j) { psramFree(videoPixels[j]); videoPixels[j] = nullptr; }
+      videoDecoder.end();
+      return false;
+    }
+  }
+  return true;
+}
+
+// Breadcrumbs (debug, see wallpad_link.h): RTC memory keeps them through a panic restart.
+RTC_NOINIT_ATTR uint32_t crumbVideoStage, crumbUiStage, crumbMagic;
+constexpr uint32_t CRUMB_MAGIC = 0x48504352;   // "HPCR": the values are ours (not power-on garbage)
+inline void crumbVideo(uint32_t stage) { crumbVideoStage = stage; }
+
+void videoTask(void*) {
+  uint8_t* rec = nullptr;
+  for(;;) {
+    crumbVideo(1);
+    if(!videoOn) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
+    const uint32_t gen = videoGen;
+    portENTER_CRITICAL(&lock);
+    const uint32_t peer = lancap.connected ? lancap.peer : 0;
+    portEXIT_CRITICAL(&lock);
+    if(!peer || !linkUp()) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+    crumbVideo(2);
+    if(!rec) rec = static_cast<uint8_t*>(psramAlloc(VIDEO_RECORD_MAX));
+    if(!rec || !videoMemory()) { videoError("no memory"); videoOn = false; continue; }
+    crumbVideo(3);
+    NetworkClient c;
+    if(!c.connect(IPAddress(peer), VIDEO_PORT, 3000)) { videoError("connect failed"); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
+    c.setNoDelay(true);
+    uint8_t kenc[32], kmac[32];
+    crumbVideo(4);
+    if(!handshake(c, kenc, kmac, true)) { c.stop(); videoError("handshake failed"); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
+    portENTER_CRITICAL(&videoLock);
+    video.connected = true; video.error[0] = 0;
+    portEXIT_CRITICAL(&videoLock);
+    videoDecoder.reset();   // a new call: wait for its intra picture
+    uint32_t seq = 0;
+    bool ended = false;
+    const char* why = "link closed";
+    for(;;) {
+      uint8_t head[8];
+      crumbVideo(5);
+      const uint32_t tWait = micros();
+      if(!readExact(c, head, 8, VIDEO_SILENT_MS, gen)) { why = videoOn && gen == videoGen ? "silent or closed" : ""; break; }
+      const uint32_t len = uint32_t(head[0]) << 24 | head[1] << 16 | head[2] << 8 | head[3];
+      const uint32_t s = uint32_t(head[4]) << 24 | head[5] << 16 | head[6] << 8 | head[7];
+      if(len < 4 + 1 + 16 || len - 4 > VIDEO_RECORD_MAX) { why = "bad record length"; break; }
+      const size_t n = len - 4 - 16;   // ciphertext
+      if(!readExact(c, rec, n + 16, VIDEO_SILENT_MS, gen)) { why = videoOn && gen == videoGen ? "cut off" : ""; break; }
+      if(s != seq + 1) { why = "sequence gap"; break; }
+      seq = s;
+      crumbVideo(6);
+      const uint32_t tCrypto = micros();
+      uint8_t mac[32];
+      videoTag(kmac, s, rec, n, mac);
+      if(!sameBytes(mac, rec + n, 16)) { why = "bad tag"; break; }
+      for(size_t b = 0; b * 32 < n; ++b) {
+        uint8_t in[9], ks[32];
+        in[0] = 'V'; putBE(in + 1, s); putBE(in + 5, uint32_t(b));
+        hmac256(kenc, 32, in, 9, ks);
+        for(size_t i = b * 32; i < n && i < b * 32 + 32; ++i) rec[i] ^= ks[i - b * 32];
+      }
+      const uint32_t tDone = micros();
+      portENTER_CRITICAL(&videoLock);
+      ++video.records; video.bytes += n;
+      video.waitUs = tCrypto - tWait; video.cryptoUs = tDone - tCrypto;
+      portEXIT_CRITICAL(&videoLock);
+      if(rec[0] == 'E') { ended = true; why = ""; break; }
+      if(rec[0] != 'F' || n < 7) continue;    // S, K, A (voice, stage 2)
+      const uint32_t t0 = micros();
+      crumbVideo(7);
+      const H263Result r = videoDecoder.decode(rec + 6, n - 6);
+      crumbVideo(8);
+      if(r == H263_OK || r == H263_DAMAGED) videoPublish();
+      crumbVideo(9);
+      const uint32_t us = micros() - t0;
+      portENTER_CRITICAL(&videoLock);
+      if(r == H263_OK || r == H263_DAMAGED) { ++video.pictures; video.decodeUs = us; if(us > video.decodeMaxUs) video.decodeMaxUs = us; }
+      if(r == H263_DAMAGED) ++video.damaged;
+      if(r == H263_NEED_INTRA) ++video.waitedIntra;
+      if(r == H263_UNSUPPORTED) snprintf(video.error, sizeof(video.error), "unsupported %s", videoDecoder.unsupportedWhat());
+      else if(r == H263_BAD) snprintf(video.error, sizeof(video.error), "bad picture");
+      portEXIT_CRITICAL(&videoLock);
+      vTaskDelay(1);   // let the other core-0 tasks run between pictures
+    }
+    crumbVideo(10);
+    c.stop();
+    memset(kenc, 0, sizeof(kenc)); memset(kmac, 0, sizeof(kmac));
+    portENTER_CRITICAL(&videoLock);
+    video.connected = false;
+    if(*why) snprintf(video.error, sizeof(video.error), "%s", why);
+    portEXIT_CRITICAL(&videoLock);
+    if(ended && gen == videoGen) videoOn = false;     // this call has no more pictures
+    else if(videoOn && gen == videoGen) vTaskDelay(pdMS_TO_TICKS(1000));   // dropped mid-call: try again
   }
 }
 }  // namespace
+
+void crumbUi(uint8_t stage) { crumbUiStage = stage; }
+void crumbsBefore(uint32_t& v, uint32_t& u) {
+  static bool read = false; static uint32_t pv = 0, pu = 0;
+  if(!read) {
+    read = true;
+    if(crumbMagic == CRUMB_MAGIC) { pv = crumbVideoStage; pu = crumbUiStage; }
+    crumbMagic = CRUMB_MAGIC; crumbVideoStage = crumbUiStage = 0;
+  }
+  v = pv; u = pu;
+}
+
+void videoStart() {
+  portENTER_CRITICAL(&videoLock);
+  ++videoGen; videoOn = true; video.on = true; videoShown = -1;
+  video.pictures = video.damaged = video.waitedIntra = video.records = video.bytes = 0;
+  video.decodeUs = video.decodeMaxUs = video.waitUs = video.cryptoUs = 0; video.error[0] = 0;
+  portEXIT_CRITICAL(&videoLock);
+  if(videoTaskHandle) xTaskNotifyGive(videoTaskHandle);
+}
+void videoStop() {
+  portENTER_CRITICAL(&videoLock);
+  ++videoGen; videoOn = false; video.on = false; videoShown = -1;
+  portEXIT_CRITICAL(&videoLock);
+}
+uint32_t videoSeq() {
+  portENTER_CRITICAL(&videoLock);
+  const uint32_t s = videoShown >= 0 ? videoPictureSeq : 0;
+  portEXIT_CRITICAL(&videoLock);
+  return s;
+}
+const uint16_t* videoAcquire(int& w, int& h) {
+  portENTER_CRITICAL(&videoLock);
+  const int i = videoShown;
+  if(i >= 0) { videoHeld = i; w = videoW; h = videoH; }
+  portEXIT_CRITICAL(&videoLock);
+  return i >= 0 ? videoPixels[i] : nullptr;
+}
+void videoRelease() {
+  portENTER_CRITICAL(&videoLock);
+  videoHeld = -1;
+  portEXIT_CRITICAL(&videoLock);
+}
+VideoStatus videoStatus() {
+  portENTER_CRITICAL(&videoLock);
+  VideoStatus copy = video;
+  copy.on = videoOn;
+  portEXIT_CRITICAL(&videoLock);
+  return copy;
+}
 
 void lancapBegin(uint16_t port, const char* keyHex) {
   if(!keyHex || strlen(keyHex) != 64 || port == 0 || lancapQueue) return;
@@ -681,6 +1018,8 @@ void lancapBegin(uint16_t port, const char* keyHex) {
   lancapQueue = events; lancapCmdQueue = commands;
   lancap.enabled = true;
   xTaskCreatePinnedToCore(lancapTask, "lancap", 6144, nullptr, 1, nullptr, 0);   // core 0, with the network
+  // Video: idle until a lobby call rings; its memory (about 2 MB PSRAM) is taken on the first call.
+  xTaskCreatePinnedToCore(videoTask, "video", 8192, nullptr, 1, &videoTaskHandle, 0);
 }
 bool lancapPop(char* line, size_t n) {
   LancapLine item;
@@ -709,13 +1048,30 @@ LancapStatus lancapStatus() {
 void wallpadBegin(const char* host, uint16_t port, const char* ssid, const char* password) {
   targetHost = host;
   targetPort = port;
-  useWifi = ssid && *ssid;
+  // A profile saved on the settings screen comes before the build's (local_config.h).
+  bool fromSettings = false;
+  {
+    Preferences p;
+    if(p.begin("wifi", true)) {
+      const String s = p.getString("ssid", ""), w = p.getString("pass", "");
+      if(s.length() && s.length() <= 32 && w.length() <= 64) {
+        snprintf(wifiSsid, sizeof(wifiSsid), "%s", s.c_str()); snprintf(wifiPassword, sizeof(wifiPassword), "%s", w.c_str());
+        fromSettings = true;
+      }
+      p.end();
+    }
+  }
+  if(!fromSettings && ssid && strlen(ssid) <= 32 && (!password || strlen(password) <= 64)) {
+    snprintf(wifiSsid, sizeof(wifiSsid), "%s", ssid); snprintf(wifiPassword, sizeof(wifiPassword), "%s", password ? password : "");
+  }
+  useWifi = *wifiSsid != 0;
+  wifiShared.wifi = useWifi; wifiShared.fromSettings = fromSettings;
+  memcpy(wifiShared.ssid, wifiSsid, sizeof(wifiShared.ssid));
   shared.entrance.gasClosed = shared.entrance.away = shared.entrance.lightsAllOff = -1;  // unknown until announced
   if(!host || !*host) { setState(WALLPAD_NOT_CONFIGURED, 0); return; }
   if(useWifi) {
     // WiFi runs on the ESP32-C6 coprocessor (ESP-Hosted).
-    wifiSsid = ssid;
-    wifiPassword = password;
+    WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { wifiGotIpAt = millis() | 1; }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
     WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
       const uint8_t reason = info.wifi_sta_disconnected.reason;
       if(reason == REASON_ASSOC_LEAVE && ownDisconnect) { ownDisconnect = false; return; }
@@ -738,9 +1094,54 @@ void wallpadBegin(const char* host, uint16_t port, const char* ssid, const char*
   xTaskCreatePinnedToCore(linkTask, "wallpad", 6144, nullptr, 4, nullptr, 0);   // core 0, next to the network stack
 }
 
+// ---- Wi-Fi settings screen API (UI side; the link task does the work) ----
+WifiSetup wifiSetup() {
+  portENTER_CRITICAL(&lock);
+  WifiSetup s = wifiShared;
+  portEXIT_CRITICAL(&lock);
+  s.connected = useWifi && WiFi.status() == WL_CONNECTED;
+  return s;
+}
+
+void wifiScan() {
+  if(!useWifi) return;
+  portENTER_CRITICAL(&lock);
+  if(!wifiShared.scanning && wifiShared.change != WIFI_CHANGE_TRYING) { wifiScanWanted = true; wifiShared.scanning = true; }
+  portEXIT_CRITICAL(&lock);
+}
+
+bool wifiUse(const char* ssid, const char* password) {
+  if(!useWifi || !ssid || !password) return false;   // a wired panel keeps its cable
+  const size_t n = strlen(ssid), p = strlen(password);
+  if(n < 1 || n > 32) return false;
+  if(p == 64) { for(size_t i = 0; i < p; ++i) if(!isxdigit((unsigned char)password[i])) return false; }
+  else if(p && (p < 8 || p > 63)) return false;
+  for(size_t i = 0; i < p; ++i) if(password[i] < 0x20 || password[i] > 0x7E) return false;
+  portENTER_CRITICAL(&lock);
+  const bool busy = wifiShared.change == WIFI_CHANGE_TRYING;
+  if(!busy) {
+    memcpy(wifiReqSsid, ssid, n + 1); memcpy(wifiReqPassword, password, p + 1);
+    wifiRequest = true;
+    wifiShared.change = WIFI_CHANGE_TRYING; wifiShared.reason = 0;
+    memcpy(wifiShared.changeSsid, ssid, n + 1);
+  }
+  portEXIT_CRITICAL(&lock);
+  return !busy;
+}
+
+void wifiForget() {
+  wifiStore("", "");
+  portENTER_CRITICAL(&lock);
+  if(wifiShared.change != WIFI_CHANGE_TRYING) { wifiShared.change = WIFI_CHANGE_RESTART; wifiShared.fromSettings = false; }
+  portEXIT_CRITICAL(&lock);
+}
+
 void wallpadDiagnose(Print& out, const char* targetSsid, bool scan) {
   const WallpadSnapshot s = wallpadSnapshot();
   out.printf("NET|mode|%s\n", useWifi ? "wifi" : "ethernet");
+  const WifiSetup ws = wifiSetup();   // the SSID itself is never printed
+  if(useWifi) out.printf("NET|wifi|profile|%s|change|%u|reason|%u\n", ws.fromSettings ? "settings" : "build",
+                         unsigned(ws.change), unsigned(ws.reason));
   const LancapStatus lc = lancapStatus();
   out.printf("NET|lancap|enabled|%d|beacon|%u|connected|%d|peer|%s|lines|%lu|rejected|%lu|ago_ms|%lu\n",
              lc.enabled, beaconPort, lc.connected, IPAddress(lc.peer).toString().c_str(), (unsigned long)lc.lines,
@@ -756,12 +1157,26 @@ void wallpadDiagnose(Print& out, const char* targetSsid, bool scan) {
   // usually mean a wrong password; 2 auth expired; 201 no AP found; 202 auth fail;
   // 203 association fail; 205 connection fail.
   out.printf("NET|wifi|attempts|%lu|last_disconnect_reason|%u\n", (unsigned long)wifiAttempts, unsigned(wifiReason));
+  {
+    // What the WiFi coprocessor reports (asked over ESP-Hosted): power save 0 none / 1 min modem / 2 max modem,
+    // the PHY of the association (b/g/n/ax bits), and its firmware version (0 = could not ask).
+    wifi_ps_type_t ps = WIFI_PS_NONE;
+    const int psOk = esp_wifi_get_ps(&ps) == ESP_OK;
+    wifi_ap_record_t ap = {};
+    const int apOk = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+    esp_hosted_coprocessor_fwver_t fw = {};
+    esp_hosted_get_coprocessor_fwversion(&fw);
+    out.printf("NET|wifi|ps|%d|phy|%s%s%s%s|channel|%d|cp_fw|%lu.%lu.%lu\n", psOk ? int(ps) : -1,
+               apOk && ap.phy_11b ? "b" : "", apOk && ap.phy_11g ? "g" : "", apOk && ap.phy_11n ? "n" : "",
+               apOk && ap.phy_11ax ? "ax" : "", apOk ? int(ap.primary) : 0,
+               (unsigned long)fw.major1, (unsigned long)fw.minor1, (unsigned long)fw.patch1);
+  }
   if(scan) {
     // Blocking scan; may abort a connection attempt in progress. Use only for diagnosis.
     const int n = WiFi.scanNetworks();
     out.printf("NET|scan|count|%d\n", n);
     for(int i=0; i<n; ++i)
-      if(WiFi.SSID(i) == targetSsid)
+      if(WiFi.SSID(i) == ws.ssid)   // the profile in use (targetSsid: the build's, kept for callers)
         out.printf("NET|scan|target|rssi|%d|channel|%d|auth|%d\n", int(WiFi.RSSI(i)), int(WiFi.channel(i)), int(WiFi.encryptionType(i)));
     WiFi.scanDelete();
   }

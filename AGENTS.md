@@ -7,7 +7,8 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 ## 반드시 지킬 것
 
 1. **월패드 버스 송신은 사용자 승인 범위 안에서만.** 현재 승인된 명령: 난방 켜기/끄기·설정 온도, 가스 잠그기,
-   조명·콘센트 켜기/끄기, 환기. 현관 스위치 흉내(엘리베이터 호출), 인터폰 문 열기, 미확인 헤더 탐색은 **사용자에게 먼저 물을 것**.
+   조명·콘센트 켜기/끄기, 환기. LANcap 중계의 공동현관 통화 받기·문 열기·끊기(`ANSWER`/`OPEN`/`HANGUP`, 음성 없음, 2026-12-08 승인).
+   현관 스위치 흉내(엘리베이터 호출), 버스로 인터폰 문 열기, 미확인 헤더 탐색은 **사용자에게 먼저 물을 것**.
    새 명령은 `wallpad_link.cpp`의 빌더 함수로만 추가하고 `client.write`를 다른 곳에 두지 말 것.
 2. **비공개 정보를 커밋하지 말 것.** EW11 주소·WiFi 이름/비밀번호·날씨 위치는 `HomePanel/local_config.h`(git 제외).
    버스 기록(`tools/rs485-logs/`), 플래시 백업, 제조사 ZIP, 빌드 산출물도 제외. 커밋 전 `git grep`으로 IP·이메일·MAC 확인.
@@ -45,11 +46,13 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 |---|---|
 | `SHOT` | 화면 원시 RGB565 (도구: `tools/screenshot.py`) |
 | `TAP|x|y` | 터치 흉내 |
-| `NET` / `NET SCAN` | 연결 방식·상태·패킷 수·WiFi 끊김 이유·LANcap 링크(연결·상대·줄 수·거절 수) / + 주변 WiFi 개수 |
+| `NET` / `NET SCAN` | 연결 방식·상태·패킷 수·WiFi 끊김 이유·LANcap 링크(연결·상대·줄 수·거절 수)·WiFi 보조 칩(C6) 절전·PHY·펌웨어 버전 / + 주변 WiFi 개수 |
 | `DEV` | 장치별 수신 상태, 마지막 명령 상태 |
 | `ASSETS` | 자원 로드 결과 |
-| `PERF` | 그리기 시간(구간별)·루프 멈춤·메모리·작업별 스택·지도 타일 통계 (최댓값 초기화) |
+| `PERF` | 그리기 시간(구간별)·루프 멈춤·메모리·작업별 스택·지도 타일 통계 (최댓값 초기화), 마지막 재시작 이유·가동 시간, 재시작 직전 영상 작업·UI 단계(`before_reset`), 화면 절전 상태(`screen|awake/dim/off|idle_ms`) |
 | `PAN|dx|dy` | 지도 드래그 한 프레임 흉내(측정용) |
+| `WIFI` / `WIFI FORGET` | Wi-Fi 설정 화면 상태(방식·프로필 settings/build·연결·변경 진행·실패 이유·검색 수, SSID·비밀번호는 출력 안 함) / 화면에서 저장한 프로필 지우기(다시 시작하면 `local_config.h` 값) |
+| `VIDEO` | 공동현관 영상: 연결·크기·그림 수·손상·해독 시간·오류(미지원 annex 포함) |
 
 ## PC 도구
 
@@ -64,6 +67,7 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 | `tools/make_android_assets.py` | 탭 앱 화면 자원(아이콘 PNG·달 지도·배경) |
 
 테스트: `py -3 -m unittest discover -s tools -p "test_*.py"`
+H.263 해독기(`HomePanel/h263.cpp`)를 고치면: `py -3 tools\h263_ref.py` (ffmpeg 해독 결과와 비교, WSL g++ 필요)
 
 안드로이드 탭 앱(`android/`, [android/README.md](android/README.md)): `gradlew assembleDebug testDebugUnitTest`.
 버스 송신은 `link/WallpadLink.kt`의 빌더로만(P4와 같은 승인 범위). 비공개 값은 APK에 넣지 말고 `android_panel.py config`로.

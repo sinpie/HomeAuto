@@ -24,9 +24,20 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
   출입문 호출을 전달. 현재 이 집에서는 엘리베이터·관리실·로비 호출이 월패드의 이더넷(단지 서버) 쪽이라 RS485로는 오지 않음.
 - **LANcap(선택)**: 월패드↔아파트 망 이더넷 탭. 패널이 UDP 비콘(8892)으로 찾아 TCP로 접속, 공유 키 HMAC 상호 인증 뒤
   암호화·인증된 줄을 받음(`wallpad_link.cpp`의 lancap 태스크 → 큐 → UI). 받는 줄: `PING`, `ELEV`, `RING`, `OFFICE`,
-  `WALLPAD`, `WIFI`(LANcap Wi-Fi 신호, 설정 화면 LANcap 칸), `DOOR`(공동현관 호출), `CAR`(차량 입차), `SET`(공유 설정), `ELEVERR`, `OFFICEERR`. 나머지는 버림.
-  반대 방향은 엘리베이터 호출 명령(`CALL|D`/`CALL|U`)과 공유 설정(`SET|loc|위도|경도`): UI → 명령 큐(2칸) → 같은 세션으로
+  `WALLPAD`, `WIFI`(LANcap Wi-Fi 신호, 설정 화면 LANcap 칸), `DOOR`(공동현관 호출), `CAR`(차량 입차), `SET`(공유 설정), `ELEVERR`, `OFFICEERR`,
+  `RES|ANSWER|..`·`RES|OPEN|..`(통화 명령 결과). 나머지는 버림.
+  반대 방향은 엘리베이터 호출 명령(`CALL|D`/`CALL|U`), 공동현관 통화 명령(`ANSWER|<호출기>`·`OPEN`·`HANGUP`, 2단계·음성 없음,
+  사용자 승인 2026-12-08)과 공유 설정(`SET|loc|위도|경도`): UI → 명령 큐(2칸) → 같은 세션으로
   암호화해 보냄, 끊기면 버림(공유 설정은 보낸 뒤 LANcap이 1초 넘게 지나 줄을 보낼 때까지 보관했다가, 그 전에 끊기면 새 링크에 다시 보냄).
+- **공동현관 영상(LANcap, 받기만)**: `DOOR|ring`이 오면 video 태스크가 같은 LANcap의 TCP 8893에 접속(같은 키, 이름표만
+  `VP|`/`VL|`/`venc|`/`vmac|`), 레코드(길이·순번·암호문·태그)를 태그 확인 → 복호 → H.263 그림을 `h263.cpp`로 풀어
+  RGB565 버퍼 3개 중 비어 있는 것에 넣음(UI가 그리는 것·보이는 것과 겹치지 않음). UI는 새 그림이 올 때만 다시 그림.
+  다른 기기가 받거나 끝나거나(`E` 레코드, `DOOR|talk/open/end`) 알림을 닫으면 끊음. 이 패널이 받은 통화는 계속 받음.
+  영상 링크로 패널은 AUTH 뒤로 아무것도 보내지 않음(음성 `A` 레코드는 무시).
+- **공동현관 통화(app.cpp)**: `받기` → `ANSWER` → `RES|ANSWER|OK`면 통화 중(`문 열기`·`끊기`). `RES|OPEN|SENT` 뒤 10초에
+  `HANGUP`(다시 SENT면 다시 셈), `DOOR|end`면 취소. 결과 30초 없으면 끊기. 통화 중 LANcap 링크가 끊기면 10초 안에
+  새 링크로 `RES|ANSWER|OK`가 다시 와야 계속(LANcap은 같은 주소의 재접속을 5초 기다림 → 10초 넘게 이어졌던 링크가
+  끊기면 lancap 태스크가 다음 비콘에 바로 다시 붙음).
 - **설정 공유**: 패널(P4·탭)에서 위치를 고르면 `SET|loc|위도|경도`를 보내고, LANcap 브로커가 최신 값을 저장(`SETTINGS_FILE`)해
   다른 모든 패널에 전달, 나중에 연결한 패널에도 보냄. 받은 값은 적용만 하고 다시 보내지 않음. P4 → 탭, 탭 → P4 둘 다
   실기기 확인. 실제 LANcap 보드와 패널 사이 인증·수신은 확인됨.
@@ -42,11 +53,12 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
 | `HomePanel.ino` | 비어 있음(진입점은 `app.cpp`; Arduino 자동 프로토타입 회피) |
 | `app.cpp` | UI 상태, 페이지(홈·날씨·보일러·제어·방문 호출·설정), 터치, USB 시리얼 프로토콜, `setup()`/`loop()` |
 | `gfx.cpp/.h` | 소프트웨어 렌더러: RGB565 알파 블렌딩, 안티앨리어싱 둥근 사각형(SDF), 4비트 글꼴·아이콘, 공용 색 |
-| `panel.cpp/.h` | MIPI-DSI(JD9165) 패널, 프레임 버퍼 2개 + vsync 전환, 백라이트, GT911 터치(I2C) |
+| `panel.cpp/.h` | MIPI-DSI(JD9165) 패널, 프레임 버퍼 2개 + vsync 전환, 백라이트(0 = 끔, 화면 절전은 `app.cpp`), GT911 터치(I2C) |
 | `assets.cpp/.h`, `assets_data.h`, `font_data.h` | `ffat` 파티션의 화면 자원(배경·아이콘·글꼴)을 mmap. `assets_data.h`는 생성 파일(아이콘 ID) |
-| `wallpad_link.cpp/.h` | 네트워크(WiFi/이더넷), EW11 TCP 연결, SDS 패킷 해석, 장치 상태, 명령 송신(화이트리스트, 장치별 마지막 값 대기열, 간격·횟수 제한), LANcap 링크(비콘 발견, HMAC-SHA256 인증·암호화, 이벤트 줄 수신, 엘리베이터 호출 명령 송신) |
+| `wallpad_link.cpp/.h` | 네트워크(WiFi/이더넷), EW11 TCP 연결, SDS 패킷 해석, 장치 상태, 명령 송신(화이트리스트, 장치별 마지막 값 대기열, 간격·횟수 제한), LANcap 링크(비콘 발견, HMAC-SHA256 인증·암호화, 이벤트 줄 수신, 엘리베이터 호출 명령 송신), Wi-Fi 설정(검색, 새 프로필 30초 시도 → 저장 또는 이전으로 복귀, Preferences `wifi`) |
 | `weather.cpp/.h` | 위치(저장값 → 설정값 → IP 추정), NTP, Open-Meteo 예보(ECMWF, 실패 시 2→30분 간격), 지명·장소 검색, 일식·월식 탐색, 해·달 경로(뜰 때~질 때 한 번, 72점: 해는 오늘, 달은 지금/다음) |
 | `astro.cpp/.h` | 해·달(Meeus 저정밀 급수)·행성(JPL 근사 요소, 세차 보정) 위치, 방위·고도, 뜨고 지는 시각, 달 위상, 일식·월식 탐색과 그리기용 기하 |
+| `h263.cpp/.h` | H.263 기본형 해독기(I·P 그림, 반화소 움직임, GOB 머리말; sub-QCIF~4CIF). annex(UMV·SAC·AP·PB·H.263+)는 "미지원"으로 알림. 아두이노 없이 PC에서도 빌드(`tools/h263_ref.py`가 ffmpeg 결과와 비교) |
 | `geo_map.cpp/.h` | 위치 설정 지도: Esri 도로(≤13단계)/위성(14~17) 타일 JPEG를 하드웨어로 풀고, 위성 위에 도로·지명 PNG(ROM miniz로 해제)를 합성, PSRAM 40장 캐시. TLS 연결 재사용 |
 | `board_config.h` | 화면·핀 상수, `local_config.h`(비공개) 포함 |
 | `panel_variant.h`, `panel_select.h` | 패널 New/Old 선택(`panel_select.h`는 `build.ps1`이 생성, git 제외) |
@@ -55,7 +67,7 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
 ## 태스크와 데이터 흐름
 
 ```
-코어 0: wallpad(우선순위 4), weather(1), map(1), lancap(1) — 코어 1: UI 루프(Arduino loopTask)만.
+코어 0: wallpad(우선순위 4), weather(1), map(1), lancap(1), video(1, 공동현관 호출 중에만) — 코어 1: UI 루프(Arduino loopTask)만.
 
 [wallpad 태스크]  EW11 TCP 수신 → 패킷 분리(체크섬) → 상태(shared) 갱신 ─┐   (명령은 30ms 조용한 빈 슬롯에 송신,
                                                                        │    우리 패킷 직후의 응답만 성공으로 인정,

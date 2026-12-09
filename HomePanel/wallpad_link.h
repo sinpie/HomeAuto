@@ -117,6 +117,33 @@ bool wallpadLight(uint8_t group, bool on);                // AC 7A GR TG (group 
 bool wallpadOutletPower(uint8_t outlet, bool on);         // C6 6E GR TG 00 00 00 00 00
 bool wallpadVent(uint8_t code);                           // C2 4F ZZ 00 00: 06 off, 05 on, 04 auto, 03/02/01 speed 1/2/3
 
+// Wi-Fi profile from the settings screen (Preferences "wifi"), used instead of local_config.h when set.
+// Scanning and changing networks run on core 0 (the link task); the UI only asks and reads wifiSetup().
+// A new profile is tried for WIFI_TRY_MS: kept (and stored) only once it gets an address on that network,
+// otherwise the previous profile comes back. On Ethernet the profile is stored and used after a restart.
+constexpr int WIFI_SCAN_MAX = 8;
+constexpr uint32_t WIFI_TRY_MS = 30000;
+struct WifiNet { char ssid[33]; int8_t rssi; bool open; };
+enum WifiChange : uint8_t { WIFI_CHANGE_IDLE, WIFI_CHANGE_TRYING, WIFI_CHANGE_OK, WIFI_CHANGE_FAILED, WIFI_CHANGE_RESTART };
+struct WifiSetup {
+  bool wifi;                  // running on Wi-Fi (false: Ethernet)
+  bool fromSettings;          // the profile in use came from the settings screen (not local_config.h)
+  bool connected;             // associated and addressed
+  char ssid[33];              // the profile in use ("" on Ethernet)
+  bool scanning;
+  uint32_t scanSeq;           // changes with every finished scan
+  int count;                  // networks found (strongest first, one entry per name)
+  WifiNet nets[WIFI_SCAN_MAX];
+  WifiChange change;          // the last change asked for
+  char changeSsid[33];
+  uint8_t reason;             // FAILED: the driver's last disconnect reason
+};
+WifiSetup wifiSetup();
+void wifiScan();                                       // Wi-Fi only; ignored while a scan or a change runs
+// Checks the input (name 1..32 bytes; password empty, 8..63 printable ASCII, or 64 hex digits). false: refused.
+bool wifiUse(const char* ssid, const char* password);
+void wifiForget();                                     // back to local_config.h after a restart
+
 // Debug (serial "NET", "NET SCAN"): link details and the last WiFi disconnect reason.
 // With scan, also reports how many networks are visible and whether the configured
 // SSID is among them (other names are never printed). The scan blocks for seconds.
@@ -126,7 +153,8 @@ void wallpadDiagnose(Print& out, const char* wifiSsid, bool scan);
 // LANcap event link: the panel listens for LANcap's UDP beacon, connects to it over TCP, proves it holds
 // the shared 32-byte key and checks that LANcap does too (HMAC-SHA256 handshake; the key is never sent),
 // then receives authenticated, encrypted event lines. Only event lines (PING, ELEV|.., ELEVERR, RING|..,
-// OFFICE|.., OFFICEERR, WALLPAD|..) are passed on; a bad tag or sequence drops the link. After the AUTH
+// OFFICE|.., OFFICEERR, WALLPAD|.., SET|.., WIFI|.., DOOR|.., CAR|.., RES|ANSWER|.., RES|OPEN|..) are passed on;
+// a bad tag or sequence drops the link. After the AUTH
 // line the panel sends only commands (lancapSend).
 struct LancapStatus {
   bool enabled;          // a valid key is configured
@@ -146,3 +174,28 @@ void lancapRedial();
 // delivered later). The reply comes back as an event line (ELEV|.. or ELEVERR).
 bool lancapSend(const char* text);
 LancapStatus lancapStatus();
+
+// LANcap video (receive only): the lobby door station's H.263 pictures while a call rings, over TCP 8893 to the
+// LANcap the event link is connected to (same key, its own handshake labels). Decoded on core 0 (h263.cpp) into
+// RGB565 pictures of at most VIDEO_BOX_W x VIDEO_BOX_H (QCIF shown twice as large, 4CIF half).
+constexpr int VIDEO_BOX_W = 352, VIDEO_BOX_H = 288;
+void videoStart();   // a lobby call rings: connect and show its pictures (until videoStop() or LANcap's end record)
+void videoStop();    // the call was answered, ended, or the popup closed: disconnect, forget the picture
+uint32_t videoSeq(); // changes with every new picture (0 = none since videoStart)
+// The newest picture, held until videoRelease() (the decoder writes another buffer meanwhile). nullptr: none.
+const uint16_t* videoAcquire(int& w, int& h);
+void videoRelease();
+struct VideoStatus {
+  bool on, connected;
+  uint32_t pictures, damaged, waitedIntra, records, bytes;
+  uint16_t w, h;
+  uint32_t decodeUs, decodeMaxUs;   // last and longest picture (decode + colour conversion)
+  uint32_t waitUs, cryptoUs;        // last record: waiting for its bytes, tag check + decryption
+  char error[32];                   // last connect/handshake/stream problem, or the annex not supported
+};
+VideoStatus videoStatus();
+
+// Debug breadcrumbs kept across a panic restart (RTC memory, not cleared at boot): the video task's and the UI's last
+// stage. crumbUi() is set by app.cpp; crumbsBefore() gives the values the previous run left (read once at the first call).
+void crumbUi(uint8_t stage);
+void crumbsBefore(uint32_t& video, uint32_t& ui);

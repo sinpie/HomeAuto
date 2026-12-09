@@ -33,6 +33,7 @@ void glass(int x,int y,int w,int h,int r,unsigned alpha=168);  // translucent ca
 void glassBegin(const uint16_t* background, int key);
 bool glassEnd();
 void divider(int x,int y,int w);
+void blit(int x,int y,const uint16_t* px,int w,int h,int stride);   // opaque RGB565 image (video), clipped
 
 uint32_t nextChar(const char*& s);  // UTF-8 decode
 const Glyph* findGlyph(const Font& f,uint32_t c);

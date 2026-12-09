@@ -35,7 +35,7 @@ class LancapLink(private val net: NetworkInfo) {
         const val SILENT_MS = 30000L  // LANcap pings every 10 s: drop after 30 s without a frame
         const val RETRY_MS = 5000L    // after a failed or dropped connection
         const val SETUP_RETRY_MS = 2000L   // over the Wi-Fi setup network (the user is waiting)
-        const val POLL_MS = 50        // read wait: a queued command goes out within this
+        const val READ_MS = 1000      // read wait (commands go out from the writer thread, not between reads)
         private val BEACON = Regex("""LANCAP\|1\|(\d{1,5})""")
 
         fun lancapEvent(s: String) = s == "PING" || s == "ELEVERR" || s == "OFFICEERR" ||
@@ -153,7 +153,10 @@ class LancapLink(private val net: NetworkInfo) {
             key = k; this.beaconPort = beaconPort; configGen++
             status = status.copy(enabled = k != null && beaconPort in 1..65535)
         }
-        if (thread == null) thread = Thread({ task() }, "lancap").apply { isDaemon = true; start() }
+        if (thread == null) {
+            thread = Thread({ task() }, "lancap").apply { isDaemon = true; start() }
+            Thread({ writer() }, "lancap-tx").apply { isDaemon = true; start() }
+        }
     }
     fun status(): LancapStatus = synchronized(lock) { status }
     fun pop(): String? = events.poll()
@@ -191,11 +194,21 @@ class LancapLink(private val net: NetworkInfo) {
     private class Session(val socket: Socket, val input: InputStream, val output: OutputStream, var txSeq: Long = 0,
                           var kenc: ByteArray = ByteArray(0), var kmac: ByteArray = ByteArray(0), var authed: Boolean = false)
 
-    private fun pump(s: Session) {
-        if (!s.authed) return
-        val cmd = commands.poll() ?: return
-        val frame = commandFrame(cmd, ++s.txSeq, s.kenc, s.kmac) + "\n"
-        s.output.write(frame.toByteArray()); s.output.flush()
+    // The live, authenticated session (null between sessions). Commands are written by their own thread the moment they
+    // are queued, so the reader can wait long (it used to wake every 50 ms to look for commands: CPU and battery).
+    @Volatile private var live: Session? = null
+    private fun writer() {
+        while (true) {
+            val cmd = try { commands.take() } catch (_: InterruptedException) { return }
+            val s = live ?: continue   // no link: dropped, never sent later
+            try {
+                synchronized(s) {
+                    if (!s.authed) return@synchronized
+                    val frame = commandFrame(cmd, ++s.txSeq, s.kenc, s.kmac) + "\n"
+                    s.output.write(frame.toByteArray()); s.output.flush()
+                }
+            } catch (_: Exception) { try { s.socket.close() } catch (_: Exception) {} }   // the reader sees it and redials
+        }
     }
     // One line (without \r\n) within timeoutMs. null: timeout, closed, or longer than cap-1.
     private fun readLine(s: Session, cap: Int, timeoutMs: Long): String? {
@@ -204,7 +217,7 @@ class LancapLink(private val net: NetworkInfo) {
         while (nowMs() - start < timeoutMs) {
             val ch = try { s.input.read() } catch (_: SocketTimeoutException) { -2 }
             if (ch == -1) return null
-            if (ch == -2) { pump(s); continue }
+            if (ch == -2) continue
             if (ch == '\r'.code) continue
             if (ch == '\n'.code) return sb.toString()
             if (sb.length >= cap - 1) return null
@@ -280,7 +293,7 @@ class LancapLink(private val net: NetworkInfo) {
                 tried = true; lastTry = nowMs()
                 val sock = try { rt?.socket() ?: Socket() } catch (_: Exception) { Thread.sleep(1000); continue }
                 try { sock.connect(InetSocketAddress(from, port), 3000) } catch (_: Exception) { sock.close(); continue }
-                sock.tcpNoDelay = true; sock.soTimeout = POLL_MS
+                sock.tcpNoDelay = true; sock.soTimeout = READ_MS
                 // buffered: lines are read a byte at a time (a timeout leaves the buffer as it was)
                 val s = Session(sock, sock.getInputStream().buffered(1024), sock.getOutputStream())
                 val gen = configGen
@@ -291,6 +304,7 @@ class LancapLink(private val net: NetworkInfo) {
                     redialFlag = false
                     commands.clear()
                     s.authed = true
+                    live = s
                     sessions++
                     set(true, from.hostAddress ?: "")
                     var seq = 1L
@@ -307,7 +321,8 @@ class LancapLink(private val net: NetworkInfo) {
                     if (s.authed) again = from to port
                 } finally {
                     set(false, "")      // first: send() refuses from here on
-                    s.authed = false
+                    live = null
+                    synchronized(s) { s.authed = false }   // a write under way finishes first; none after this
                     commands.clear()    // a command that never got out is dropped, not sent later
                     try { sock.close() } catch (_: Exception) {}
                     s.kenc.fill(0); s.kmac.fill(0)

@@ -95,7 +95,8 @@ void panelAcquireBack() {
 void panelBrightness(uint8_t percent) {
   static bool attached = false;
   if (!attached) attached = ledcAttach(LCD_BACKLIGHT_PIN, 20000, 8);
-  if (attached) ledcWrite(LCD_BACKLIGHT_PIN, uint32_t(constrain(percent, 10, 100)) * 255 / 100);
+  // 0 = backlight off (idle screen); otherwise at least 10 % so the screen stays readable.
+  if (attached) ledcWrite(LCD_BACKLIGHT_PIN, percent ? uint32_t(constrain(percent, 10, 100)) * 255 / 100 : 0);
   else digitalWrite(LCD_BACKLIGHT_PIN, HIGH);
 }
 

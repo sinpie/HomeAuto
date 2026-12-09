@@ -2,6 +2,7 @@
 #include <algorithm>
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include <Preferences.h>
 #include <sys/time.h>
 #include "board_config.h"
@@ -69,10 +70,34 @@ struct Ring { uint8_t door; uint64_t at; char note[40]; };   // UTF-8 (Hangul 3 
 Ring rings[8];
 int ringCount = 0, activeRing = -1;
 bool activeFromLancap = false;   // the popup is a LANcap lobby call: it closes when the call is answered elsewhere or ends
+bool activeRingLancap = false;   // the popup came from LANcap's RING|n (its DOOR|ring follows)
 uint32_t totalRings = 0, seenRings = 0;   // all calls ever / calls the calls page has shown
 uint64_t activeRingAt = 0, lastRingAt[3] = {};
 
 int page = HOME, brightness = 80;
+// Idle screen (power): no touch for SCREEN_DIM_MS -> dimmed, for SCREEN_OFF_MS -> backlight off. A touch on a dimmed or
+// dark screen only wakes it (no button is pressed by it); a visitor call wakes it and keeps it awake while it shows.
+enum ScreenPower : uint8_t { SCREEN_AWAKE, SCREEN_DIM, SCREEN_OFF };
+constexpr uint32_t SCREEN_DIM_MS = 60000, SCREEN_OFF_MS = 300000;
+constexpr int SCREEN_DIM_PERCENT = 10;
+ScreenPower screenPower = SCREEN_AWAKE;
+uint32_t lastActivity = 0;
+// A touch or a call: the screen at its brightness again. true: it was dimmed or dark (the touch only woke it).
+bool screenWake() {
+  lastActivity = millis();
+  if(screenPower == SCREEN_AWAKE) return false;
+  screenPower = SCREEN_AWAKE;
+  panelBrightness(activeRing >= 0 ? 100 : brightness);
+  return true;
+}
+void screenIdle() {
+  if(activeRing >= 0) { lastActivity = millis(); return; }   // a call's popup stays lit
+  const uint32_t idle = millis() - lastActivity;
+  if(idle >= SCREEN_OFF_MS && screenPower != SCREEN_OFF) { screenPower = SCREEN_OFF; panelBrightness(0); }
+  else if(idle >= SCREEN_DIM_MS && screenPower == SCREEN_AWAKE) {
+    screenPower = SCREEN_DIM; panelBrightness(std::min(brightness, SCREEN_DIM_PERCENT));
+  }
+}
 bool gasConfirm = false;           // "close the gas valve?" popup
 uint32_t demoGasDoneAt = 0;
 bool demo = false, bridge = false, touchOk = false, dirty = true;
@@ -178,41 +203,121 @@ void addLog(int kind, const char* note = "") {
   ++totalRings;
   dirty = true;
 }
+// Stage 2 (user 2026-12-08, no voice on the P4): this panel can take a LANcap lobby call (ANSWER|<station>), open the
+// door (OPEN) and hang up (HANGUP). Results only from LANcap's RES|ANSWER|.. / RES|OPEN|.. lines; RES|OPEN|SENT means
+// the door station's TCP took OPEN (whether the door opened is not known). 10 s after the last SENT the panel hangs up
+// (user decision: ending the call after opening is the pad's job, not LANcap's).
+enum DoorTalk : uint8_t { TALK_NONE, TALK_ANSWERING, TALK_ON };
+DoorTalk doorTalk = TALK_NONE;
+uint32_t doorTalkAt = 0;     // millis() of ANSWER (no result within DOOR_ANSWER_WAIT_MS: give up and hang up)
+uint32_t doorOpenAt = 0;     // millis() of the OPEN waiting for its result (0 = none)
+uint32_t doorHangupAt = 0;   // millis() of the last RES|OPEN|SENT (0 = none): HANGUP DOOR_HANGUP_MS later
+char doorStatus[96] = "";    // the popup's status line: the last refusal or problem (Hangul is 3 bytes a character)
+uint32_t doorLinkLostAt = 0; // millis() the LANcap link went away during the call (0 = link fine)
+constexpr uint32_t DOOR_HANGUP_MS = 10000, DOOR_ANSWER_WAIT_MS = 30000, DOOR_OPEN_WAIT_MS = 6000, DOOR_RELINK_MS = 10000;
+void doorTalkReset() { doorTalk = TALK_NONE; doorOpenAt = doorHangupAt = doorLinkLostAt = 0; doorStatus[0] = 0; }
+uint32_t doorHangupLeftMs() {   // until the auto hang-up (0 = due); signed: doorHangupAt may be 1 ms ahead (| 1)
+  const int32_t gone = int32_t(millis() - doorHangupAt);
+  return gone <= 0 ? DOOR_HANGUP_MS : gone >= int32_t(DOOR_HANGUP_MS) ? 0 : DOOR_HANGUP_MS - uint32_t(gone);
+}
+
 void addRing(int door) {   // a door call: logged, popup, screen woken
   addLog(door);
+  if(doorTalk != TALK_NONE) return;   // this panel is in a lobby call: logged only, the call's screen stays
   const uint64_t now = rings[0].at;
   if(door < 3) lastRingAt[door] = now;
-  activeRing = door; activeRingAt = now; activeFromLancap = false;
+  if(activeFromLancap) videoStop();   // the lobby call's popup is replaced by this one
+  activeRing = door; activeRingAt = now; activeFromLancap = false; activeRingLancap = false;
   pickerTouchReset = true;
+  screenPower = SCREEN_AWAKE; lastActivity = millis();
   panelBrightness(100);  // Wake the screen for a visitor call.
 }
-void dismissRing() { activeRing = -1; activeFromLancap = false; panelBrightness(brightness); dirty = true; pickerTouchReset = true; }
+void dismissRing() {
+  if(activeFromLancap) videoStop();
+  doorTalkReset();
+  activeRing = -1; activeFromLancap = false; panelBrightness(brightness); dirty = true; pickerTouchReset = true;
+  screenPower = SCREEN_AWAKE; lastActivity = millis();   // the idle time counts from the call's end
+}
 
-// LANcap lobby door calls (receive only, stage 1): DOOR|ring|<station>, DOOR|talk|<station>|<by>,
+// LANcap lobby door calls: DOOR|ring|<station>, DOOR|talk|<station>|<by>,
 // DOOR|open|<station>|<by>, DOOR|end|<station>. A station LANcap knows also sends RING|<n> just before DOOR|ring:
 // that popup is this call. Only the device that answers keeps the call, so the popup closes when it is answered
 // elsewhere or ends; the log entry notes what happened.
 char doorStation[12] = "";   // station of the LANcap door call in progress
+uint64_t doorCallAt = 0;     // its log entry (by time: newer entries may come in during the call)
+Ring* doorCallEntry() {
+  for(int i = 0; i < ringCount; ++i) if(rings[i].at == doorCallAt && rings[i].door <= DOOR_LOBBY_OTHER) return &rings[i];
+  return nullptr;
+}
 void lancapDoor(const char* s) {
   char what[8] = "", st[12] = "", by[12] = "";
   if(sscanf(s, "%7[^|]|%11[^|]|%11s", what, st, by) < 2) return;
   if(!strcmp(what, "ring")) {
+    if(doorTalk != TALK_NONE) return;   // in a call here (LANcap leaves a second call to the wallpad anyway)
     snprintf(doorStation, sizeof(doorStation), "%s", st);
-    if(!(activeRing >= 0 && nowMs() - activeRingAt < 3000)) addRing(DOOR_LOBBY_OTHER);   // no RING index for it
-    activeFromLancap = true;
+    // The popup of the RING|n LANcap sent just before (or the bus's common-door bell) is this call; any other
+    // popup (home door, ...) is a different visitor, so this one gets its own entry.
+    const bool same = activeRing >= 0 && nowMs() - activeRingAt < 3000 && (activeRingLancap || activeRing == DOOR_LOBBY);
+    if(!same) addRing(DOOR_LOBBY_OTHER);   // no RING index for it
+    activeFromLancap = true; doorCallAt = activeRingAt;
+    videoStart();   // the door station's camera, while it rings
     return;
   }
   if(strcmp(st, doorStation)) return;   // not the call shown
-  const bool callEntry = ringCount && rings[0].door <= DOOR_LOBBY_OTHER;
+  Ring* entry = doorCallEntry();
   const bool wallpad = !strcmp(by, "wallpad");
   if(!strcmp(what, "talk") || !strcmp(what, "open")) {
-    if(callEntry) snprintf(rings[0].note, sizeof(rings[0].note), "%s에서 %s", wallpad ? "월패드" : "다른 기기",
-                           what[0] == 't' ? "받음" : "문 열림");
+    if(entry) snprintf(entry->note, sizeof(entry->note), "%s에서 %s", wallpad ? "월패드" : "다른 기기",
+                       what[0] == 't' ? "받음" : "문 열림");
   } else if(!strcmp(what, "end")) {
-    if(callEntry && !rings[0].note[0]) snprintf(rings[0].note, sizeof(rings[0].note), "받지 않음");
+    if(entry && !entry->note[0]) snprintf(entry->note, sizeof(entry->note), "받지 않음");
     doorStation[0] = 0;
   } else return;
   if(activeFromLancap && activeRing >= 0) dismissRing();
+  dirty = true;
+}
+// This panel's call ends (the user, the 10 s after opening, or no answer): HANGUP, then the popup closes at once
+// (LANcap's DOOR|end follows; it also ends the call by itself if this panel's link is gone for 5 s).
+void doorHangup() {
+  if(!lancapSend("HANGUP")) notice("LANcap 연결이 없어 끊기를 보내지 못했습니다");
+  dismissRing();
+}
+const char* doorReason(const char* why) {   // RES|..|FAIL / DENY reasons people can act on; others as LANcap names them
+  if(!strcmp(why, "off")) return "LANcap 통화 중계가 꺼져 있음";
+  if(!strcmp(why, "novideo")) return "영상 연결 없음";
+  if(!strcmp(why, "notlearned") || !strcmp(why, "format")) return "아직 받는 방법을 배우지 못함";
+  if(!strcmp(why, "busy")) return "월패드가 보내는 중, 다시 눌러 주세요";
+  if(!strcmp(why, "timeout")) return "공동현관 응답 없음";
+  if(!strcmp(why, "nocall") || !strcmp(why, "over") || !strcmp(why, "gone")) return "통화가 이미 끝남";
+  if(!strcmp(why, "station")) return "이 현관은 문 열기 불가";
+  return why;
+}
+// RES|ANSWER|OK, RES|ANSWER|LOST|<wallpad|panel>, RES|ANSWER|FAIL|<reason>, RES|OPEN|SENT, RES|OPEN|DENY|<reason>
+void lancapRes(const char* s) {
+  if(activeRing < 0 || !activeFromLancap || doorTalk == TALK_NONE) return;   // not for a call this panel is taking
+  char what[8] = "", res[8] = "", why[16] = "";
+  if(sscanf(s, "%7[^|]|%7[^|]|%15s", what, res, why) < 2) return;
+  Ring* entry = doorCallEntry();
+  if(!strcmp(what, "ANSWER")) {
+    if(!strcmp(res, "OK")) {   // also again after this panel's link came back during the call
+      if(doorTalk == TALK_ANSWERING) {
+        doorTalk = TALK_ON; doorStatus[0] = 0;
+        if(entry) snprintf(entry->note, sizeof(entry->note), "이 패널에서 받음");
+      } else if(doorLinkLostAt) { doorLinkLostAt = 0; doorStatus[0] = 0; }   // the call survived the reconnect
+    } else if(doorTalk == TALK_ANSWERING) {
+      doorTalk = TALK_NONE;
+      if(!strcmp(res, "LOST")) snprintf(doorStatus, sizeof(doorStatus), "%s에서 먼저 받았습니다",
+                                        strcmp(why, "wallpad") ? "다른 패널" : "월패드");
+      else snprintf(doorStatus, sizeof(doorStatus), "받을 수 없음: %s", doorReason(why));
+    } else return;
+  } else if(!strcmp(what, "OPEN") && doorTalk == TALK_ON) {
+    doorOpenAt = 0;
+    if(!strcmp(res, "SENT")) {   // the count starts again from the last SENT
+      doorHangupAt = millis() | 1; doorStatus[0] = 0;
+      if(entry) snprintf(entry->note, sizeof(entry->note), "이 패널에서 문 열기 보냄");
+    } else if(!strcmp(why, "toosoon")) snprintf(doorStatus, sizeof(doorStatus), "3초 뒤 다시 눌러 주세요");
+    else snprintf(doorStatus, sizeof(doorStatus), "문 열기 거절: %s", doorReason(why));
+  } else return;
   dirty = true;
 }
 // LANcap car alerts: CAR|in|<hh:mm>|<4 digits> (entering) or CAR|?|.. (a kind not seen before). Logged only.
@@ -1085,7 +1190,7 @@ void drawWeather() {
   char t[16]; snprintf(t, sizeof(t), "%d°", int(lroundf(weather.temp)));
   text(332, 146, t, TEXT, FONT_DISPLAY);
   text(332, 200, conditionText(), TEXT);
-  char line[64];
+  char line[128];   // footer: place + age + " · 갱신 실패" (Hangul is 3 bytes a character)
   const int today0 = todayIndex();
   const WeatherDay& today = weather.days[today0];
   snprintf(line, sizeof(line), "최고 %d° · 최저 %d° · 체감 %d°", today.tmax, today.tmin, int(lroundf(weather.feels)));
@@ -1175,6 +1280,7 @@ void pickerZoom(int d) {
   picker.cx *= k; picker.cy *= k; picker.zoom = z; pickerNormalize();
 }
 void drawSearch();
+void drawKeyboard();
 bool searchOpen();
 void drawPicker() {
   picker.gen = mapGeneration();
@@ -1276,7 +1382,9 @@ void compose(const uint32_t* keys, int n, char* out, size_t size) {
 }
 
 enum KeyCode : uint32_t { KEY_SHIFT = 1, KEY_BACK = 2, KEY_LANG = 3, KEY_SEARCH = 4 };
-struct Keyboard { bool open = false, hangul = true, shift = false; uint32_t keys[48]; int count = 0; } kb;
+// sym: the symbol rows (Wi-Fi passwords). wifi: the Wi-Fi screen's layout (language key cycles ABC -> #+= -> 한글,
+// "." instead of ",", "연결" instead of "검색"); kb.open is the location search only.
+struct Keyboard { bool open = false, hangul = true, shift = false, sym = false, wifi = false; uint32_t keys[48]; int count = 0; } kb;
 bool searchOpen() { return kb.open; }
 PlaceResult results[4];
 int resultCount = 0;
@@ -1289,7 +1397,9 @@ template<class F> void forEachKey(F f) {
   static const char* const KO[2][3] = {{"ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔ", "ㅁㄴㅇㄹㅎㅗㅓㅏㅣ", "ㅋㅌㅊㅍㅠㅜㅡ"},
                                        {"ㅃㅉㄸㄲㅆㅛㅕㅑㅒㅖ", "ㅁㄴㅇㄹㅎㅗㅓㅏㅣ", "ㅋㅌㅊㅍㅠㅜㅡ"}};
   static const char* const EN[2][3] = {{"qwertyuiop", "asdfghjkl", "zxcvbnm"}, {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"}};
-  const char* const* rows = kb.hangul ? KO[kb.shift] : EN[kb.shift];
+  // Every printable ASCII symbol is on the two symbol pages (shift: the first row differs).
+  static const char* const SYM[2][3] = {{"!@#$%^&*()", "-_=+/\\|:;", "'\"<>?,."}, {"~`[]{}!@#$", "-_=+/\\|:;", "'\"<>?,."}};
+  const char* const* rows = kb.sym ? SYM[kb.shift] : kb.hangul ? KO[kb.shift] : EN[kb.shift];
   auto keyRow = [&](const char* chars, float x, int y) {
     while(*chars) {
       const char* start = chars;
@@ -1308,11 +1418,13 @@ template<class F> void forEachKey(F f) {
   f("", KEY_SHIFT, KB_MARGIN, y3, int(wide), KB_KEY_H);
   keyRow(rows[2], KB_MARGIN + wide + KB_GAP, y3);
   f("", KEY_BACK, int(SCREEN_W - KB_MARGIN - wide), y3, int(wide), KB_KEY_H);
-  f(kb.hangul ? "ABC" : "한글", KEY_LANG, KB_MARGIN, y4, int(wide), KB_KEY_H);
+  const char* lang = !kb.wifi ? (kb.hangul ? "ABC" : "한글") : kb.sym ? "한글" : kb.hangul ? "ABC" : "#+=";
+  f(lang, KEY_LANG, KB_MARGIN, y4, int(wide), KB_KEY_H);
   f("-", '-', int(KB_MARGIN + wide + KB_GAP), y4, int(KB_UNIT), KB_KEY_H);
   f("띄어쓰기", ' ', int(KB_MARGIN + wide + KB_GAP + step), y4, int(5 * KB_UNIT + 4 * KB_GAP), KB_KEY_H);
-  f(",", ',', int(KB_MARGIN + wide + KB_GAP + 6 * step), y4, int(KB_UNIT), KB_KEY_H);
-  f("검색", KEY_SEARCH, int(SCREEN_W - KB_MARGIN - wide), y4, int(wide), KB_KEY_H);
+  if(kb.wifi) f(".", '.', int(KB_MARGIN + wide + KB_GAP + 6 * step), y4, int(KB_UNIT), KB_KEY_H);
+  else f(",", ',', int(KB_MARGIN + wide + KB_GAP + 6 * step), y4, int(KB_UNIT), KB_KEY_H);
+  f(kb.wifi ? "연결" : "검색", KEY_SEARCH, int(SCREEN_W - KB_MARGIN - wide), y4, int(wide), KB_KEY_H);
 }
 
 // Text cut to a width (".." when shortened).
@@ -1366,12 +1478,16 @@ void drawSearch() {
       fitText(68, ry + 26 - tf.height / 2, 920, results[i].name, TEXT, tf);
     }
   }
-  // keyboard: opaque, so its image depends only on the layout state; drawn once per state
+  drawKeyboard();
+}
+
+// The keyboard: opaque, so its image depends only on the layout state; drawn once per state.
+void drawKeyboard() {
   const int kbTop = KB_TOP - 12;
   const size_t kbBytes = size_t(SCREEN_H - kbTop) * SCREEN_W * 2;
   static uint16_t* kbImage = nullptr;
   static int kbState = -1;
-  const int state = (kb.hangul ? 2 : 0) | (kb.shift ? 1 : 0);
+  const int state = (kb.hangul ? 2 : 0) | (kb.shift ? 1 : 0) | (kb.sym ? 4 : 0) | (kb.wifi ? 8 : 0);
   if(kbImage && kbState == state) { memcpy(frame + kbTop * SCREEN_W, kbImage, kbBytes); return; }
   shape(0, kbTop, SCREEN_W, SCREEN_H - kbTop, 0, GLASS, 256);
   forEachKey([&](const char* label, uint32_t code, int x, int y, int w, int h) {
@@ -1381,6 +1497,7 @@ void drawSearch() {
     const uint16_t ink = accent ? ON_ACCENT : TEXT;
     if(code == KEY_SHIFT) iconCenter(ICON_SHIFT, S24, x + w/2, y + h/2, ink);
     else if(code == KEY_BACK) iconCenter(ICON_BACKSPACE, S32, x + w/2, y + h/2, ink);
+    else if(code == KEY_SEARCH && kb.wifi) centerText(x, y + (h - FONT_BODY.height)/2, w, label, ink);
     else if(code == KEY_SEARCH) { iconCenter(ICON_SEARCH, S24, x + w/2 - 30, y + h/2, ink); text(x + w/2 - 12, y + (h - FONT_BODY.height)/2, label, ink); }
     else {   // jamo and letters large, the space and language keys small
       const Font& f = code == ' ' || code == KEY_LANG ? FONT_CAPTION : (code >= 0x3131 ? FONT_TITLE : FONT_BODY);
@@ -1424,7 +1541,7 @@ void searchTap(int x, int y) {
 bool insideCircle(int x,int y,int cx,int cy,int r);
 void pickerTap(int x, int y) {
   if(kb.open) { searchTap(x, y); return; }
-  if(inside(x,y,756,26,112,56)) { flash(756,26,112,56); kb.open = true; return; }
+  if(inside(x,y,756,26,112,56)) { flash(756,26,112,56); kb.open = true; kb.wifi = kb.sym = false; return; }
   if(inside(x,y,24,26,120,56)) { flash(24,26,120,56); picker.open = false; return; }
   if(inside(x,y,880,26,120,56)) {
     // The map centre still on the location the picker opened at (within a pixel or so): change nothing. The centre is
@@ -1506,6 +1623,222 @@ void pickerTouch(int n, const uint16_t* xs, const uint16_t* ys) {
     cancelled = false;
     pinched = false;
   }
+}
+
+// ---------- Wi-Fi settings screen ----------
+// One screen: the network name is a dropdown of the networks found nearby (strongest first, scanned when the screen
+// opens and on "다시 찾기"; its last item "직접 입력" types a hidden network's name), then the password and 연결.
+// The link task tries the new network and keeps the old one until the new one gets an address (WIFI_TRY_MS); if it
+// does not, it goes back to the old one. The password is drawn only with "보기" on and is cleared from the screen
+// state as soon as it is handed over.
+struct WifiScreen {
+  bool open = false, drop = false, manual = false, show = false;
+  int field = 1;                      // 0 network name (typed: manual), 1 password
+  uint32_t keys[2][64] = {}; int count[2] = {0, 0};
+  char picked[33] = "";               // the network picked from the dropdown, as found
+  char note[96] = ""; bool noteWarn = false;   // input check message; the change result comes from wifiSetup()
+  uint32_t sig = 0;                   // the wifiSetup() state drawn last
+} ws;
+constexpr int WS_DROP_Y = 268, WS_DROP_H = 46, WS_DROP_ROWS = 6;   // dropdown rows over the keyboard: 6 networks + 직접 입력
+constexpr int WS_NAME_X = 156, WS_NAME_Y = 116, WS_NAME_W = 844, WS_FIELD_H = 60;
+constexpr int WS_PASS_X = 156, WS_PASS_Y = 186, WS_PASS_W = 600;
+
+uint32_t wifiSignature(const WifiSetup& s) {
+  uint32_t h = 2166136261u;
+  auto mix = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+  mix(s.scanSeq); mix(s.scanning); mix(s.connected); mix(s.fromSettings); mix(s.change); mix(s.reason);
+  for(const char* p = s.ssid; *p; ++p) mix(uint8_t(*p));
+  return h;
+}
+void wifiText(int field, char* out, size_t size) {
+  if(field == 0 && !ws.manual) { snprintf(out, size, "%s", ws.picked); return; }
+  hangul::compose(ws.keys[field], ws.count[field], out, size);
+}
+void wifiClearKeys() { memset(ws.keys, 0, sizeof(ws.keys)); ws.count[0] = ws.count[1] = 0; }
+void wifiOpen() {
+  wifiClearKeys();
+  const WifiSetup s = wifiSetup();
+  snprintf(ws.picked, sizeof(ws.picked), "%s", s.ssid);   // the network in use, until another is picked
+  ws.open = true; ws.drop = s.wifi; ws.manual = false; ws.show = false; ws.field = 1; ws.note[0] = 0; ws.sig = 0;
+  kb.wifi = true; kb.sym = false; kb.shift = false; kb.hangul = false;
+  wifiScan();
+}
+void wifiClose() { wifiClearKeys(); ws.picked[0] = 0; ws.open = ws.drop = false; kb.wifi = false; }
+const char* wifiReasonText(uint8_t r) {
+  switch(r) {
+    case 2: case 15: case 202: case 204: return "비밀번호를 확인하세요";
+    case 201: return "네트워크를 찾지 못했습니다";
+    case 0: return "주소를 받지 못했습니다";
+    default: return "연결하지 못했습니다";
+  }
+}
+// The change in progress or its result ("" none).
+void wifiChangeLine(const WifiSetup& s, char* out, size_t size, uint16_t& ink) {
+  ink = MUTED; *out = 0;
+  if(s.change == WIFI_CHANGE_TRYING) snprintf(out, size, "%s 연결 중 (최대 %lu초)", s.changeSsid, (unsigned long)(WIFI_TRY_MS / 1000));
+  else if(s.change == WIFI_CHANGE_OK) { snprintf(out, size, "%s 연결됨 · 저장했습니다", s.changeSsid); ink = ACCENT; }
+  else if(s.change == WIFI_CHANGE_FAILED) { snprintf(out, size, "%s: %s · 이전 네트워크로 돌아갑니다", s.changeSsid, wifiReasonText(s.reason)); ink = WARN; }
+  else if(s.change == WIFI_CHANGE_RESTART) { snprintf(out, size, "다시 시작하면 기본 설정(빌드)의 Wi-Fi를 씁니다"); ink = WARN; }
+}
+void wifiBars(int x, int y, int rssi, uint16_t c) {   // 4 bars, 33 x 26
+  const int level = rssi >= -55 ? 4 : rssi >= -67 ? 3 : rssi >= -75 ? 2 : 1;
+  for(int i = 0; i < 4; ++i) {
+    const int h = 8 + i * 6;
+    shape(x + i * 9, y + 26 - h, 6, h, 2, i < level ? c : WHITE, i < level ? 256 : 40);
+  }
+}
+void drawWifiField(int x, int y, int w, int h, int field, const char* hint, bool dropdown) {
+  const bool active = ws.field == field && (field == 1 || ws.manual) && !ws.drop;
+  shape(x, y, w, h, 16, WHITE, 36);
+  if(active || (dropdown && ws.drop)) shape(x, y, w, h, 16, ACCENT, 200, 1.5f);
+  char t[160];
+  wifiText(field, t, sizeof(t));
+  if(field == 1 && !ws.show) { const size_t n = strlen(t); memset(t, '*', n); }
+  const Font& tf = textFont();
+  const int room = w - (dropdown ? 80 : 40);
+  if(*t) {
+    const char* shown = t;                           // typing: drop leading characters until the end fits
+    if(active) while(*shown && textWidth(shown, tf) > room) nextChar(shown);
+    if(active) {
+      text(x + 18, y + h / 2 - tf.height / 2, shown, TEXT, tf);
+      shape(x + 18 + textWidth(shown, tf) + 2, y + 14, 2, h - 28, 1, ACCENT);
+    } else fitText(x + 18, y + h / 2 - tf.height / 2, room, t, TEXT, tf);
+  } else {
+    text(x + 18, y + h / 2 - FONT_CAPTION.height / 2, hint, FAINT, FONT_CAPTION);
+    if(active) shape(x + 16, y + 14, 2, h - 28, 1, ACCENT);
+  }
+  if(dropdown) iconCenter(ws.drop ? ICON_UP : ICON_DOWN, S24, x + w - 32, y + h / 2, MUTED);
+}
+void drawWifiDrop(const WifiSetup& s) {   // over the keyboard area, opaque
+  shape(0, WS_DROP_Y - 8, SCREEN_W, SCREEN_H - WS_DROP_Y + 8, 0, GLASS, 256);
+  const Font& tf = textFont();
+  char line[64];
+  const int rows = std::min(s.count, WS_DROP_ROWS);
+  for(int i = 0; i < rows; ++i) {
+    const WifiNet& n = s.nets[i];
+    const int ry = WS_DROP_Y + i * WS_DROP_H;
+    if(i) divider(36, ry, 952);
+    const bool chosen = !ws.manual && !strcmp(n.ssid, ws.picked);
+    if(chosen) shape(12, ry + 2, 1000, WS_DROP_H - 4, 12, ACCENT, 40);
+    wifiBars(40, ry + WS_DROP_H / 2 - 13, n.rssi, chosen ? ACCENT : TEXT);
+    fitText(96, ry + WS_DROP_H / 2 - tf.height / 2, 600, n.ssid, chosen ? ACCENT : TEXT, tf);
+    snprintf(line, sizeof(line), "%s%s%d dBm", !strcmp(n.ssid, s.ssid) && s.connected ? "연결됨 · " : "",
+             n.open ? "암호 없음 · " : "", int(n.rssi));
+    rightText(988, ry + WS_DROP_H / 2 - FONT_CAPTION.height / 2, line, MUTED, FONT_CAPTION);
+  }
+  const int ry = WS_DROP_Y + rows * WS_DROP_H;
+  if(rows) divider(36, ry, 952);
+  if(s.scanning) centerText(12, ry + WS_DROP_H / 2 - FONT_CAPTION.height / 2, 1000, "주변 네트워크 찾는 중", MUTED, FONT_CAPTION);
+  else {
+    if(!rows) centerText(12, ry - 34, 1000, "찾은 네트워크가 없습니다", MUTED, FONT_CAPTION);
+    text(96, ry + WS_DROP_H / 2 - FONT_BODY.height / 2, "직접 입력 (숨긴 네트워크)", ws.manual ? ACCENT : TEXT);
+  }
+}
+void drawWifi() {
+  const WifiSetup s = wifiSetup();
+  ws.sig = wifiSignature(s);
+  glassBegin(background ? background : BG_IMAGE, -1);
+  char line[128]; uint16_t ink;
+  const bool busy = s.change == WIFI_CHANGE_TRYING;
+  glass(12, 12, 1000, 84, 24, 230);
+  button(24, 26, 120, 56, "닫기", WHITE, 34, TEXT);
+  centerText(156, 22, 672, "Wi-Fi", TEXT, FONT_TITLE);
+  // Second line: an input message, else the change in progress / its result, else the connection.
+  if(*ws.note) { snprintf(line, sizeof(line), "%s", ws.note); ink = ws.noteWarn ? WARN : MUTED; }
+  else wifiChangeLine(s, line, sizeof(line), ink);
+  if(!*line) {
+    if(!s.wifi) snprintf(line, sizeof(line), "유선(이더넷) 연결 사용 중");
+    else snprintf(line, sizeof(line), "%s %s · %s", s.connected ? "연결됨" : "연결 안 됨", s.ssid,
+                  s.fromSettings ? "이 화면에서 저장한 설정" : "기본 설정(빌드)");
+    ink = s.connected || !s.wifi ? MUTED : WARN;
+  }
+  centerText(156, 62, 672, line, ink, FONT_CAPTION);
+  if(s.change == WIFI_CHANGE_RESTART) button(840, 26, 160, 56, "다시 시작", WARN, 256, ON_WARN);
+  else if(s.fromSettings) button(840, 26, 160, 56, "기본 설정", WHITE, 34, busy ? FAINT : TEXT);
+  if(!s.wifi) {
+    glass(12, 104, 1000, 152, 24, 230);
+    centerText(12, 170, 1000, "이 패널은 유선으로 연결되어 있어 Wi-Fi를 바꾸지 않습니다", MUTED, FONT_CAPTION);
+    glassEnd();
+    return;
+  }
+  glass(12, 104, 1000, 152, 24, 230);
+  button(24, WS_NAME_Y, 120, WS_FIELD_H, s.scanning ? "찾는 중" : "다시 찾기", WHITE, 34, s.scanning || busy ? FAINT : TEXT);
+  drawWifiField(WS_NAME_X, WS_NAME_Y, WS_NAME_W, WS_FIELD_H, 0, ws.manual ? "네트워크 이름 (SSID)" : "네트워크 선택", true);
+  button(24, WS_PASS_Y, 120, WS_FIELD_H, ws.show ? "가리기" : "보기", WHITE, 34, TEXT);
+  drawWifiField(WS_PASS_X, WS_PASS_Y, WS_PASS_W, WS_FIELD_H, 1, "비밀번호 (8~63자, 암호 없으면 비움)", false);
+  button(768, WS_PASS_Y, 232, WS_FIELD_H, "연결", busy ? GLASS : ACCENT, 256, busy ? FAINT : ON_ACCENT);
+  glassEnd();
+  if(ws.drop) drawWifiDrop(s); else drawKeyboard();
+}
+// Checks what was typed and hands it to the link task. false: a message says why.
+bool wifiConnect() {
+  char ssid[160], pass[160];
+  wifiText(0, ssid, sizeof(ssid)); wifiText(1, pass, sizeof(pass));
+  const size_t n = strlen(ssid), p = strlen(pass);
+  bool ascii = true, hex = p == 64;
+  for(size_t i = 0; i < p; ++i) { if(pass[i] < 0x20 || pass[i] > 0x7E) ascii = false; if(!isxdigit((unsigned char)pass[i])) hex = false; }
+  const char* why = !n ? "네트워크를 고르거나 이름을 입력하세요" : n > 32 ? "네트워크 이름이 너무 깁니다 (32바이트)" :
+                    !ascii ? "비밀번호에는 영문·숫자·기호만 씁니다" :
+                    (p && p < 8) ? "비밀번호는 8자 이상입니다" : (p > 63 && !hex) ? "비밀번호는 63자 이하입니다" : nullptr;
+  const bool ok = !why && wifiUse(ssid, pass);
+  memset(pass, 0, sizeof(pass));
+  if(!ok) { snprintf(ws.note, sizeof(ws.note), "%s", why ? why : "다른 연결을 시도하는 중입니다"); ws.noteWarn = true; return false; }
+  memset(ws.keys[1], 0, sizeof(ws.keys[1])); ws.count[1] = 0;   // the password leaves the screen state
+  ws.note[0] = 0;
+  return true;
+}
+void wifiTap(int x, int y) {
+  const WifiSetup s = wifiSetup();
+  const bool busy = s.change == WIFI_CHANGE_TRYING;
+  if(inside(x,y,24,26,120,56)) { flash(24,26,120,56); wifiClose(); return; }
+  if(s.change == WIFI_CHANGE_RESTART && inside(x,y,840,26,160,56)) ESP.restart();
+  if(s.fromSettings && inside(x,y,840,26,160,56)) { if(!busy) { flash(840,26,160,56); wifiForget(); } return; }
+  if(!s.wifi) return;
+  ws.note[0] = 0;
+  if(inside(x,y,24,WS_NAME_Y,120,WS_FIELD_H)) {   // 다시 찾기: the list shows the new results
+    if(!s.scanning && !busy) { flash(24,WS_NAME_Y,120,WS_FIELD_H); wifiScan(); ws.drop = true; }
+    return;
+  }
+  if(inside(x,y,WS_NAME_X,WS_NAME_Y,WS_NAME_W,WS_FIELD_H)) {
+    // A typed name: the field takes the keyboard, its arrow opens the list. A picked one: the field opens the list.
+    if(ws.manual && x < WS_NAME_X + WS_NAME_W - 72) { ws.field = 0; ws.drop = false; }
+    else ws.drop = !ws.drop;
+    return;
+  }
+  if(inside(x,y,24,WS_PASS_Y,120,WS_FIELD_H)) { flash(24,WS_PASS_Y,120,WS_FIELD_H); ws.show = !ws.show; return; }
+  if(inside(x,y,WS_PASS_X,WS_PASS_Y,WS_PASS_W,WS_FIELD_H)) { ws.field = 1; ws.drop = false; return; }
+  if(inside(x,y,768,WS_PASS_Y,232,WS_FIELD_H)) { if(!busy) { flash(768,WS_PASS_Y,232,WS_FIELD_H); wifiConnect(); } return; }
+  if(ws.drop) {
+    const int rows = std::min(s.count, WS_DROP_ROWS);
+    for(int i = 0; i <= rows; ++i) {
+      const int ry = WS_DROP_Y + i * WS_DROP_H;
+      if(!inside(x, y, 12, ry, 1000, WS_DROP_H)) continue;
+      if(i == rows && s.scanning) return;
+      flash(12, ry, 1000, WS_DROP_H, 12);
+      if(i < rows) {   // a network: its password next (an open one: 연결 with it empty)
+        snprintf(ws.picked, sizeof(ws.picked), "%s", s.nets[i].ssid);
+        ws.manual = false; ws.field = 1;
+      } else {         // 직접 입력
+        ws.manual = true; ws.field = 0; ws.picked[0] = 0;
+      }
+      memset(ws.keys[1], 0, sizeof(ws.keys[1])); ws.count[1] = 0;   // a password belongs to its network
+      ws.drop = false;
+      return;
+    }
+    return;
+  }
+  forEachKey([&](const char*, uint32_t code, int kx, int ky, int w, int h) {
+    if(!inside(x, y, kx, ky, w, h)) return;
+    flash(kx, ky, w, h, 12);
+    const int f = ws.field;
+    if(code == KEY_SHIFT) kb.shift = !kb.shift;
+    else if(code == KEY_LANG) {   // ABC -> #+= -> 한글 -> ABC
+      if(kb.sym) { kb.sym = false; kb.hangul = true; } else if(kb.hangul) kb.hangul = false; else kb.sym = true;
+      kb.shift = false;
+    } else if(code == KEY_SEARCH) { if(!busy) wifiConnect(); }
+    else if(code == KEY_BACK) { if(ws.count[f]) --ws.count[f]; }
+    else if(ws.count[f] < 64) { ws.keys[f][ws.count[f]++] = code; if(!kb.sym) kb.shift = false; }
+  });
 }
 
 void roundButton(int cx,int cy,int r,IconId id) {
@@ -1870,22 +2203,72 @@ void drawSettings() {
   divider(256, 454, 712);
   button(256, 470, 256, 56, demo ? "체험 종료" : "체험 시작", demo ? WARN : WHITE, demo ? 256 : 34, demo ? ON_WARN : TEXT);
   if(demo) button(528, 470, 256, 56, "방문 호출 시험", WHITE, 34, TEXT, ICON_BELL);
+  button(800, 470, 168, 56, "Wi-Fi", WHITE, 34, TEXT);
   text(224, 554, "체험 모드는 화면에서만 동작하며 실제 기기를 제어하지 않습니다", FAINT, FONT_CAPTION);
 }
 
-void drawRingOverlay() {
-  dimFrame();
-  shape(262, 88, 500, 424, 34, GLASS, 236);
-  shape(262, 88, 500, 424, 34, WARN, 200, 2);
-  circle(512, 178, 52, WARN, 40);
-  circle(512, 178, 40, WARN);
-  iconCenter(doorIcons[activeRing], S56, 512, 178, ON_WARN);
-  centerText(262, 252, 500, "방문 호출", WARN, FONT_CAPTION);
-  centerText(262, 282, 500, doorNames[activeRing], TEXT, FONT_TITLE);
-  char ago[24], line[96]; formatAgo(ago, sizeof(ago), activeRingAt);   // Hangul is 3 bytes a character
-  snprintf(line, sizeof(line), activeFromLancap ? "월패드에서 통화할 수 있습니다 · %s" : "일방 호출 · %s", ago);
-  centerText(262, 330, 500, line, MUTED, FONT_CAPTION);
-  button(382, 412, 260, 68, "확인", ACCENT, 256, ON_ACCENT, ICON_CHECK);
+int ringButtonY = 412;   // where drawRingOverlay put 확인 (taps use the same)
+void drawRingOverlay(bool dim = true) {
+  if(dim) dimFrame();
+  char ago[24], line[112]; formatAgo(ago, sizeof(ago), activeRingAt);   // Hangul is 3 bytes a character
+  if(!activeFromLancap) snprintf(line, sizeof(line), "일방 호출 · %s", ago);
+  else if(doorStatus[0]) snprintf(line, sizeof(line), "%s", doorStatus);
+  else if(doorHangupAt) {
+    snprintf(line, sizeof(line), "문 열기 보냄 · %lu초 뒤 끊습니다", (unsigned long)((doorHangupLeftMs() + 999) / 1000));
+  } else if(doorTalk == TALK_ON) snprintf(line, sizeof(line), "통화 중 · 이 패널은 음성 없음");
+  else if(doorTalk == TALK_ANSWERING) snprintf(line, sizeof(line), "받는 중...");
+  else snprintf(line, sizeof(line), "%s · 받으면 영상과 문 열기 (음성 없음)", ago);
+  int vw = 0, vh = 0;
+  const uint16_t* picture = activeFromLancap ? videoAcquire(vw, vh) : nullptr;
+  if(picture) {   // the door station's camera (LANcap video): taller popup, the picture on top
+    shape(262, 16, 500, 568, 34, GLASS, dim ? 236 : 256);   // on the plain call screen: opaque (no blending)
+    shape(262, 16, 500, 568, 34, WARN, 200, 2);
+    shape(334, 38, VIDEO_BOX_W + 4, VIDEO_BOX_H + 4, 6, BLACK);
+    crumbUi(5);
+    blit(336 + (VIDEO_BOX_W - vw) / 2, 40 + (VIDEO_BOX_H - vh) / 2, picture, vw, vh, VIDEO_BOX_W);
+    videoRelease();
+    centerText(262, 342, 500, "방문 호출", WARN, FONT_CAPTION);
+    centerText(262, 366, 500, doorNames[activeRing], TEXT, FONT_TITLE);
+    centerText(262, 414, 500, line, MUTED, FONT_CAPTION);
+    ringButtonY = 490;
+  } else {
+    shape(262, 88, 500, 424, 34, GLASS, 236);
+    shape(262, 88, 500, 424, 34, WARN, 200, 2);
+    circle(512, 178, 52, WARN, 40);
+    circle(512, 178, 40, WARN);
+    iconCenter(doorIcons[activeRing], S56, 512, 178, ON_WARN);
+    centerText(262, 252, 500, "방문 호출", WARN, FONT_CAPTION);
+    centerText(262, 282, 500, doorNames[activeRing], TEXT, FONT_TITLE);
+    centerText(262, 330, 500, line, MUTED, FONT_CAPTION);
+    ringButtonY = 412;
+  }
+  if(!activeFromLancap) { button(382, ringButtonY, 260, 68, "확인", ACCENT, 256, ON_ACCENT, ICON_CHECK); return; }
+  // LANcap call: left = 받기 / 문 열기 (dimmed while its result is pending), right = 닫기 (this screen only) / 끊기
+  const bool waiting = doorTalk == TALK_ANSWERING || doorOpenAt;
+  const char* left = doorTalk == TALK_NONE ? "받기" : doorTalk == TALK_ANSWERING ? "받는 중" : doorOpenAt ? "보내는 중" : "문 열기";
+  if(waiting) button(282, ringButtonY, 220, 68, left, WHITE, 20, FAINT);
+  else button(282, ringButtonY, 220, 68, left, ACCENT, 256, ON_ACCENT, doorTalk == TALK_ON ? ICON_DOOR : ICON_HEADSET);
+  button(522, ringButtonY, 220, 68, doorTalk == TALK_NONE ? "닫기" : "끊기", WHITE, 34, TEXT);
+}
+// Popup taps (buttons are where drawRingOverlay put them).
+bool inside(int x,int y,int bx,int by,int w,int h);
+void ringTap(int x, int y) {
+  if(!activeFromLancap) { if(inside(x,y,382,ringButtonY,260,68)) { flash(382,ringButtonY,260,68); dismissRing(); } return; }
+  if(inside(x, y, 282, ringButtonY, 220, 68)) {
+    if(doorTalk == TALK_NONE && doorStation[0]) {
+      flash(282, ringButtonY, 220, 68);
+      char cmd[24]; snprintf(cmd, sizeof(cmd), "ANSWER|%s", doorStation);
+      if(lancapSend(cmd)) { doorTalk = TALK_ANSWERING; doorTalkAt = millis(); doorStatus[0] = 0; }
+      else snprintf(doorStatus, sizeof(doorStatus), "LANcap 연결이 없어 받을 수 없습니다");
+    } else if(doorTalk == TALK_ON && !doorOpenAt) {
+      flash(282, ringButtonY, 220, 68);
+      if(lancapSend("OPEN")) { doorOpenAt = millis() | 1; doorStatus[0] = 0; }
+      else snprintf(doorStatus, sizeof(doorStatus), "LANcap 연결이 없어 문 열기를 보내지 못했습니다");
+    }
+  } else if(inside(x, y, 522, ringButtonY, 220, 68)) {
+    flash(522, ringButtonY, 220, 68);
+    if(doorTalk == TALK_NONE) dismissRing(); else doorHangup();
+  }
 }
 
 // Debug timing (serial PERF): render time and the longest gap between loop passes.
@@ -1899,6 +2282,7 @@ void render() {
   ++perfRenders;
 }
 void renderFrame() {
+  crumbUi(1);
   panelAcquireBack();   // the previous front buffer may still be on screen for a moment
   frame = panelBackBuffer();
   gfxSetTarget(frame);
@@ -1912,6 +2296,34 @@ void renderFrame() {
     return;
   }
   uint32_t t = micros();
+  if(activeRing >= 0 && activeFromLancap && videoSeq()) {
+    // Lobby camera: a plain dark call screen. Redrawn for every picture, so no page under it (page + full-screen dim
+    // took about 100 ms a picture; this is a fill and the popup).
+    crumbUi(3);
+    std::fill(frame, frame + SCREEN_W * SCREEN_H, rgb(0x05070F));
+    perfSection[0] = micros() - t; t = micros();
+    crumbUi(4);
+    drawRingOverlay(false);
+    drawFlash();
+    perfSection[3] = micros() - t; t = micros();
+    crumbUi(6);
+    panelPresent();
+    perfSection[4] = micros() - t;
+    shownMinute = minuteStamp();
+    dirty = false;
+    crumbUi(0);
+    return;
+  }
+  if(ws.open) {   // Wi-Fi settings: full screen, like the location picker
+    drawWifi();
+    if(activeRing>=0) drawRingOverlay();
+    drawFlash();
+    panelPresent();
+    shownMinute = minuteStamp();
+    dirty = false;
+    crumbUi(0);
+    return;
+  }
   // background + this page's glass cards come from a per-page cache (see gfx.h glassBegin)
   glassBegin(background ? background : BG_IMAGE, page);
   perfSection[0] = micros() - t; t = micros();
@@ -1932,10 +2344,12 @@ void renderFrame() {
   if(activeRing>=0) drawRingOverlay();
   drawFlash();
   perfSection[3] = micros() - t; t = micros();
+  crumbUi(2);
   panelPresent();
   perfSection[4] = micros() - t;
   shownMinute = minuteStamp();
   dirty = false;
+  crumbUi(0);
 }
 
 // ---------- input ----------
@@ -1944,8 +2358,9 @@ bool insideCircle(int x,int y,int cx,int cy,int r) { return (x-cx)*(x-cx)+(y-cy)
 
 void tap(int x,int y) {
   dirty = true;
-  if(activeRing>=0) { if(inside(x,y,382,412,260,68)) { flash(382,412,260,68); dismissRing(); } return; }
+  if(activeRing>=0) { ringTap(x, y); return; }
   if(picker.open) { pickerTap(x, y); return; }
+  if(ws.open) { wifiTap(x, y); return; }
   if(gasConfirm) {
     if(inside(x,y,320,366,180,60)) { flash(320,366,180,60); gasConfirm = false; }
     else if(inside(x,y,524,366,180,60)) {
@@ -1979,6 +2394,7 @@ void tap(int x,int y) {
     if(brightness != before) { Preferences p; if(p.begin("panel", false)) { p.putUChar("bright", uint8_t(brightness)); p.end(); } }
     if(inside(x,y,860,258,116,64)) { flash(868,266,100,48); openPicker(); }
     if(inside(x,y,256,470,256,56)) { flash(256,470,256,56); setDemo(!demo); }
+    if(inside(x,y,800,470,168,56)) { flash(800,470,168,56); wifiOpen(); }
     if(demo && inside(x,y,528,470,256,56)) addRing(int(totalRings % 3));
   }
 }
@@ -2012,7 +2428,24 @@ void serialLine(const String& line) {
     Serial.printf("NET|loc|%.5f|%.5f|place|%s|share_pending|%s\n", la, lo, place, *pendingShare ? pendingShare : "-");
     wallpadDiagnose(Serial, WIFI_SSID, false); return;
   }
+  if(line=="WIFI") {   // the settings-screen state (never the password)
+    const WifiSetup w = wifiSetup();
+    Serial.printf("WIFI|mode|%s|profile|%s|connected|%d|change|%u|reason|%u|scanning|%d|scan_seq|%lu|found|%d\n",
+                  w.wifi ? "wifi" : "ethernet", w.fromSettings ? "settings" : "build", w.connected, unsigned(w.change),
+                  unsigned(w.reason), w.scanning, (unsigned long)w.scanSeq, w.count);
+    return;
+  }
+  if(line=="WIFI FORGET") { wifiForget(); Serial.println("WIFI|forgot|restart_to_use_build_profile"); return; }
   if(line=="NET SCAN") { wallpadDiagnose(Serial, WIFI_SSID, true); return; }
+  if(line=="VIDEO") {
+    const VideoStatus v = videoStatus();
+    Serial.printf("VIDEO|on|%d|connected|%d|size|%ux%u|pictures|%lu|damaged|%lu|waited_intra|%lu|records|%lu|bytes|%lu"
+                  "|decode_us|%lu|max_us|%lu|wait_us|%lu|crypto_us|%lu|error|%s\n", v.on, v.connected, v.w, v.h,
+                  (unsigned long)v.pictures, (unsigned long)v.damaged, (unsigned long)v.waitedIntra, (unsigned long)v.records,
+                  (unsigned long)v.bytes, (unsigned long)v.decodeUs, (unsigned long)v.decodeMaxUs, (unsigned long)v.waitUs,
+                  (unsigned long)v.cryptoUs, *v.error ? v.error : "-");
+    return;
+  }
   if(line=="DEV") {
     const WallpadSnapshot w = wallpadSnapshot();
     Serial.printf("DEV|gas|%d|closed_ms_ago|%lu\n", w.gas.seen, w.gas.closedAt ? (unsigned long)(nowMs() - w.gas.closedAt) : 0UL);
@@ -2034,6 +2467,9 @@ void serialLine(const String& line) {
     auto stack = [](const char* name) { TaskHandle_t t = xTaskGetHandle(name); return t ? int(uxTaskGetStackHighWaterMark(t)) : -1; };
     Serial.printf("PERF|render_us|%lu|max|%lu|renders|%lu|loop_gap_max_ms|%lu\n", (unsigned long)perfRenderUs,
                   (unsigned long)perfRenderMaxUs, (unsigned long)perfRenders, (unsigned long)perfLoopGapMaxMs);
+    // Why the last restart happened (1 power-on, 3 software, 4 panic, 5-7 watchdogs, 9 brownout: esp_reset_reason_t).
+    Serial.printf("PERF|reset_reason|%d|uptime_s|%lu\n", int(esp_reset_reason()), (unsigned long)(esp_timer_get_time() / 1000000));
+    { uint32_t v, u; crumbsBefore(v, u); Serial.printf("PERF|before_reset|video_stage|%lu|ui_stage|%lu\n", (unsigned long)v, (unsigned long)u); }
     Serial.printf("PERF|heap_internal|%u|min|%u|psram|%u|largest_internal|%u\n",
                   heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                   heap_caps_get_free_size(MALLOC_CAP_SPIRAM), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
@@ -2042,13 +2478,16 @@ void serialLine(const String& line) {
                   (unsigned long)perfSection[3], (unsigned long)perfSection[4], (unsigned long)perfSection[5]);
     Serial.printf("PERF|stack_free|loop|%d|weather|%d|map|%d|wallpad|%d\n", int(uxTaskGetStackHighWaterMark(nullptr)),
                   stack("weather"), stack("map"), stack("wallpad"));
+    Serial.printf("PERF|stack_free|lancap|%d|video|%d\n", stack("lancap"), stack("video"));
+    Serial.printf("PERF|screen|%s|idle_ms|%lu\n", screenPower == SCREEN_AWAKE ? "awake" : screenPower == SCREEN_DIM ? "dim" : "off",
+                  (unsigned long)(millis() - lastActivity));
     char mapLine[160]; mapStats(mapLine, sizeof(mapLine)); Serial.println(mapLine);
     perfRenderMaxUs = 0; perfLoopGapMaxMs = 0; perfRenders = 0;
     perfLoopAt = millis();   // the PERF print itself is not a stall
     return;
   }
   if(!frame) return;   // LCD init failed: nothing below may run (the tasks were not started)
-  if(sscanf(l, "TAP|%d|%d%c", &a, &b, &extra)==2) { tap(a, b); return; }
+  if(sscanf(l, "TAP|%d|%d%c", &a, &b, &extra)==2) { if(!screenWake()) tap(a, b); return; }   // like a finger
   if(sscanf(l, "PAN|%d|%d%c", &a, &b, &extra)==2 && picker.open) {   // debug: move the map like a drag, one frame
     picker.cx -= a; picker.cy -= b; pickerNormalize(); picker.moved = true; render(); perfLoopAt = millis(); return;
   }
@@ -2112,8 +2551,9 @@ void bridgeLine(const char* l, bool fromLancap) {
     if(a && !office.calling) office.startedAt = millis();
     office.calling = a; if(a) office.pending = false;
   } else if(is("OFFICEERR")) { office.pending = false; office.failedAt = millis(); }
-  else if(sscanf(l, "RING|%d%c", &a, &extra)==1 && a>=0 && a<3) { addRing(a); return; }
+  else if(sscanf(l, "RING|%d%c", &a, &extra)==1 && a>=0 && a<3) { addRing(a); activeRingLancap = fromLancap; return; }
   else if(fromLancap && !strncmp(l, "DOOR|", 5)) { lancapDoor(l + 5); return; }
+  else if(fromLancap && !strncmp(l, "RES|", 4)) { lancapRes(l + 4); return; }
   else if(fromLancap && !strncmp(l, "CAR|", 4)) { lancapCar(l + 4); return; }
   else return;
   if(memcmp(&elevBefore, &elev, sizeof(elev)) || memcmp(&officeBefore, &office, sizeof(office))) dirty = true;
@@ -2147,7 +2587,37 @@ void checkTimeouts() {
   static bool staleShown = false; static uint32_t ageShown = 0;    // snapshot age label and dimming
   const uint32_t ageMin = elev.snapshot ? uint32_t((nowMs() - elev.changedAt) / 60000) : 0;
   if(elevStale() != staleShown || ageMin != ageShown) { staleShown = elevStale(); ageShown = ageMin; dirty = true; }
-  if(activeRing>=0 && nowMs()-activeRingAt > RING_SHOW_MS) dismissRing();
+  if(activeRing>=0 && doorTalk == TALK_NONE && nowMs()-activeRingAt > RING_SHOW_MS) dismissRing();
+  if(doorTalk == TALK_ANSWERING && now - doorTalkAt > DOOR_ANSWER_WAIT_MS) {
+    doorHangup();   // no result: LANcap may still be taking it, so end it there too rather than leave a call no screen shows
+    notice("공동현관 통화를 받지 못했습니다");
+  }
+  // (signed: these were set with millis() | 1, which can be 1 ms ahead of `now`)
+  if(doorOpenAt && int32_t(now - doorOpenAt) > int32_t(DOOR_OPEN_WAIT_MS)) {
+    doorOpenAt = 0; snprintf(doorStatus, sizeof(doorStatus), "문 열기 응답 없음"); dirty = true;
+  }
+  if(doorHangupAt) {   // auto hang-up 10 s after opening; the countdown on the popup changes once a second
+    static uint32_t shownLeft = 0;
+    const uint32_t left = doorHangupLeftMs();
+    if(!left) doorHangup();
+    else if((left + 999) / 1000 != shownLeft) { shownLeft = (left + 999) / 1000; dirty = true; }
+  }
+  // LANcap link lost during this panel's call: LANcap keeps the call 5 s for a panel that connects again from the same
+  // address and then sends RES|ANSWER|OK again; without that OK within DOOR_RELINK_MS the call is over (its DOOR|end
+  // went out while we were away). A call still being taken over is cancelled by LANcap at once.
+  if(doorTalk == TALK_ANSWERING && !lancapLive) { dismissRing(); notice("LANcap 연결이 끊겨 받지 못했습니다"); }
+  else if(doorTalk == TALK_ON) {
+    if(!lancapLive && !doorLinkLostAt) {
+      doorLinkLostAt = now | 1; snprintf(doorStatus, sizeof(doorStatus), "LANcap 연결 끊김 · 다시 연결하는 중"); dirty = true;
+    } else if(doorLinkLostAt && int32_t(now - doorLinkLostAt) > int32_t(DOOR_RELINK_MS)) {
+      dismissRing(); notice("LANcap 연결이 끊겨 통화가 끝났습니다");
+    }
+  }
+  if(activeRing>=0 && activeFromLancap) {   // a new camera picture: draw it (only while a LANcap call rings)
+    static uint32_t shownVideo = 0;
+    const uint32_t s = videoSeq();
+    if(s != shownVideo) { shownVideo = s; dirty = true; }
+  }
   if(flashUntil && int32_t(now - flashUntil) >= 0) { flashUntil = 0; dirty = true; }
   if(noticeAt && now - noticeAt > 3000) { noticeAt = 0; dirty = true; }
   if((bridge || lancapLive) && !online()) { bridge = lancapLive = false; clearLiveState(); dirty = true; }
@@ -2160,6 +2630,7 @@ void checkTimeouts() {
 }
 
 void setup() {
+  { uint32_t v, u; crumbsBefore(v, u); }   // keep what the previous run left before anything writes new ones
   Serial.begin(115200);
   incoming.reserve(128);
   if(!panelBegin()) { Serial.println("ERROR|LCD init failed"); return; }
@@ -2235,7 +2706,11 @@ void loop() {
     if(grace != graceShown) { graceShown = grace; dirty = true; }
     static uint32_t seenBells = 0, seenOpens = 0, seenCalls = 0, seenArrivals = 0;
     if(!demo) {
-      if(wallpad.doorbells != seenBells) addRing(wallpad.lastDoorbell == 1 ? 0 : 1);  // home door / common door
+      if(wallpad.doorbells != seenBells) {   // home door / common door
+        const int door = wallpad.lastDoorbell == 1 ? 0 : 1;
+        // A common-door bell on the bus during a LANcap lobby call is the same visitor: keep that popup and entry.
+        if(!(door == DOOR_LOBBY && activeFromLancap && activeRing >= 0)) addRing(door);
+      }
       if(wallpad.elevatorCalls != seenCalls) {
         if(!elev.pending) elev.callDir = 0;   // not our call: direction unknown
         elev.calling = true; elev.pending = false; elev.busCallAt = millis(); dirty = true;
@@ -2302,11 +2777,15 @@ void loop() {
     static uint32_t shownLines = 0;    // and the LANcap line counter
     if(settingsDue && lcs.lines != shownLines) { shownLines = lcs.lines; dirty = true; settingsTick = millis(); }
   }
+  if(ws.open && wifiSignature(wifiSetup()) != ws.sig) dirty = true;   // scan results, the change in progress
+  screenIdle();
   static bool held = false;
   static uint32_t lastPressReport = 0;
   if(picker.open && activeRing < 0) {   // the map takes two-finger gestures
     uint16_t xs[2], ys[2];
-    pickerTouch(touchOk ? touchReadPoints(xs, ys, 2) : -1, xs, ys);
+    const int n = touchOk ? touchReadPoints(xs, ys, 2) : -1;
+    if(n > 0 && screenWake()) pickerTouchReset = true;   // a touch that only wakes the screen is no tap or drag
+    pickerTouch(n, xs, ys);
     if(dirty) render();
     delay(12);
     return;
@@ -2325,7 +2804,7 @@ void loop() {
   if(report==0) held = false;
   if(report==1) lastPressReport = millis();
   else if(held && millis() - lastPressReport > 400) held = false;
-  if(report==1 && !held && millis()-lastPress > 180) { held = true; lastPress = millis(); tap(x, y); }
+  if(report==1 && !held && millis()-lastPress > 180) { held = true; lastPress = millis(); if(!screenWake()) tap(x, y); }
   // Redraw only on change; a static screen is never rewritten.
   if(dirty) render();
   delay(12);
