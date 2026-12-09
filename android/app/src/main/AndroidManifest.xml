@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- LANcap Wi-Fi setup: join LANcap's setup network for this app alone (WifiNetworkSpecifier, the user confirms) -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <!-- LANcap Wi-Fi setup: the list of nearby Wi-Fi names (Android 10 shows scan results only with this, asked when
          the list is first opened; location must also be on) -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />

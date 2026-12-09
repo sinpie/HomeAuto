@@ -129,7 +129,7 @@ class MainActivity : ComponentActivity(), PanelHost {
         window.attributes = window.attributes.apply { screenBrightness = v }
     }
     override fun bridgeOut(line: String) = debug.broadcast(line)
-    private val chime = Chime()
+    private val chime = Chime { resources.openRawResource(R.raw.ring).use { it.readBytes() } }
     override fun ringtone(on: Boolean) = chime.set(on)
 
     // LANcap's Wi-Fi setup network, joined for this app alone (Android 10+: no internet, the user confirms in a system
@@ -145,7 +145,7 @@ class MainActivity : ComponentActivity(), PanelHost {
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .setNetworkSpecifier(WifiNetworkSpecifier.Builder().setSsid(ssid).setWpa2Passphrase(psk).build())
                 .build()
-        } catch (_: IllegalArgumentException) { return controller.wifi.setupNetwork(null) }
+        } catch (e: IllegalArgumentException) { android.util.Log.w("HomePanel", "setup wifi request", e); return controller.wifi.setupNetwork(null) }
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(n: Network) {
                 val route = object : com.homepanel.tab.link.LancapLink.Route {
@@ -155,12 +155,15 @@ class MainActivity : ComponentActivity(), PanelHost {
                 }
                 loop.post { if (setupRequest === this) controller.wifi.setupNetwork(route) }
             }
-            override fun onUnavailable() { loop.post { if (setupRequest === this) { setupRequest = null; controller.wifi.setupNetwork(null) } } }
+            override fun onUnavailable() { android.util.Log.w("HomePanel", "setup wifi unavailable"); loop.post { if (setupRequest === this) { setupRequest = null; controller.wifi.setupNetwork(null) } } }
             override fun onLost(n: Network) { loop.post { if (setupRequest === this) controller.wifi.setupNetworkLost() } }
         }
         setupRequest = cb
-        try { cm.requestNetwork(request, cb, 60_000) }
-        catch (_: Exception) { setupRequest = null; controller.wifi.setupNetwork(null) }
+        // No timeout here: a request Android times out leaves its "No devices found" dialog behind, and the next request
+        // reuses that stale dialog, which then never shows the match. The form gives up itself (JOIN_MS) and unregisters,
+        // which closes the dialog.
+        try { cm.requestNetwork(request, cb) }
+        catch (e: Exception) { android.util.Log.w("HomePanel", "setup wifi requestNetwork", e); setupRequest = null; controller.wifi.setupNetwork(null) }
     }
     private var wifiLockHeld = true
     override fun lowLatency(on: Boolean) {
@@ -198,6 +201,16 @@ class MainActivity : ComponentActivity(), PanelHost {
         return when {
             line == "AUTOSTART" -> listOf("AUTOSTART|${if (BootReceiver.ready(this)) "ready" else "needs_overlay_permission"}")
             line == "SHOT" -> listOf("ERROR|use: adb exec-out screencap -p > shot.png")
+            // debug: the tablet's scan results (needs the location permission): WIFISCAN|<ssid>|<MHz>|<dBm>|<age s>, and
+            // asks for a new scan (Android allows 4 per 2 minutes)
+            line == "WIFISCAN" -> {
+                val wm = applicationContext.getSystemService(WifiManager::class.java)
+                @Suppress("DEPRECATION") val started = try { wm?.startScan() } catch (_: Exception) { null }
+                val now = android.os.SystemClock.elapsedRealtime()
+                val r = try { wm?.scanResults } catch (_: SecurityException) { null }
+                (r ?: emptyList()).sortedBy { it.frequency }.map { "WIFISCAN|${it.SSID.replace('|', ' ')}|${it.frequency}|${it.level}|${(now - it.timestamp / 1000) / 1000}|${it.capabilities}" } +
+                    "WIFISCAN|done|results|${r?.size ?: -1}|scan_started|$started"
+            }
             line == "PERF" -> {
                 val rt = Runtime.getRuntime()
                 val r = listOf("PERF|draw_us|${DrawStats.lastUs}|max|${DrawStats.maxUs}|frames|${DrawStats.frames}",

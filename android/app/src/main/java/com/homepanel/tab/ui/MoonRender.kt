@@ -34,7 +34,8 @@ class MoonRender(assets: AssetManager) {
         }
     } catch (_: Exception) { emptyList() }
     val loaded get() = levels.isNotEmpty()
-    private val cache = LruCache<String, ImageBitmap>(24)
+    private data class Key(val r10: Int, val ageQ: Int, val lit: Int, val dark: Int, val darkAlpha: Int, val sh: List<Int>?)
+    private val cache = LruCache<Key, ImageBitmap>(24)
 
     private fun level(r: Float): Level? {   // smallest level >= 1.8 r, else the largest
         var best: Level? = null
@@ -49,8 +50,9 @@ class MoonRender(assets: AssetManager) {
 
     fun disc(r: Float, age: Double, lit: Int, dark: Int, darkAlpha: Int, shadow: MoonShadow?): ImageBitmap {
         val ageQ = (age * 20).roundToInt()   // 0.05 day steps: the phase moves ~1 px per hour at most
-        val key = "%.1f|%d|%d|%d|%d|%s".format(r, ageQ, lit, dark, darkAlpha,
-            shadow?.let { "%.3f,%.3f,%.3f,%.3f".format(it.dx, it.dy, it.umbraR, it.penumbraR) } ?: "-")
+        // (a String.format key cost about 1 ms a frame with two moons on the weather page)
+        val key = Key((r * 10).roundToInt(), ageQ, lit, dark, darkAlpha,
+            shadow?.let { s -> listOf(s.dx, s.dy, s.umbraR, s.penumbraR).map { (it * 1000).roundToInt() } })
         cache.get(key)?.let { return it }
         val img = render(r, ageQ / 20.0, lit, dark, darkAlpha, shadow)
         cache.put(key, img)

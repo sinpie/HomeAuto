@@ -165,6 +165,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     var ringVideo = false; private set          // LANcap video was asked for this call
     var ringPhoto = false; private set          // the call's entry has its picture
     private var ringEntry: CallEntry? = null    // history entry of the call on screen (or of the video still running)
+    private var clipFor = 0L                    // the entry (at) whose call is or was recorded (one clip per call)
+    private var seenClip = 0
     private var videoEntry: CallEntry? = null   // the entry the running video's first picture goes to
     private var videoStartedAt = 0L
     private var seenCapture = 0
@@ -253,7 +255,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         activeRing = -1; ringStation = ""; ringEntry = null
         talk = Talk.NONE; hangupAt = 0L; openPending = false; talkError = ""
         lastTouchAt = nowMs(); if (!dimmed) host.setBrightness(brightness); dirty = true
-        if (video.capture != null || videoEntry == null) stopCallVideo()   // else it runs on until the first picture (the photo)
+        // else it runs on until the first picture (the photo) and the clip's end
+        if ((video.capture != null || videoEntry == null) && !video.recording()) stopCallVideo()
     }
     fun testRing() { if (demo) addRing(totalRings % 3) }
 
@@ -265,7 +268,9 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val host = if (videoHost.isNotEmpty()) override[0] else if (lancapStatus.connected) lancapStatus.peer else ""
         val port = if (videoHost.isNotEmpty()) override.getOrNull(1)?.toIntOrNull() ?: VideoLink.PORT else VideoLink.PORT
         if (host.isEmpty() || config.lancapKey.length != 64) return
-        video.start(host, port, config.lancapKey)
+        // the call's first 30 s as a clip, once per call (a link made again during the call does not record again)
+        val clipTo = if (!demo && clipFor != e.at && e.clip.isEmpty()) calls.clipTarget(e.at)?.also { clipFor = e.at } else null
+        video.start(host, port, config.lancapKey, clipTo)
         videoEntry = e; videoStartedAt = nowMs(); seenCapture = video.captureSerial; ringVideo = true; dirty = true
     }
     private fun stopCallVideo() { if (videoEntry != null || video.active()) { video.stop(); videoEntry = null; dirty = true } }
@@ -277,6 +282,9 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         if (videoEntry === e) videoEntry = n
         return n
     }
+    /** The visit entry of the lobby call from station st: the one ringing, else its latest within 10 min. */
+    private fun stationEntry(st: String): CallEntry? = if (ringStation == st) ringEntry
+        else calls.entries.firstOrNull { !it.car && it.station == st && System.currentTimeMillis() - it.at < 600000 }
     private fun doorLine(l: String) {
         val f = l.split('|')
         val st = f.getOrNull(2)?.takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) } ?: return
@@ -290,15 +298,19 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 startCallVideo()
             }
             "talk", "open" -> {
-                val mine = if (ringStation == st) ringEntry else calls.entries.firstOrNull { !it.car && it.station == st && System.currentTimeMillis() - it.at < 600000 }
-                updateEntry(mine) { it.copy(outcome = if (f[1] == "open" || it.outcome == "open") "open" else "talk") }
-                if (by == "panel" && talk != Talk.NONE && ringStation == st) return   // our own answer or door, echoed
+                val ours = by == "panel" && talk != Talk.NONE && ringStation == st
+                val where = if (by == "wallpad") "" else if (ours) "@here" else "@other"
+                updateEntry(stationEntry(st)) { it.copy(outcome = CallFormat.answered(it.outcome, f[1], where)) }
+                if (ours) return   // our own answer or door, echoed
                 if (activeRing >= 0 && ringStation == st) {   // answered elsewhere: the call is that device's now
                     dismissRing()
                     notice(if (by == "wallpad") (if (f[1] == "open") "월패드에서 문을 열었습니다" else "월패드에서 호출을 받았습니다") else "다른 단말에서 호출을 받았습니다")
                 }
             }
-            "end" -> if (activeRing >= 0 && ringStation == st) dismissRing()
+            "end" -> {   // nobody answered (as the P4 panel shows it): "받지 않음"
+                updateEntry(stationEntry(st)) { if (it.outcome.isEmpty()) it.copy(outcome = "miss") else it }
+                if (activeRing >= 0 && ringStation == st) dismissRing()
+            }
         }
         dirty = true
     }
@@ -351,7 +363,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 if (talk == Talk.NONE) return
                 when (f.getOrNull(2)) {
                     "OK" -> {
-                        if (talk == Talk.ANSWERING) updateEntry(ringEntry) { if (it.outcome == "open") it else it.copy(outcome = "talk") }
+                        if (talk == Talk.ANSWERING) updateEntry(ringEntry) { it.copy(outcome = CallFormat.answered(it.outcome, "talk", "@here")) }
                         talk = Talk.TALKING; talkError = ""; linkLostAt = 0L; talkSession = lancap.sessions; rejoinAt = 0L
                     }
                     "LOST" -> { endTalk(if (why == "wallpad") "월패드가 통화를 가져갔습니다" else "다른 단말이 통화를 가져갔습니다") }
@@ -365,7 +377,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 when (f.getOrNull(2)) {
                     "SENT" -> {
                         hangupAt = nowMs() + AUTO_HANGUP_MS; hangupShown = -1L
-                        updateEntry(ringEntry) { it.copy(outcome = "open") }
+                        updateEntry(ringEntry) { it.copy(outcome = CallFormat.answered(it.outcome, "open", "@here")) }
                     }
                     "DENY" -> talkError = if (why == "toosoon") "잠시 뒤 다시 누르세요" else "문을 열 수 없습니다 ($why)"
                     else -> return
@@ -428,7 +440,16 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             }
             dirty = true
         }
-        if (videoEntry != null && activeRing < 0 && (video.capture != null || !video.active() || nowMs() - videoStartedAt > CAPTURE_WAIT_MS)) stopCallVideo()
+        if (video.clipSerial != seenClip) {
+            seenClip = video.clipSerial
+            val f = video.clip
+            val at = f?.name?.removePrefix("c")?.removeSuffix(".mp4")?.toLongOrNull()
+            val e = if (at == null) null else (listOfNotNull(ringEntry, videoEntry) + calls.entries).firstOrNull { !it.car && it.at == at }
+            if (e != null) { updateEntry(e) { it.copy(clip = f!!.name) }; calls.pruneClips() } else f?.delete()
+            dirty = true
+        }
+        calls.sweepClips()
+        if (videoEntry != null && activeRing < 0 && !video.recording() && (video.capture != null || !video.active() || nowMs() - videoStartedAt > CAPTURE_WAIT_MS)) stopCallVideo()
     }
 
     // ---------- navigation ----------
@@ -1071,7 +1092,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 for (e in callEntries().take(8)) out += "CALLS|" + CallFormat.line(e).replace('\t', '|')
                 out += "CALLS|video|${video.state}|records|${video.records}|rejected|${video.rejected}|end|${video.endReason.ifEmpty { "-" }}"
                 out += "CALLS|decoder|${video.decoderKind}|forced_app|${VideoLink.forceAppDecoder}|codecs|${NativeCodecs.loaded}|no_picture|${video.noPicture}" +
-                    "|voice_in|${video.voiceIn}|voice_out|${video.voiceOut}|mic|${video.mic}"
+                    "|voice_in|${video.voiceIn}|voice_out|${video.voiceOut}|mic|${video.mic}|clip|${video.clipState}|encoder|${video.clipEncoder}" +
+                    "|clip_bytes|${video.clip?.length() ?: 0}"
             }
             // debug: VIDEOSOFT|1 decodes pictures with the app's H.263 decoder even where the tablet has one (next call)
             line.startsWith("VIDEOSOFT|") -> { VideoLink.forceAppDecoder = line.substring(10).trim() == "1"; out += "VIDEOSOFT|${if (VideoLink.forceAppDecoder) 1 else 0}" }

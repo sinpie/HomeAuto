@@ -78,5 +78,33 @@ class VideoCallTest {
         assertNull(CallFormat.parse("V\tx\t1\t\t\t"))
         assertNull(CallFormat.parse("V\t1\t9\t\t\t"))   // no such door
         assertNull(CallFormat.parse("garbage"))
+        val m = v.copy(outcome = "open@other")
+        assertEquals(m, CallFormat.parse(CallFormat.line(m)))
+    }
+    @Test fun clipsRoundTripAndOldLinesStillRead() {
+        val v = CallEntry(false, 1765100000000, 3, "8004", "miss", "v1765100000000.jpg", clip = "c1765100000000.mp4")
+        assertEquals(v, CallFormat.parse(CallFormat.line(v)))
+        assertEquals("", CallFormat.parse("V\t1765100000000\t3\t8004\topen\tv1765100000000.jpg")?.clip)   // before clips
+    }
+    @Test fun oldestClipsGoFirstOverTheLimit() {
+        val sizes = mapOf("c300.mp4" to 400L, "c100.mp4" to 400L, "c200.mp4" to 400L)
+        assertEquals(listOf("c100.mp4"), com.homepanel.tab.core.CallLog.clipsOver(sizes, 1000))
+        assertEquals(listOf("c100.mp4", "c200.mp4"), com.homepanel.tab.core.CallLog.clipsOver(sizes, 500))
+        assertEquals(emptyList<String>(), com.homepanel.tab.core.CallLog.clipsOver(sizes, 1200))
+    }
+    @Test fun voicesAreAddedAndClipped() {
+        val mix = ShortArray(6)
+        assertEquals(3, CallRecorder.mixInto(mix, 1, shortArrayOf(100, 30000, -30000), 2))
+        assertEquals(5, CallRecorder.mixInto(mix, 2, shortArrayOf(10000, -10000, 7), 3))
+        assertEquals(listOf<Short>(0, 100, 32767, -10000, 7, 0), mix.toList())
+        assertEquals(8, CallRecorder.mixInto(mix, 5, shortArrayOf(1, 2, 3), 3))   // past the end: dropped
+        assertEquals(1.toShort(), mix[5])
+    }
+    @Test fun answeredKeepsAnOpenedDoor() {
+        assertEquals("talk@here", CallFormat.answered("", "talk", "@here"))
+        assertEquals("open", CallFormat.answered("talk@here", "open", ""))
+        assertEquals("open@here", CallFormat.answered("open@here", "talk", ""))   // the door was opened: that stays
+        assertEquals("open@other", CallFormat.answered("open", "open", "@other"))
+        assertEquals("talk", CallFormat.answered("miss", "talk", ""))
     }
 }

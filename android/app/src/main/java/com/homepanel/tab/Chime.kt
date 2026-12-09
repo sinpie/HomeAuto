@@ -9,17 +9,42 @@ import kotlin.math.exp
 import kotlin.math.sin
 
 /**
- * The visitor-call ringtone: a two-note door chime ("ding-dong") made in code (no sound file), looped until stopped.
+ * The visitor-call ringtone, looped until stopped: the same melody the LANcap broker sends to the lobby station
+ * (res/raw/ring.wav, made by LANcap/ebyte/relay/make_ring.py, 24000 Hz mono 16 bit, one 4.2 s cycle that fades to 0).
+ * If the file can't be read, a two-note door chime made in code.
  * Plays on the ringtone volume (USAGE_NOTIFICATION_RINGTONE), so the tablet's ring volume and silent mode apply.
  * set() is called every UI tick and only acts on a change.
  */
-class Chime {
+class Chime(private val load: () -> ByteArray? = { null }) {
     companion object {
         const val RATE = 22050
         const val CYCLE_S = 3.0                       // ding at 0 s, dong at 0.45 s, quiet until 3 s, then again
         private const val TAG = "Chime"
 
-        /** One cycle of the chime as 16-bit PCM. */
+        /** A 16-bit mono PCM WAV: (rate, samples), or null if it is not one. */
+        fun parseWav(b: ByteArray): Pair<Int, ShortArray>? {
+            fun u16(o: Int) = (b[o].toInt() and 0xff) or ((b[o + 1].toInt() and 0xff) shl 8)
+            fun u32(o: Int) = u16(o) or (u16(o + 2) shl 16)
+            fun tag(o: Int) = String(b, o, 4, Charsets.US_ASCII)
+            if (b.size < 44 || tag(0) != "RIFF" || tag(8) != "WAVE") return null
+            var o = 12; var rate = 0; var ok = false
+            while (o + 8 <= b.size) {
+                val id = tag(o); val len = u32(o + 4); val body = o + 8
+                if (len < 0 || body + len > b.size) return null
+                when (id) {
+                    "fmt " -> { if (len < 16) return null
+                        ok = u16(body) == 1 && u16(body + 2) == 1 && u16(body + 14) == 16; rate = u32(body + 4) }
+                    "data" -> {
+                        if (!ok || rate !in 8000..48000) return null
+                        return rate to ShortArray(len / 2) { u16(body + 2 * it).toShort() }
+                    }
+                }
+                o = body + len + (len and 1)
+            }
+            return null
+        }
+
+        /** One cycle of the fallback chime as 16-bit PCM at RATE. */
         fun cycle(): ShortArray {
             val n = (RATE * CYCLE_S).toInt()
             val pcm = FloatArray(n)
@@ -43,7 +68,10 @@ class Chime {
         }
     }
 
-    private val pcm by lazy { cycle() }
+    private val sound: Pair<Int, ShortArray> by lazy {
+        (try { load()?.let { parseWav(it) } } catch (e: Exception) { Log.w(TAG, "ring file: $e"); null })
+            ?.takeIf { it.second.isNotEmpty() } ?: (RATE to cycle())
+    }
     private var track: AudioTrack? = null
     private var failed = false            // no retry every tick until the next stop
 
@@ -51,11 +79,12 @@ class Chime {
 
     private fun start() {
         if (track != null || failed) return
+        val (rate, pcm) = sound
         track = try {
             AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
-                .setAudioFormat(AudioFormat.Builder().setSampleRate(RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .setBufferSizeInBytes(pcm.size * 2)

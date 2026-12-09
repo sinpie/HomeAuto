@@ -82,7 +82,13 @@ LANcap에 집 Wi-Fi 이름·비밀번호를 넘김(`LANcap/ebyte/WIFI_SETUP.md` 
   `WIFI|LAST|fail|wrong_key/not_found/no_dhcp`는 화면에 이유로 표시.
 - 확인(2026-12-09): 단위 시험, PC 가짜 LANcap으로 지금 링크 경로 끝까지(조각 5줄 → 같은 이름·길이로 복원 → OK →
   링크 끊김 → 다시 붙어 `MODE|sta`(23바이트로 잘린 이름) → 완료), 입력 화면·키보드 배치, 위치 권한 창, 주변 목록(중복 정리·스크롤·고르면 비밀번호 칸으로).
-  **설정 망 경로는 LANcap 쪽 구현 전이라 확인 못 함**(Android 확인 창·설정 망에서 소켓 묶기·복귀).
+  설정 망 경로(실기기, 2026-12-09 09:49): 탭 스캔에 보임(2437 MHz, 약 -70 dBm) → 확인 창 "연결" → 결합 → DHCP 10.77.0.x
+  (서버 10.77.0.1) → 링크 → `WIFI|MODE|setup` → 보냄 → `WIFI|OK` (망이 붙고 0.8초) → 망 놓음 → LANcap이 집 망으로
+  돌아가 `MODE|sta|<그 이름>` → 완료.
+- **Android 확인 창 주의(SM-T500, Android 10)**: 확인 창은 누가 닫을 때까지 남고, 다음 요청은 새 창 대신 **남아 있던 창을
+  다시 띄움**("No devices found"나 "application has cancelled"가 바로 보이고 망이 있어도 못 찾음). 그럴 땐 "Try again"을
+  누르면 다시 찾음(실기기 확인). 앱은 요청에 Android 시간 제한을 두지 않고 75초 뒤 스스로 거둠(창은 "취소됨"으로 남으니 확인을 누름).
+  앱이 남의 창을 닫을 방법은 없음. 처음에는 `CHANGE_NETWORK_STATE` 권한이 빠져 요청이 바로 거절됐음(추가함).
 
 ## 설정 공유 (다른 탭·P4와 실시간 동기)
 
@@ -113,10 +119,14 @@ LANcap이 공동현관 통화(H.323)와 단지 서버의 입차 알림을 보고
 - 첫 그림은 그 호출의 사진으로 저장(`files/calls/v<시각>.jpg`). 팝업을 먼저 닫아도 첫 그림까지는(최대 20초) 받음.
 - `DOOR|talk|<장치>|wallpad`(월패드가 받음)·`DOOR|open|…`(문 열림): 팝업을 닫고 알림. `DOOR|end`: 팝업 닫기.
 - `CAR|in|<hh:mm>|<번호 끝 4자리>`: 기록에 "차량 입차"로 추가(팝업 없음, 메뉴 점 표시).
-- "방문 호출" 페이지: 방문 호출·차량 입차를 최신순으로 쌓음(앱 재시작 뒤에도 유지, 최대 100개, 페이지 넘김).
+- "방문 호출" 페이지: 방문 호출·차량 입차를 최신순으로 쌓음(앱 재시작 뒤에도 유지, 최대 2000개(2026-12-09 사용자 요청, 사진 약 22 MB), 페이지 넘김, 페이지 번호를 누르면 첫 페이지).
+  시작할 때 기록이 가리키지 않는 사진·녹화·`.tmp`는 지움(기록 파일을 전부 읽었을 때만).
   사진이 있는 줄을 누르면 크게 봄. 월패드에서 받음/문 열림이면 줄에 표시.
-- **벨소리(사용자 요구 2026-12-08)**: 방문 호출 팝업이 떠 있는 동안 "딩동" 차임(E5→C5, 3초마다)이 반복. 소리 파일 없이 코드로 만듦
-  (`Chime.kt`). 탭의 벨소리 음량·무음 모드를 따름(`USAGE_NOTIFICATION_RINGTONE`). "통화"를 누르면 멈추고 그 호출에는 다시 울리지
+- **벨소리(사용자 요구 2026-12-08, 멜로디 2026-12-09)**: 방문 호출 팝업이 떠 있는 동안 LANcap 브로커가 공동현관에 보내는 것과
+  **같은 멜로디**(기분 좋고 몽환적인 D장조 5음 종소리 아르페지오, 한 번 4.2초)가 반복. 원본은 코드로 만듦(녹음 없음):
+  `py -3 LANcap/ebyte/relay/make_ring.py android/app/src/main/res/raw/ring.wav 24000` → `res/raw/ring.wav`(모노 16비트
+  24000 Hz, 약 200 KB; 가장 높은 배음이 약 5 kHz라 24 kHz로 충분). 멜로디를 바꾸면 이 명령으로 다시 만들 것(`make_ring.py`는 LANcap 세션 관리).
+  `Chime.kt`가 읽어 끝없이 반복(끝이 0으로 페이드돼 이음새 딸깍 없음); 파일을 못 읽으면 예전 "딩동"(코드로 만든 E5→C5). 탭의 벨소리 음량·무음 모드를 따름(`USAGE_NOTIFICATION_RINGTONE`). "통화"를 누르면 멈추고 그 호출에는 다시 울리지
   않음(받기가 실패해도), 닫기·확인·`DOOR|end`·다른 곳에서 받음·팝업 시간 초과에도 멈춤. 앱이 뒤로 가면 멈춤.
   확인: 탭에서 `STATE`의 `ringtone`과 `dumpsys audio`의 재생기(`USAGE_NOTIFICATION_RINGTONE`, started)로. 귀로 들은 음량·음색은 미확인.
 - **탭에서 받기·문 열기(LANcap 통화 중계, 사용자 승인 2026-12-08)**: 팝업의 "통화" → `ANSWER|<station>`, `RES|ANSWER|OK`면
@@ -146,6 +156,24 @@ LANcap이 공동현관 통화(H.323)와 단지 서버의 입차 알림을 보고
   남은 한계: 울리기만 하는 팝업(받기 전)에서 링크가 끊겨 `DOOR|end`를 놓치면 팝업 시간 초과(180초)까지 남음.
 - 실기기 확인(2026-12-07): PC 가짜 영상 서버(시험 H.263 CIF 15fps, `adb reverse`)로 팝업 영상(6초 144장)·사진 저장·
   `DOOR|talk` 팝업 닫기·`CAR|in` 기록·사진 크게 보기·재설치 뒤 기록 유지, 가로·세로. **실제 공동현관 호출로는 아직 확인 못 함.**
+
+## 공동현관 통화 녹화 (2026-12-09, 사용자 요청)
+
+- 공동현관 호출마다 처음 **30초**(통화가 일찍 끝나면 거기까지)를 영상+음성 MP4 하나로 저장: `files/calls/c<epoch ms>.mp4`.
+  - 영상: 해독한 그림을 태블릿 **하드웨어 H.264 인코더**(SM-T500: `OMX.qcom.video.encoder.avc`) 입력 면에 그대로 그림.
+    352×288, 300 kbit/s 목표, 키 프레임 2초. 하드웨어 인코더가 없으면 소프트웨어 인코더.
+  - 음성: **양방향**. 방문자 음성(G.723.1 해독)과 이 탭 마이크를 같은 8 kHz 트랙에 시각대로 더해 AAC-LC 16 kbit/s.
+    방문자 음성은 통화를 가진 패널에만 오므로, 받기 전(울리는 동안)은 영상만 있음.
+  - 그린 영상은 메모리에 모았다가(약 1 MB) 끝날 때 별도 스레드에서 파일로 씀(받는 스레드는 디스크를 기다리지 않음).
+  - 호출 하나에 한 번만(통화 중 영상 링크가 다시 붙어도 다시 녹화하지 않음). 팝업을 닫아도 30초까지는 영상 링크를 유지.
+- 크기(실측, 가짜 LANcap, CIF 15fps): 30초 **837 KB**(영상 206 kbit/s + 소리 16 kbit/s), 10초 237 KB → 1 GB에 약 1200개.
+- **1 GB 규칙**: 녹화 파일 합이 1 GB(`CallLog.CLIPS_MAX`)를 넘으면 오래된 녹화부터 지움(사진은 남김).
+  기록 자체가 2000개(`CallLog.MAX`)를 넘으면 그 기록의 사진·녹화도 함께 지워짐. 30초 녹화 약 1200개가 1 GB이므로 보통 1 GB 규칙이 먼저 걸림.
+- 보기: 방문 호출 목록에서 사진을 누르면 큰 사진 창에 "영상 재생"(녹화가 있을 때) → 같은 자리에 재생(TextureView,
+  "사진 보기"로 되돌림). VideoView(SurfaceView)는 이 탭에서 재생 중 나머지 화면이 비어 쓰지 않음.
+- 확인(2026-12-09, SM-T500, 가짜 LANcap + 가짜 영상·음성 서버): 45초 호출 → 29.9초 파일(그림 448장, AAC 8 kHz), ffmpeg 해독
+  오류 없음. 방문자 음성(시험음)과 마이크 소리가 같은 트랙에 들어 있음. 10초 호출 → 9.8초 파일. 탭에서 재생 확인.
+  1 GB 지우기는 단위 시험만(실기기에서 1 GB를 채워 보지는 않음). **실제 공동현관 호출로는 아직 확인 못 함.**
 
 ## 앱 내장 코덱 (NDK, ARM 태블릿만, 2026-12-08)
 
@@ -197,7 +225,7 @@ py -3 tools\android_panel.py shot shot.png
 | `AUTOSTART` | `ready` 또는 `needs_overlay_permission` |
 | `PERF` | 그리기 시간(마지막·최대)·프레임 수·힙·구간별 최대(`PERF\|section\|이름\|max_us\|n`: nav, page_*, sun_moon, hourly, weekly, moon, ring ..). 최댓값 초기화 |
 | `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts`·`ring_station`·`video`(IDLE/CONNECTING/LIVE/ENDED/FAILED)·`frames`·`photo`·`calls`·`ringtone`(벨소리 울림)·`talk`(NONE/ANSWERING/TALKING)·`hangup_s`(자동 끊기까지 초, -1 없음)·`talk_error`·`wifi_lock`(WiFi 저지연 잠금 잡음) |
-| `CALLS` | 최근 기록 8개(`CALLS|V|<epoch ms>|<문>|<장치>|<talk/open>|<사진>`, `CALLS|C|<epoch ms>|in|<hh:mm>|<4자리>`)와 영상 상태, `CALLS|decoder|<platform:이름/app>|forced_app|…|codecs|<라이브러리 읽힘>|no_picture|<그림 없이 끝난 수>|voice_in|<재생 프레임>|voice_out|<보낸 프레임>|mic|<-/on/no_permission/failed/ended:…>` |
+| `CALLS` | 최근 기록 8개(`CALLS|V|<epoch ms>|<문>|<장치>|<결과>|<사진>|<녹화>`, `CALLS|C|<epoch ms>|in|<hh:mm>|<4자리>`)와 영상 상태, `CALLS|decoder|<platform:이름/app>|forced_app|…|codecs|<라이브러리 읽힘>|no_picture|<그림 없이 끝난 수>|voice_in|<재생 프레임>|voice_out|<보낸 프레임>|mic|<-/on/no_permission/failed/ended:…>|clip|<-/on/ok/novoice/nopicture/failed:…>|encoder|<H.264 인코더>|clip_bytes|<마지막 녹화 크기>` |
 | `VIDEOSOFT|1` / `VIDEOSOFT|0` | 시험용: 다음 호출부터 플랫폼 디코더가 있어도 앱 내장 H.263 디코더를 씀 / 되돌림 |
 | `VIDEOHOST|host:port` | 시험용: 영상 접속 주소를 바꿈(빈 값 = LANcap). 앱을 다시 시작하면 사라짐 |
 | `LANCAPHOST|host:port` | 시험용: LANcap 이벤트 링크를 비콘 대신 이 주소로(가짜 LANcap + `adb reverse`), 빈 값 = 비콘. 앱을 다시 시작하면 사라짐 |

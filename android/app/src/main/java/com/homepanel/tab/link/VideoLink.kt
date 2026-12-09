@@ -13,6 +13,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.util.Log
 import java.io.DataInputStream
+import java.io.File
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -151,19 +152,27 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
     @Volatile var voiceIn = 0L; private set               // caller voice frames played
     @Volatile var voiceOut = 0L; private set              // microphone frames sent
     @Volatile var mic = "-"; private set                  // -, on, no_permission, failed, ended:<why>
+    @Volatile var clip: File? = null; private set          // the last clip written (CallRecorder)
+    @Volatile var clipSerial = 0; private set
+    @Volatile var clipState = "-"; private set            // -, on, ok, novoice (no sound track), nopicture, failed:<why>, ...
+    @Volatile var clipEncoder = "-"; private set
+    @Volatile private var recorder: CallRecorder? = null
     @Volatile private var gen = 0
     @Volatile private var socket: Socket? = null
     private val random = SecureRandom()
 
-    /** Connect to LANcap's video port; stops any earlier connection. keyHex: LANcap's PANEL_KEY (64 hex). */
-    fun start(host: String, port: Int, keyHex: String) {
+    /** Connect to LANcap's video port; stops any earlier connection. keyHex: LANcap's PANEL_KEY (64 hex).
+     *  clipTo: record the call's first CallRecorder.CLIP_MS there (null: no clip). */
+    fun start(host: String, port: Int, keyHex: String, clipTo: File? = null) {
         stop()
         val key = keyHex.trim().let { if (it.length == 64) fromHex(it) else null } ?: run { state = State.FAILED; endReason = "key"; return }
         val g = ++gen
         frame = null; frames = 0; capture = null; station = ""; endReason = ""
         decoderKind = "-"; noPicture = 0; voiceIn = 0; voiceOut = 0; mic = "-"
         state = State.CONNECTING
-        Thread({ run(g, host, port, key) }, "video").apply { isDaemon = true; start() }
+        val rec = clipTo?.let { f -> CallRecorder(f) { made, why -> clipState = why; if (made != null) { clip = made; ++clipSerial }; onFrame() } }
+        recorder = rec; if (rec != null) clipState = "on"
+        Thread({ run(g, host, port, key, rec) }, "video").apply { isDaemon = true; start() }
     }
     fun stop() {
         gen++
@@ -172,6 +181,8 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
         if (state == State.CONNECTING || state == State.LIVE) state = State.IDLE
     }
     fun active() = state == State.CONNECTING || state == State.LIVE
+    /** A clip of this call is still being recorded (the link should run on until it ends). */
+    fun recording() = active() && recorder?.finished == false
 
     private fun readLine(input: InputStream, cap: Int): String? {
         val sb = StringBuilder()
@@ -185,7 +196,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
         }
     }
 
-    private fun run(g: Int, host: String, port: Int, key: ByteArray) {
+    private fun run(g: Int, host: String, port: Int, key: ByteArray, rec: CallRecorder?) {
         val sock = Socket()
         var decoder: PictureDecoder? = null
         var voice: VoicePlayer? = null
@@ -256,6 +267,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
                             }
                         }
                         if (bmp != null && g == gen) {
+                            if (rec != null && !rec.finished) { rec.picture(bmp); clipEncoder = rec.encoderName }
                             frame = bmp; ++frames
                             if (capture == null) { capture = bmp.copy(Bitmap.Config.ARGB_8888, false); ++captureSerial }
                             onFrame()
@@ -265,12 +277,12 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
                         // the caller's voice: only the panel that has the call gets it, so this panel now talks too
                         if (!NativeCodecs.loaded || pt.size < 2) continue
                         if (voice == null) voice = try { VoicePlayer() } catch (e: Exception) { Log.w(TAG, "voice: $e"); null }
-                        voice?.let { voiceIn += it.play(pt, 1) }
+                        voice?.let { voiceIn += it.play(pt, 1, rec) }
                         if (!talking) {
                             talking = true
                             if (!micAllowed()) mic = "no_permission"
                             else { val ke = kenc.copyOf(); val km = kmac.copyOf()
-                                Thread({ talk(g, linkUp, out, ke, km) }, "talk").apply { isDaemon = true; start() } }
+                                Thread({ talk(g, linkUp, out, ke, km, rec) }, "talk").apply { isDaemon = true; start() } }
                         }
                     }
                     else -> {}   // K keepalive
@@ -283,6 +295,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
             try { sock.close() } catch (_: Exception) {}
             decoder?.release()
             voice?.release()
+            rec?.finish()   // the clip ends with the link (or ended at CLIP_MS)
             kenc.fill(0); kmac.fill(0)
             if (g == gen) onFrame()
         }
@@ -297,7 +310,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
 
     /** Microphone -> G.723.1 -> panel -> LANcap records, while linkUp (this link's receive thread runs). Runs on its own
      *  thread with copies of the keys; writes only whole records (the receive thread never writes after AUTH). */
-    private fun talk(g: Int, linkUp: AtomicBoolean, out: java.io.OutputStream, kenc: ByteArray, kmac: ByteArray) {
+    private fun talk(g: Int, linkUp: AtomicBoolean, out: java.io.OutputStream, kenc: ByteArray, kmac: ByteArray, clipRec: CallRecorder?) {
         var rec: AudioRecord? = null
         var enc: G723Encoder? = null
         try {
@@ -334,6 +347,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
                 }
                 if (step == 1) raw.copyInto(pcm)
                 else for (i in pcm.indices) pcm[i] = ((raw[2 * i] + raw[2 * i + 1]) / 2).toShort()
+                clipRec?.voice(CallRecorder.MIC, pcm, pcm.size)
                 enc.encode(pcm, frame)
                 frame.copyInto(pt, 1)
                 if (g != gen || !linkUp.get()) break
@@ -370,13 +384,14 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
             } catch (e: Exception) { dec.close(); throw e }
             track.play()
         }
-        /** Plays the frames in payload[off..]; returns how many. */
-        fun play(payload: ByteArray, off: Int): Int {
+        /** Plays the frames in payload[off..] (and gives them to rec); returns how many. */
+        fun play(payload: ByteArray, off: Int, rec: CallRecorder?): Int {
             var p = off; var n = 0
             while (p < payload.size) {
                 val used = dec.decode(payload, p, payload.size - p)
                 if (used <= 0) break
                 track.write(dec.pcm, 0, dec.pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+                rec?.voice(CallRecorder.CALLER, dec.pcm, dec.pcm.size)
                 p += used; n++
             }
             return n

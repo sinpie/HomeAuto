@@ -19,7 +19,7 @@ class WifiSetup(private val lancap: LancapLink, private val host: PanelHost, pri
         const val SETUP_SSID = "lancap-wifi-setup"
         const val SETUP_HOST = "10.77.0.1"
         const val SETUP_PORT = 8891
-        const val JOIN_MS = 75_000L      // Android's own request times out at 60 s
+        const val JOIN_MS = 75_000L      // then the form unregisters the request, which closes the system dialog
         const val LINK_MS = 25_000L
         const val REPLY_MS = 10_000L
         const val CHECK_MS = 150_000L    // LANcap tries the new profile for 60 s, then the tablet must find it again
@@ -50,7 +50,17 @@ class WifiSetup(private val lancap: LancapLink, private val host: PanelHost, pri
             "wrong_key" -> "비밀번호가 틀렸습니다"
             "not_found" -> "그 이름의 Wi-Fi를 찾지 못했습니다"
             "no_dhcp" -> "Wi-Fi에 붙었지만 주소를 받지 못했습니다"
+            "timeout" -> "정해진 시간 안에 연결하지 못했습니다"
             else -> "연결 실패 ($reason)"
+        }
+        /** WIFI|ERR|<reason> (LANcap refused the profile). */
+        fun errText(reason: String) = when (reason) {
+            "busy" -> "방금 다른 설정을 받았습니다 · 10초 뒤 다시 보내 주세요"
+            "nowifi" -> "LANcap의 Wi-Fi 장치를 쓸 수 없습니다"
+            "ssid" -> "LANcap이 Wi-Fi 이름을 받지 않았습니다"
+            "psk" -> "LANcap이 비밀번호 형식을 받지 않았습니다"
+            "length", "nobegin" -> "전송이 중간에 끊겼습니다 · 다시 보내 주세요"
+            else -> "LANcap이 거절했습니다 ($reason)"
         }
     }
 
@@ -120,7 +130,7 @@ class WifiSetup(private val lancap: LancapLink, private val host: PanelHost, pri
         val setupPsk = config.setupPsk
         if (setupPsk.isEmpty()) { go(Step.FAILED, "설정 망 비밀번호가 탭에 없습니다 (android_panel.py config)", true); return }
         viaSetup = true
-        go(Step.JOINING, "$SETUP_SSID 망에 연결하는 중 · Android 확인 창에서 연결을 눌러 주세요")
+        go(Step.JOINING, "설정 망에 연결하는 중 · 확인 창에서 '연결' (못 찾으면 'Try again')")
         host.joinSetupWifi(SETUP_SSID, setupPsk)
     }
     private fun send(): Boolean {
@@ -170,7 +180,7 @@ class WifiSetup(private val lancap: LancapLink, private val host: PanelHost, pri
             }
             "ERR" -> if (step == Step.SENDING) {
                 if (viaSetup) leave()
-                go(Step.FAILED, "LANcap이 거절했습니다: ${f.getOrElse(1) { "?" }}", true)
+                go(Step.FAILED, errText(f.getOrElse(1) { "?" }), true)
             }
             "LAST" -> if (f.getOrNull(1) == "fail") {
                 lastFail = f.getOrElse(2) { "?" }

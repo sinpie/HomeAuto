@@ -51,7 +51,13 @@ class SkyCache : SkyWork {
 
     companion object {
         fun clockReady() = System.currentTimeMillis() > 1_700_000_000_000L
+        /** utc seconds -> the local midnight before it. Without a Calendar when the zone offset is the same at both
+         *  (always here: no daylight saving), as this runs several times per frame on the weather page. */
         fun localMidnight(utc: Long): Long {
+            val tz = java.util.TimeZone.getDefault()
+            val off = tz.getOffset(utc * 1000) / 1000
+            val m = utc - Math.floorMod(utc + off, 86400L)
+            if (tz.getOffset(m * 1000) / 1000 == off) return m
             val c = Calendar.getInstance().apply { timeInMillis = utc * 1000; set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }
             return c.timeInMillis / 1000
         }

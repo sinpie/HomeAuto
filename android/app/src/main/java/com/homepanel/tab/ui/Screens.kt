@@ -53,6 +53,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     // calls page: which page of the history, and the photo shown large ("" = none)
     private var callsPage = 0
     private var photoOpen = ""
+    var clipOpen = ""; private set   // the clip playing in the photo popup (PanelScreen puts a video view over clipBox)
     private val photos = LinkedHashMap<String, ImageBitmap>()
     private var frameSrc: Bitmap? = null; private var frameImg: ImageBitmap? = null
     private fun photo(name: String): ImageBitmap? {
@@ -92,7 +93,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         }
         drawNotice()
         if (c.gasConfirm) drawGasConfirm()
-        wifiFields = null; wifiListRect = null
+        wifiListRect = null
         if (c.wifi.open && c.activeRing < 0) drawWifiSetup()
         if (c.activeRing >= 0) DrawStats.time("ring") { drawRingOverlay() }
         else if (photoOpen.isNotEmpty()) drawPhoto()
@@ -365,7 +366,14 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     // ---------- sun, moon and eclipses ----------
     private fun localMidnight(t: Long) = SkyCache.localMidnight(t)
     private fun cal(t: Long) = Calendar.getInstance().apply { timeInMillis = t * 1000 }
-    private fun formatClock(t: Long) = if (t == 0L) "--:--" else cal(t).let { "%02d:%02d".format(it.get(Calendar.HOUR_OF_DAY), it.get(Calendar.MINUTE)) }
+    private fun two(v: Long) = if (v < 10) "0$v" else v.toString()
+    /** hh:mm of utc seconds t (local time; no Calendar or String.format: called many times per weather frame) */
+    private fun formatClock(t: Long): String {
+        if (t == 0L) return "--:--"
+        val local = t + java.util.TimeZone.getDefault().getOffset(t * 1000) / 1000
+        val d = Math.floorMod(local, 86400L)
+        return two(d / 3600) + ":" + two(d / 60 % 60)
+    }
     private fun formatWhen(t: Long, now: Long): String {
         val a = cal(t); val b = cal(now)
         return if (a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR) && a.get(Calendar.YEAR) == b.get(Calendar.YEAR)) formatClock(t)
@@ -373,7 +381,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     }
     private fun formatCountdown(left: Long): String {
         val d = left / 86400; val h = left / 3600 % 24; val m = left / 60 % 60; val s = left % 60
-        return if (d != 0L) "%d일 %02d:%02d:%02d".format(d, h, m, s) else "%02d:%02d:%02d".format(h, m, s)
+        val hms = two(h) + ":" + two(m) + ":" + two(s)
+        return if (d != 0L) "${d}일 $hms" else hms
     }
     private fun shadowAt(t: Long) = Astro.lunarShadow(t)?.let { MoonShadow(it.dx.toFloat(), it.dy.toFloat(), it.umbraR.toFloat(), it.penumbraR.toFloat()) }
     private fun coverAt(t: Long) = Astro.solarCover(t, c.skyLat, c.skyLon)?.let { SunCoverF(it.dx.toFloat(), it.dy.toFloat(), it.moonR.toFloat()) }
@@ -403,7 +412,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     private fun riseSetRow(x0: Float, y: Float, rise: Long, set: Long, riseC: Int, setC: Int, ref: Long, right: Float) {
         var x = x0
         val tr = formatClock(rise); val ts = formatClock(set)
-        fun mark(t: Long): String { if (t == 0L || ref == 0L) return ""; val d = (localMidnight(t) - localMidnight(ref)) / 86400; return if (d != 0L) "%+d".format(d) else "" }
+        fun mark(t: Long): String { if (t == 0L || ref == 0L) return ""; val d = (localMidnight(t) - localMidnight(ref)) / 86400; return if (d > 0) "+$d" else if (d < 0) "$d" else "" }
         val mr = mark(rise); val ms = mark(set)
         fun width(t: String, m: String) = 26 + p.textWidth(t, Font.CAPTION) + (if (m.isNotEmpty()) 2 + p.textWidth(m, Font.CAPTION) else 0f)
         val second = max(78f, width(tr, mr) + 8)
@@ -771,9 +780,12 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     }
     private fun outcomeText(e: CallEntry) = when {
         e.car -> if (e.kind == "in") "번호 끝 ${e.plate}" else "번호 끝 ${e.plate} · 알 수 없는 알림"
-        e.outcome == "open" -> "월패드에서 문 열림"
-        e.outcome == "talk" -> "월패드에서 받음"
-        else -> ""
+        e.outcome == "miss" -> "받지 않음"
+        e.outcome.isEmpty() -> ""
+        else -> {
+            val where = when (e.outcome.substringAfter('@', "")) { "here" -> "이 패드에서"; "other" -> "다른 기기에서"; else -> "월패드에서" }
+            if (e.outcome.startsWith("open")) "$where 문 열림" else "$where 받음"
+        }
     }
     private fun drawCalls() {
         c.seeCalls()
@@ -793,8 +805,11 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             p.hit(right - 44, y0 + 12, 44, 44) { _, _ -> if (callsPage < pages - 1) callsPage++ }
             p.iconCenter(IconId.UP, S24, right - 74, y0 + 34, if (callsPage > 0) TEXT else FAINT)
             p.hit(right - 96, y0 + 12, 44, 44) { _, _ -> if (callsPage > 0) callsPage-- }
-            p.rightText(right - 104, y0 + 24, "${callsPage + 1}/$pages", MUTED, Font.CAPTION)
-            right -= 104 + p.textWidth("${callsPage + 1}/$pages", Font.CAPTION) + 16
+            val label = "${callsPage + 1}/$pages"
+            val lw = p.textWidth(label, Font.CAPTION)
+            p.rightText(right - 104, y0 + 24, label, MUTED, Font.CAPTION)
+            p.hit(right - 104 - max(lw + 8, 44f), y0 + 12, max(lw + 8, 44f), 44) { _, _ -> callsPage = 0 }   // back to the newest
+            right -= 104 + lw + 16
         }
         val ic = c.devices().intercom
         val phase = when (ic.phase) {
@@ -917,8 +932,13 @@ class Screens(private val p: Painter, private val c: PanelController, private va
 
     // ---------- LANcap Wi-Fi setup ----------
     /** Where the text fields go (design px) while the form is editable, else null: PanelScreen puts real fields there. */
-    var wifiFields: Pair<Rect, Rect>? = null; private set
-    var wifiPskToggle: Rect? = null; private set
+    /** Where the two text fields go (design px). Computed, not kept from the last draw: composition runs before the
+     *  draw and would see a stale value (a field left on screen with the keyboard after the form moved on). */
+    fun wifiFieldRects(): Pair<Rect, Rect> {
+        val x = designW / 2 - 280; val y = if (portrait) 120f else 14f
+        val fx = x + 160; val fw = 560f - 160 - 28; val fh = 52f
+        return Rect(fx + 14, y + 74, fx + fw - 84, y + 74 + fh) to Rect(fx + 14, y + 138, fx + fw - 76, y + 138 + fh)
+    }
     private fun drawWifiSetup() {
         val w = c.wifi
         p.dim(); p.modal()
@@ -940,11 +960,9 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         if (editing && w.listOpen) {   // the pick list covers the fields: no text fields meanwhile
             p.fitText(fx + 14, f1 + fh / 2 - Font.BODY.height / 2f, fw - 100, w.ssid, TEXT, Font.BODY)
         } else if (editing) {
-            wifiFields = Rect(fx + 14, f1, fx + fw - 84, f1 + fh) to Rect(fx + 14, f2, fx + fw - 76, f2 + fh)
             p.centerText(fx + fw - 80, f1 + fh / 2 - Font.CAPTION.height / 2f, 80, "목록", ACCENT, Font.CAPTION)
             p.hit(fx + fw - 84, f1 - 6, 84, fh + 12, flash = false) { _, _ -> w.openList(); c.refresh() }
             val tg = Rect(fx + fw - 72, f2, fx + fw, f2 + fh)
-            wifiPskToggle = tg
             p.centerText(tg.left, f2 + fh / 2 - Font.CAPTION.height / 2f, tg.width, if (w.showPsk) "숨김" else "보기", ACCENT, Font.CAPTION)
             p.hit(tg.left, tg.top - 6, tg.width, tg.height + 12, flash = false) { _, _ -> w.showPsk = !w.showPsk; c.refresh() }
         } else {
@@ -1104,17 +1122,34 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         p.button(x + 120, y + 324, 260, 68, "확인", ACCENT, 256, ON_ACCENT, IconId.CHECK)
         p.hit(x + 120, y + 324, 260, 68) { _, _ -> c.dismissRing() }
     }
-    private fun drawPhoto() {
-        val img = photo(photoOpen) ?: run { photoOpen = ""; return }
-        p.dim(); p.modal()
-        val ih = min(512f * 3 / 4, designH - 40 - 48 - 92)   // 4:3, fits the screen with the close button
+    /** Where the photo (or its clip) goes in the photo popup (design px); computed, like wifiFieldRects. */
+    fun clipBox(): Rect {
+        val ih = min(512f * 3 / 4, designH - 40 - 48 - 92)   // 4:3, fits the screen with the buttons
         val pw = ih * 4 / 3 + 48
-        val ph = ih + 48 + 92
-        val x = designW / 2 - pw / 2; val y = designH / 2 - ph / 2
+        val x = designW / 2 - pw / 2; val y = designH / 2 - (ih + 48 + 92) / 2
+        return Rect(x + 24, y + 24, x + pw - 24, y + 24 + ih)
+    }
+    private fun drawPhoto() {
+        val img = photo(photoOpen) ?: run { photoOpen = ""; clipOpen = ""; return }
+        val clip = c.callEntries().firstOrNull { !it.car && it.photo == photoOpen }?.clip ?: ""
+        if (clip.isEmpty()) clipOpen = ""
+        p.dim(); p.modal()
+        val r = clipBox()
+        val pw = r.width + 48; val ph = r.height + 48 + 92
+        val x = r.left - 24; val y = r.top - 24
         p.shape(x, y, pw, ph, 34, GLASS, 236)
         p.shape(x, y, pw, ph, 34, WHITE, 60, 1.2f)
-        p.image(img, x + 24, y + 24, pw - 48, ih)
-        p.button(x + pw / 2 - 130, y + ph - 24 - 68, 260, 68, "닫기", ACCENT, 256, ON_ACCENT, IconId.CHECK)
-        p.hit(x + pw / 2 - 130, y + ph - 24 - 68, 260, 68) { _, _ -> photoOpen = "" }
+        if (clipOpen.isEmpty()) p.image(img, r.left, r.top, r.width, r.height)
+        else p.shape(r.left, r.top, r.width, r.height, 0, BLACK, 256)   // under the video view
+        val by = y + ph - 24 - 68
+        if (clip.isEmpty()) {
+            p.button(x + pw / 2 - 130, by, 260, 68, "닫기", ACCENT, 256, ON_ACCENT, IconId.CHECK)
+            p.hit(x + pw / 2 - 130, by, 260, 68) { _, _ -> photoOpen = "" }
+        } else {   // the call's recording: play it here (picture and both voices)
+            p.button(x + pw / 2 - 240, by, 220, 68, if (clipOpen.isEmpty()) "영상 재생" else "사진 보기", WHITE, 40, TEXT)
+            p.hit(x + pw / 2 - 240, by, 220, 68) { _, _ -> clipOpen = if (clipOpen.isEmpty()) clip else "" }
+            p.button(x + pw / 2 + 20, by, 220, 68, "닫기", ACCENT, 256, ON_ACCENT, IconId.CHECK)
+            p.hit(x + pw / 2 + 20, by, 220, 68) { _, _ -> photoOpen = ""; clipOpen = "" }
+        }
     }
 }

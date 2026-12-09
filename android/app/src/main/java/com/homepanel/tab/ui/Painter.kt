@@ -66,7 +66,11 @@ class Painter(res: Resources, val measurer: TextMeasurer, val moon: MoonRender) 
     private val styles = HashMap<Pair<Font, Float>, TextStyle>()
     // Laid-out text per font for the current scale: a text is measured (width) and drawn many times per frame, and
     // TextMeasurer's own cache still builds and hashes a full layout input each time. Cleared when the scale changes.
-    private val layouts = Array(Font.entries.size) { HashMap<String, TextLayoutResult>() }
+    private val layouts = Array(Font.entries.size) {   // least recently used go first (clocks and countdowns make new strings)
+        object : LinkedHashMap<String, TextLayoutResult>(64, 0.75f, true) {
+            override fun removeEldestEntry(e: MutableMap.MutableEntry<String, TextLayoutResult>?) = size > 400
+        }
+    }
     private var layoutU = 0f
     private val tints = HashMap<Long, ColorFilter>()   // icon tint per colour (a ColorFilter is a native object)
 
@@ -159,7 +163,6 @@ class Painter(res: Resources, val measurer: TextMeasurer, val moon: MoonRender) 
         if (u != layoutU) { layoutU = u; layouts.forEach { it.clear() } }
         val m = layouts[f.ordinal]
         m[s]?.let { return it }
-        if (m.size > 400) m.clear()   // clocks and countdowns make new strings: start over now and then
         val r = measurer.measure(s, style(f), overflow = TextOverflow.Clip, softWrap = false, maxLines = 1, constraints = Constraints())
         m[s] = r
         return r
