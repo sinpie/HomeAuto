@@ -1,0 +1,13 @@
+#!/bin/sh
+# iw for test_sm: "iw dev IF info" (type from the fake wpa_supplicant's status, or $FAKE_WPA/type),
+# "iw dev IF station dump" (a station while $FAKE_WPA/station exists).
+echo "iw $*" >> "$FAKE_WPA/tools.log"
+if [ "$3" = info ]; then
+	t=managed
+	grep -q '^mode=AP' "$FAKE_WPA/status" 2>/dev/null && t=AP
+	[ -e "$FAKE_WPA/type" ] && t=$(cat "$FAKE_WPA/type")
+	printf 'Interface %s\n\tifindex 3\n\ttype %s\n' "$2" "$t"
+elif [ "$3" = station ] && [ -e "$FAKE_WPA/station" ]; then
+	echo "Station 02:00:00:00:00:01 (on $2)"
+fi
+exit 0

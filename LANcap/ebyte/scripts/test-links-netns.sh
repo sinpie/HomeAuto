@@ -5,7 +5,7 @@
 #
 # Checks: car alert (7001) and lobby call (1720) connections from the server end at the broker on both sides (the server
 # sees the broker's SYN+ACK and window, the wallpad the broker's SYN) and the bytes arrive unchanged both ways (300 KB
-# echo); a wallpad that refuses or is off is seen by the server as before (refused / no answer); the elevator (7020):
+# echo); a wallpad that refuses or is off is seen by the server as before on 1720 (refused / no answer), 7001 is accepted by the broker (§6); the elevator (7020):
 # the first status request goes to the server, the next one within ELEV_CACHE_SEC is answered by the broker (the server
 # sees nothing), an old reply is not used, calls always go to the server, and a wallpad that does not close gets the
 # broker's FIN; the address guard stops new broker links when the wallpad's port shows another address for the wallpad
@@ -110,10 +110,16 @@ except Exception as e: print(type(e).__name__)')
 wp ip link set wp0 down
 R=$(srv python3 -c '
 import socket
+try: socket.create_connection(("10.99.0.2", 1720), timeout=3); print("open")
+except Exception as e: print(type(e).__name__)')
+[ "$R" = TimeoutError ] || [ "$R" = timeout ] && pass "wallpad off: a call (1720) gets no answer (no false accept)" || fail "wallpad off, 1720: $R"
+# 7001: the broker is the wallpad toward the server (WALLPAD_PROXY.md §6, RELAY_ACCEPT): accepted at once
+R=$(srv python3 -c '
+import socket
 try: socket.create_connection(("10.99.0.2", 7001), timeout=3); print("open")
 except Exception as e: print(type(e).__name__)')
 wp ip link set wp0 up; sleep 1
-[ "$R" = TimeoutError ] || [ "$R" = timeout ] && pass "wallpad off: the server gets no answer (no false accept)" || fail "wallpad off: $R"
+[ "$R" = open ] && pass "wallpad off: car arrival (7001) accepted by the broker" || fail "wallpad off, 7001: $R"
 
 echo "== 300 KB both ways (lobby call port 1720)"
 wp python3 -c '

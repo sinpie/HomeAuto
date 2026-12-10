@@ -99,7 +99,7 @@ ip netns exec lc_srv python3 "$T/server.py" >"$T/server.log" 2>&1 & PIDS+=($!)
 ip netns exec lc_srv tcpdump -n -e -i srv0 -U -l tcp >"$T/srv.txt" 2>/dev/null & PIDS+=($!)
 ip netns exec lc_wp  tcpdump -n -e -i wp0  -U -l tcp >"$T/wp.txt"  2>/dev/null & PIDS+=($!)
 sleep 1
-ip netns exec lc_box perl "$SBIN/lancap-events" >"$T/events.log" 2>&1 & EV=$!; PIDS+=($EV)
+ip netns exec lc_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$T/events.log" 2>&1 & EV=$!; PIDS+=($EV)
 sleep 2
 echo "== the wallpad asks once (LANcap learns the request)"
 ip netns exec lc_wp python3 "$T/wallpad.py"
@@ -144,7 +144,7 @@ rm -f /run/lancap-poll-off
 echo "== ELEV_CALL=0"
 kill $EV 2>/dev/null || true; sleep 1
 write_conf 0
-ip netns exec lc_box perl "$SBIN/lancap-events" >"$T/events2.log" 2>&1 & EV=$!; PIDS+=($EV)
+ip netns exec lc_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$T/events2.log" 2>&1 & EV=$!; PIDS+=($EV)
 sleep 2
 N=$(polls)
 ip netns exec lc_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 --send CALL\|D@2 >"$T/pad5.log" 2>&1 & PIDS+=($!)
@@ -156,7 +156,7 @@ echo "== no reply filter"
 kill $EV 2>/dev/null || true; sleep 1
 write_conf 1
 rm -f /run/lancap-poll-filter
-ip netns exec lc_box perl "$SBIN/lancap-events" >"$T/events3.log" 2>&1 & EV=$!; PIDS+=($EV)
+ip netns exec lc_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$T/events3.log" 2>&1 & EV=$!; PIDS+=($EV)
 sleep 2
 N=$(polls)
 ip netns exec lc_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 --send CALL\|D@2 >"$T/pad6.log" 2>&1 & PIDS+=($!)

@@ -87,7 +87,7 @@ for raw in f:
     line = raw.decode().strip()
     t, s, cth, tag = line.split("|")
     s = int(s); ct = bytes.fromhex(cth)
-    assert len(line) <= 127, "frame too long"
+    assert len(ct) <= 63, "line too long (plaintext over 63 bytes)"
     assert hmac.compare_digest(H(kmac, b"L2P|" + struct.pack(">I", s) + ct)[:16].hex(), tag), "BAD TAG"
     assert s == last + 1, f"seq gap {last}->{s}"; last = s
     pt = b"".join(bytes(x ^ y for x, y in zip(ct[b * 32:(b + 1) * 32], H(kenc, struct.pack(">II", s, b))))

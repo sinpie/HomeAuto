@@ -71,7 +71,7 @@ fi
 [ -e /run/lancap-poll-filter ] || { fail "no reply filter"; exit 1; }
 ip netns exec lc_srv python3 "$T/server.py" >"$T/server.log" 2>&1 & PIDS+=($!)
 sleep 1
-ip netns exec lc_box perl "$SBIN/lancap-events" >"$T/events.log" 2>&1 & PIDS+=($!)
+ip netns exec lc_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$T/events.log" 2>&1 & PIDS+=($!)
 sleep 2
 ip netns exec lc_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 >"$T/pad.log" 2>&1 & PIDS+=($!)
 sleep 3

@@ -1,0 +1,5 @@
+#!/bin/sh
+# systemctl for test_sm: logged only. A wpa_supplicant restart clears the AP type left over ($FAKE_WPA/type).
+echo "systemctl $*" >> "$FAKE_WPA/tools.log"
+case "$2" in wpa_supplicant@*) rm -f "$FAKE_WPA/type" ;; esac
+exit 0

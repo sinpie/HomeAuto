@@ -176,7 +176,7 @@ BOX_MACS=$(for i in lan0 wan0 br0; do ip -n ic_box -br link show $i 2>/dev/null 
 ip netns exec ic_wp tcpdump -n -e -i wp0 -U -l >"$T/wp.txt" 2>/dev/null & PIDS+=($!)
 ip netns exec ic_srv tcpdump -n -e -i srv0 -U -l >"$T/srv.txt" 2>/dev/null & PIDS+=($!)
 sleep 1
-ip netns exec ic_box perl "$SBIN/lancap-events" >"$T/ev.log" 2>&1 & PIDS+=($!)
+ip netns exec ic_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$T/ev.log" 2>&1 & PIDS+=($!)
 sleep 2
 ip netns exec ic_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 >"$T/pad1.txt" 2>&1 & PIDS+=($!)
 ip netns exec ic_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.2 --bind 127.0.0.2 --send 'SUB@0.5' >"$T/pad2.txt" 2>&1 & PIDS+=($!)

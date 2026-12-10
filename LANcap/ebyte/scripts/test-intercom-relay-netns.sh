@@ -240,7 +240,10 @@ ip netns exec ir_box sh "$SBIN/lancap-bridge" start
 # LANCAP_TEST_RELAY=1: the same test with lancap-relay forwarding instead of the kernel bridge (WALLPAD_PROXY.md)
 if [ "${LANCAP_TEST_RELAY:-0}" = 1 ]; then
 	# broker links on (as on the board): lancap-events reads the relay's state file from the same config
-	printf 'WIRE_RELAY=1\nRELAY_STATE=%s\n' "$T/relay.state" >> "${LANCAP_CONF:-$T/lancap.conf}"
+	printf 'WIRE_RELAY=1\nRELAY_STATE=%s\nRELAY_CTL=%s\n' "$T/relay.state" "$T/relay.ctl" >> "${LANCAP_CONF:-$T/lancap.conf}"
+	# the wallpad's address as the board has it learned (the relay ends the call's TCP on both sides only then)
+	printf 'WP_IP=10.99.0.2\nWP_MAC=%s\nSRV_IP=10.99.0.1\nHOP_MAC=%s\n' "$(ip netns exec ir_wp cat /sys/class/net/wp0/address)" \
+		"$(ip netns exec ir_srv cat /sys/class/net/srv0/address)" > "$T/learned.conf"
 	# veth leaves TCP/UDP checksums to the NIC; a packet socket would forward them unfinished (real NICs finish them)
 	ip netns exec ir_srv ethtool -K srv0 tx off >/dev/null; ip netns exec ir_wp ethtool -K wp0 tx off >/dev/null
 	ip netns exec ir_box env LANCAP_CONF="${LANCAP_CONF:-$T/lancap.conf}" LANCAP_RELAY_BIN="$HERE/work/relay-build/lancap-relay-host" sh "$SBIN/lancap-relay-run" >"$T/relay.log" 2>&1 & PIDS+=($!)
@@ -252,7 +255,7 @@ ip netns exec ir_wp tcpdump -n -e -i wp0 -U -l >"$T/wp.txt" 2>/dev/null & PIDS+=
 ip netns exec ir_srv tcpdump -n -e -i srv0 -U -l >"$T/srv.txt" 2>/dev/null & PIDS+=($!)
 ip netns exec ir_srv python3 "$T/server.py" & PIDS+=($!)
 sleep 1
-ip netns exec ir_box perl "$SBIN/lancap-events" >"$T/ev.log" 2>&1 & PIDS+=($!)
+ip netns exec ir_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$T/ev.log" 2>&1 & PIDS+=($!)
 sleep 2
 : > "$T/cmd1"; : > "$T/cmd2"
 ip netns exec ir_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 --cmdfile "$T/cmd1" >"$T/pad1.txt" 2>&1 & PAD1=$!; PIDS+=($PAD1)
@@ -356,7 +359,7 @@ grep -q '^INFO CONNECT cref_ok=True guid_ok=True' "$T/lobby5.log" && pass "call 
 grep -q 'the panel that has the call is back' "$T/ev.log" && pass "call 6: the panel's new link takes the call back" || fail "call 6: no reattach"
 [ "$(got 'RES|ANSWER|OK' pad1b.txt)" -ge 1 ] && pass "call 6: the new link is told it has the call" || fail "call 6: new link got no RES|ANSWER|OK"
 grep -q '^INFO OPEN cref_ok=True guid_ok=True' "$T/lobby6.log" && pass "call 6: OPEN from the new link reached the caller" || fail "call 6 OPEN: $(cat "$T/lobby6.log")"
-grep -q 'kill switch: the caller and the wallpad are joined again' "$T/ev.log" && pass "call 6: the kill switch lets the call go" || fail "call 6: kill switch not acted on"
+grep -q 'kill switch: the caller and the wallpad are joined again\|kill switch: the call is dropped (broker link' "$T/ev.log" && pass "call 6: the kill switch lets the call go" || fail "call 6: kill switch not acted on"
 echo "$FILT6" | grep -q 'pref 10' && fail "call 6: filter left under the kill switch: $FILT6" || pass "call 6: kill switch removed the filters"
 [ "$F6A" = "$F6B" ] && pass "call 6: no relay frame after the kill switch" || fail "call 6 frames after the kill switch: $F6A -> $F6B"
 
@@ -364,7 +367,13 @@ L=$(ip netns exec ir_box tc filter show dev wan0 egress; ip netns exec ir_box tc
 echo "$L" | grep -q 'pref 10' && fail "filters left at the end" || pass "no relay filter left"
 N=0; for m in $BOX_MACS; do N=$((N + $(grep -c "^[0-9:.]* $m >" "$T/wp.txt" "$T/srv.txt" | awk -F: '{s+=$2} END {print s+0}'))); done
 [ "$N" = 0 ] && pass "no frame with a box MAC on either wired port" || fail "$N frames with a box MAC"
+if [ "${LANCAP_TEST_RELAY:-0}" = 1 ]; then   # the calls went over the broker link (no tc filter, no raw TCP)
+	kill -USR1 $(ip netns pids ir_box) 2>/dev/null; sleep 0.5
+	[ "$(grep -c 'the broker took the call over' "$T/ev.log")" -ge 3 ] && pass "broker link: the relay took calls 3, 4 and 6 over" || fail "broker link takeovers: $(grep -c 'the broker took' "$T/ev.log")"
+	grep -q 'calls (1720): [3-9] taken over' "$T/relay.log" && pass "broker link: relay counted the takeovers" || fail "relay counters: $(grep 'calls (' "$T/relay.log" | tail -1)"
+	grep -q 'filters on, taking it over' "$T/ev.log" && fail "tc filters used on the broker link" || pass "broker link: no tc filters"
+fi
 grep -q 'Use of uninitialized\|line [0-9]*\.$' "$T/ev.log" && fail "perl warnings: $(grep -m3 'line [0-9]' "$T/ev.log")" || pass "no perl warnings"
 
-[ $RC = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; for f in ev.log pad1.txt pad2.txt va.txt vb.txt wp.log wp.err lobby1.log lobby3.log lobby4.log lobby5.log lobby6.log pad1b.txt pad3.txt; do echo "--- $f"; tail -60 "$T/$f"; done; }
+[ $RC = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; for f in relay.log relay.state learned.conf ev.log pad1.txt pad2.txt va.txt vb.txt wp.log wp.err lobby1.log lobby3.log lobby4.log lobby5.log lobby6.log pad1b.txt pad3.txt; do echo "--- $f"; tail -60 "$T/$f"; done; }
 exit $RC

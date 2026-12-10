@@ -107,6 +107,16 @@ cp -rv "$HERE/rootfs/overlay/." "$ROOT/"
 # Copies from a Windows drive (NTFS via WSL) arrive with every bit set: give overlay files fixed modes.
 (cd "$HERE/rootfs/overlay" && find . -type d) | while read -r d; do chmod 755 "$ROOT/$d"; done
 (cd "$HERE/rootfs/overlay" && find . -type f) | while read -r f; do chmod 644 "$ROOT/$f"; done
+# The C programs (built, not in git: scripts/build-relay.sh, build-events.sh, build-wifi.sh; the same list as
+# ota/lancap_deploy.py). The Perl files lancap-events/-ctl/-wifi hand over to the "-c" files when they are there.
+for b in relay-build/lancap-relay:lancap-relay events-build/lancap-events:lancap-events-c \
+	events-build/lancap-ctl:lancap-ctl-c wifi-build/lancap-wifi:lancap-wifi-c; do
+	if [ -f "$HERE/work/${b%%:*}" ]; then
+		install -m 755 "$HERE/work/${b%%:*}" "$ROOT/usr/local/sbin/${b##*:}"
+	else
+		echo "note: work/${b%%:*} not built: /usr/local/sbin/${b##*:} is not in this image"
+	fi
+done
 # Nothing is written to the SD card / NAND while running (user requirement 2026-12-05): / stays read-only,
 # everything that must change at run time lives in RAM. The Ubuntu Base fstab has no "/" line (the SDK only
 # fixes up an existing one), so add it explicitly. To update software: mount -o remount,rw /  ... then reboot.
@@ -178,8 +188,13 @@ if [ -n "${PANEL_KEY:-}" ]; then
 	[[ "$PANEL_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "PANEL_KEY must be 64 hex characters (32 bytes)" >&2; exit 1; }
 	[ "$PANEL_KEY" != "$(printf '0%.0s' $(seq 64))" ] || { echo "PANEL_KEY is still the example value" >&2; exit 1; }
 	(umask 077; printf 'PANEL_PORT=%s\nPANEL_KEY=%s\n' "${PANEL_PORT:-8891}" "$PANEL_KEY" > "$ROOT/etc/lancap/panel.conf")
-	chmod 755 "$ROOT/usr/local/sbin/lancap-events" "$ROOT/usr/local/sbin/lancap-ctl"
-	chroot "$ROOT" systemctl enable lancap-events.service
+	# Wi-Fi setup network (WIFI_SETUP.md): its password, private like the key; without it lancap-wifi opens nothing
+	if [ -n "${SETUP_PSK:-}" ]; then
+		[[ "$SETUP_PSK" =~ ^[!-~]{8,63}$ ]] || { echo "SETUP_PSK must be 8-63 printable characters without spaces" >&2; exit 1; }
+		(umask 077; printf 'SETUP_PSK=%s\n' "$SETUP_PSK" >> "$ROOT/etc/lancap/panel.conf")
+	fi
+	chmod 755 "$ROOT/usr/local/sbin/lancap-events" "$ROOT/usr/local/sbin/lancap-ctl" "$ROOT/usr/local/sbin/lancap-wifi"
+	chroot "$ROOT" systemctl enable lancap-events.service lancap-wifi.service
 	echo "lancap-events enabled (tcp ${PANEL_PORT:-8891}, key from local.env)"
 else
 	echo "PANEL_KEY not set in local.env: lancap-events not enabled"

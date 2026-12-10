@@ -1,0 +1,5 @@
+#!/bin/sh
+# networkctl for test_sm: logged; fails while $FAKE_WPA/no_dbus exists (as on the board: no D-Bus).
+echo "networkctl $*" >> "$FAKE_WPA/tools.log"
+[ -e "$FAKE_WPA/no_dbus" ] && { echo "Failed to connect to bus" >&2; exit 1; }
+exit 0

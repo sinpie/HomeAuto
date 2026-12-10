@@ -1,0 +1,17 @@
+[Unit]
+Description=LANcap Wi-Fi setup network (lancap-wifi-setup when the home Wi-Fi cannot be joined)
+# wpa_supplicant@wlan0 is started by udev when the dongle appears; lancap-wifi waits for its control socket.
+After=lancap-config.service
+
+[Service]
+Environment=LANG=C
+ExecStart=/usr/local/sbin/lancap-wifi
+# Also after a crash: the setup network is taken out of wpa_supplicant and the home profiles enabled again.
+ExecStopPost=/usr/local/sbin/lancap-wifi cleanup
+Restart=always
+RestartSec=5
+CPUAffinity=0
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

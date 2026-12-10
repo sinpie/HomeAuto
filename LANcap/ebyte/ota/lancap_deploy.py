@@ -26,10 +26,15 @@ _PARENTS = Path(__file__).resolve().parents
 ROOT = _PARENTS[3] if len(_PARENTS) > 3 else Path.cwd()
 OVERLAY = ROOT / "LANcap" / "ebyte" / "rootfs" / "overlay"
 PATTERNS = [("usr/local/sbin", "*", 0o755), ("etc/systemd/system", "lancap-*.service", 0o644),
-            ("etc/lancap", "lancap.conf", 0o644)]
+            ("etc/lancap", "lancap.conf", 0o644), ("etc/systemd/network", "*-lancap-*.network", 0o644)]
 TEXT_NOTE = "lancap-ota (a binary) and the kernel are not part of this: use lancap_ota.py update"
 # Built, not in git (scripts/build-relay.sh in WSL): copied when present.
-BUILT = [(ROOT / "LANcap" / "ebyte" / "work" / "relay-build" / "lancap-relay", "usr/local/sbin/lancap-relay", 0o755)]
+_WORK = ROOT / "LANcap" / "ebyte" / "work"
+BUILT = [(_WORK / "relay-build" / "lancap-relay", "usr/local/sbin/lancap-relay", 0o755),
+         # the C daemons (scripts/build-events.sh, build-wifi.sh): the Perl files of the same name hand over to them
+         (_WORK / "events-build" / "lancap-events", "usr/local/sbin/lancap-events-c", 0o755),
+         (_WORK / "events-build" / "lancap-ctl", "usr/local/sbin/lancap-ctl-c", 0o755),
+         (_WORK / "wifi-build" / "lancap-wifi", "usr/local/sbin/lancap-wifi-c", 0o755)]
 
 
 def local_files():
@@ -44,7 +49,7 @@ def local_files():
         if src.is_file():
             out[dst] = (src.read_bytes(), mode)
         else:
-            print(f"note: {src} not built (scripts/build-relay.sh): /{dst} is not copied")
+            print(f"note: {src} not built (scripts/build-*.sh): /{dst} is not copied")
     return out
 
 
@@ -94,7 +99,11 @@ def main():
             ti.size, ti.mode, ti.uid, ti.gid, ti.uname, ti.gname, ti.mtime = len(data), mode, 0, 0, "root", "root", int(time.time())
             tf.addfile(ti, io.BytesIO(data))
     # read-only again afterwards in every case; tar failure is reported
-    remote = ("mount -o remount,rw / || exit 90; tar -xpf - -C /; rc=$?; sync; mount -o remount,ro / || echo 'WARNING: remount ro failed' >&2; exit $rc")
+    # A running program that was replaced (lancap-relay) keeps its old, now deleted file open: the root cannot go back
+    # to read-only until that program is restarted (seen 2026-12-09).
+    remote = ("mount -o remount,rw / || exit 90; tar -xpf - -C /; rc=$?; sync; mount -o remount,ro / || echo 'WARNING: the root "
+              "stays writable: a replaced program still runs from its old file. Restart it (systemctl restart lancap-relay), "
+              "then: mount -o remount,ro /' >&2; exit $rc")
     r = ssh(args, remote, input=buf.getvalue())
     if r.returncode != 0:
         sys.exit(f"copy failed (exit {r.returncode}); the root file system was set read-only again")

@@ -1,0 +1,334 @@
+#!/usr/bin/perl
+# lancap-wifi: the Wi-Fi setup network (LANcap/ebyte/WIFI_SETUP.md, user request 2026-12-08/09).
+#
+# LANcap's only management and pad link is Wi-Fi (wlan0, the USB dongle). When it cannot join the home network for
+# SETUP_AFTER s (180), it opens its own network SETUP_SSID ("lancap-wifi-setup", WPA2, SETUP_PSK from panel.conf) on
+# 2.4 GHz with the address 10.77.0.1/24 and a DHCP server (systemd-networkd, 19-lancap-wlan-ap.network). A pad joins it
+# and hands over a profile over the normal pad link (lancap-events: WIFI|BEGIN ... WIFI|APPLY). The dongle cannot be
+# station and access point at once, so: setup network SETUP_AP_SEC s (300, longer while a pad is joined, never more
+# than 900 s in one go), then the home network again for STA_TRY s (60), and so on.
+#
+# Safety (the board has no other way in than Wi-Fi):
+#   - the setup network exists only inside the running wpa_supplicant (added with wpa_cli, never written to its file):
+#     a restart of wpa_supplicant always brings the home profile back;
+#   - this program removes it when it starts and when it stops (also after a crash: ExecStopPost "lancap-wifi cleanup");
+#   - "lancap-wifi setup <s>" (lancap-ctl wifi setup <s>) opens it on purpose for at most 900 s, then the home network;
+#   - back on the home network, a left-over AP interface type or 10.77.0.1 address is cleared.
+#
+# Profiles: the image's (wpa_supplicant-wlan0.conf, priority 0) and one from a pad, kept in WIFI_FILE
+# (/var/lib/lancap/wifi.conf, private, written by lancap-events), added with priority 10 and id_str "lancap_pad" (so a
+# restart finds and replaces it, never piles up copies) and added again when wpa_supplicant lost it (restart, re-plug).
+# Commands (root only): lines in /run/lancap-wifi.cmd ("setup <s>", "sta", "apply"); state in /run/lancap-wifi.state:
+#   MODE=sta|setup|try  SSID=<hex of the network now or last joined>  LAST=ok|fail:<wrong_key|not_found|no_dhcp|timeout>
+# Passwords go to wpa_cli as arguments (visible to root only on this board: no other logins). Never logged.
+# Nothing here touches the wired ports.
+# The C version (events/ or wifi/ in the source tree, built into lancap-wifi-c) takes over when it is installed. This Perl
+# file stays as the reference and the way back: touch /run/lancap-use-perl (until reboot) or
+# /var/lib/lancap/use-perl (kept), then restart the service.
+BEGIN { exec '/usr/local/sbin/lancap-wifi-c', @ARGV if -x '/usr/local/sbin/lancap-wifi-c' && !-e '/run/lancap-use-perl' && !-e '/var/lib/lancap/use-perl' }
+use strict;
+use warnings;
+
+my %cfg;
+my $fast = ($ENV{LANCAP_WIFI_FAST} // '') eq '1';   # tests only: seconds instead of minutes
+for my $f ($ENV{LANCAP_CONF} || '/etc/lancap/lancap.conf', $ENV{LANCAP_LOCAL_CONF} || '/var/lib/lancap/local.conf',
+		$ENV{LANCAP_PANEL_CONF} || '/etc/lancap/panel.conf') {   # SETUP_PSK: in panel.conf (root only, from local.env) or local.conf
+	open(my $fh, '<', $f) or next;
+	while (<$fh>) {
+		if (/^\s*SETUP_PSK=(.*?)\s*$/) { (my $v = $1) =~ s/^"(.*)"$/$1/; $cfg{SETUP_PSK} = $v; next }   # verbatim (# and " allowed)
+		$cfg{$1} = $3 if /^\s*([A-Z_]+)=("?)([^"#\s]*)\2/;
+	}
+	close($fh);
+}
+my $if = $cfg{WLAN_IF} // 'wlan0';
+my $setup_ssid = $cfg{SETUP_SSID} // 'lancap-wifi-setup';
+my $setup_psk = $cfg{SETUP_PSK} // '';
+my $after = num('SETUP_AFTER', 180, 30);
+my $ap_sec = num('SETUP_AP_SEC', 300, 60);
+my $sta_try = num('STA_TRY', 60, 20);
+my $freq = num('SETUP_FREQ', 2437, 2412);
+my $ap_max = $fast ? 20 : 900;   # one setup period, joined pads included
+my $wifi_file = $cfg{WIFI_FILE} // '/var/lib/lancap/wifi.conf';
+my $run = $ENV{LANCAP_WIFI_RUN} // '/run';
+my ($cmd_file, $new_file, $state_file) = ("$run/lancap-wifi.cmd", "$run/lancap-wifi.new", "$run/lancap-wifi.state");
+my $wpa_cli = $ENV{LANCAP_WPA_CLI} // 'wpa_cli';
+my $ctrl = $cfg{WPA_CTRL} // '/run/wpa_supplicant';
+my $PAD_TAG = '"lancap_pad"';
+
+sub num { my ($k, $d, $min) = @_; $min = 1 if $fast; my $v = $cfg{$k}; return (defined $v && $v =~ /^\d+$/ && $v >= $min) ? $v + 0 : $d }
+sub logmsg { print STDERR "lancap-wifi: @_\n" }
+$| = 1;
+
+sub wpa {   # one wpa_cli command; its output ('' if wpa_cli failed)
+	my $pid = open(my $h, '-|') // return '';
+	if (!$pid) { open(STDERR, '>', '/dev/null'); exec($wpa_cli, '-p', $ctrl, '-i', $if, @_); exit 127 }
+	local $/;
+	my $o = <$h> // '';
+	close($h);
+	return $o;
+}
+sub ok { wpa(@_) =~ /^OK/ }
+sub networks {   # [id, ssid text (wpa_supplicant's escaping), flags]
+	my @n;
+	for (split /\n/, wpa('list_networks')) { push @n, [$1, $2, $3] if /^(\d+)\t([^\t]*)\t[^\t]*\t?(.*)$/ }
+	return @n;
+}
+sub status { my %s; for (split /\n/, wpa('status')) { $s{$1} = $2 if /^(\w+)=(.*)$/ } return %s }
+sub hexs { unpack('H*', $_[0]) }
+sub unhexs { pack('H*', $_[0]) }
+sub unescape {   # wpa_supplicant's printf_encode: \xNN, \\, \", \e, \n, \r, \t -> the SSID's bytes
+	my ($s) = @_;
+	my %e = (n => "\n", r => "\r", t => "\t", e => "\e", '\\' => '\\', '"' => '"');
+	$s =~ s/\\(x([0-9a-fA-F]{2})|[nrte\\"])/defined $2 ? chr(hex $2) : $e{$1}/ge;
+	return $s;
+}
+sub pad_ids { grep { wpa('get_network', $_->[0], 'id_str') =~ /^\Q$PAD_TAG\E\s*$/ } networks() }   # [id, ssid, flags]
+
+my ($mode, $until, $hard, $forced, $try_until, $pad_id, $last, $cur_ssid, $saw_wrong) = ('sta', 0, 0, 0, 0, undef, 'ok', '', 0);
+my $bad_since = time;   # since when the home network is not joined (start: count from now)
+my ($st_at, $wpa_ok, $pad_at) = (0, undef, 0);
+
+sub state_write {
+	my $tmp = "$state_file.tmp";
+	open(my $f, '>', $tmp) or return;
+	print $f "MODE=$mode\nSSID=" . hexs($cur_ssid) . "\nLAST=$last\nAT=" . time . "\n";
+	close($f);
+	rename($tmp, $state_file);
+}
+sub reconfigure {   # the address follows the mode (19-lancap-wlan-ap.network: 10.77.0.1 / 20-lancap-wlan.network: DHCP)
+	my ($want) = @_;   # 'AP' or 'managed': wait (up to 6 s) until wpa_supplicant has changed the interface type
+	my $type = '';
+	for (1 .. ($fast ? 0 : 12)) {
+		$type = `iw dev $if info 2>/dev/null` =~ /\btype (\S+)/ ? $1 : '';
+		last if $type eq $want;
+		select(undef, undef, undef, 0.5);
+	}
+	# networkd follows the type change by itself (seen 2026-12-09: "Reconfiguring with 19-lancap-wlan-ap.network").
+	# Only when the address is not right after a few seconds: networkctl needs D-Bus, which the board does not have,
+	# so restart networkd (it reads the .network files again; the wired ports are unmanaged: not touched).
+	my $right = sub { my $a = `ip -4 -o addr show dev $if 2>/dev/null`; $want eq 'AP' ? $a =~ /inet 10\.77\.0\.1\// : $a !~ /inet 10\.77\.0\.1\// };
+	for (1 .. ($fast ? 0 : 8)) { last if $right->(); select(undef, undef, undef, 0.5) }
+	if ($fast || !$right->()) {
+		system('systemctl', 'restart', 'systemd-networkd') unless system("networkctl reconfigure $if >/dev/null 2>&1") == 0;
+	}
+	return if $fast || $want ne 'managed';
+	if ($type eq 'AP') {   # the AP did not go away: a fresh wpa_supplicant has only the home profiles (ours come back below)
+		logmsg('wlan0 still an access point: restarting wpa_supplicant');
+		system('systemctl', 'restart', "wpa_supplicant\@$if");
+		$pad_at = 0;
+	}
+	sleep 1;
+	if (`ip -4 -o addr show dev $if 2>/dev/null` =~ /inet 10\.77\.0\.1\//) {
+		logmsg('10.77.0.1 left on wlan0: removed');
+		system('ip', 'addr', 'del', '10.77.0.1/24', 'dev', $if);
+	}
+}
+
+sub cleanup {   # the setup network out of wpa_supplicant, every profile enabled again (the pad's profile stays)
+	my $n = 0;
+	for my $x (networks()) { if (unescape($x->[1]) eq $setup_ssid) { wpa('remove_network', $x->[0]); $n++ } }
+	wpa('enable_network', 'all');
+	return $n;
+}
+if (($ARGV[0] // '') eq 'cleanup') {   # ExecStopPost (also after a crash)
+	my $n = cleanup();
+	wpa('reassociate') if $n;
+	reconfigure('managed') if $n;
+	unlink $state_file;
+	logmsg("cleanup: setup network removed ($n), home profiles enabled");
+	exit 0;
+}
+if (($ARGV[0] // '') =~ /^(setup|sta|apply)$/) {   # a command for the running daemon (lancap-ctl wifi ...)
+	my $c = join(' ', @ARGV);
+	die "usage: lancap-wifi setup <seconds> | sta | apply\n" unless $c =~ /^(setup \d{1,4}|sta|apply)$/;
+	open(my $f, '>>', $cmd_file) or die "lancap-wifi: $cmd_file: $!\n";
+	print $f "$c\n";
+	close($f);
+	exit 0;
+}
+
+sub pad_profile_read {   # SSID=<hex>, PSK=<hex> (bytes as the pad sent them)
+	my ($path) = @_;
+	open(my $f, '<', $path) or return;
+	my %v;
+	while (<$f>) { $v{$1} = $2 if /^(SSID|PSK)=([0-9a-f]*)\s*$/ }
+	close($f);
+	return unless defined $v{SSID} && defined $v{PSK} && length($v{SSID}) >= 2 && length($v{SSID}) <= 64 && !(length($v{SSID}) % 2)
+		&& length($v{PSK}) >= 16 && length($v{PSK}) <= 128 && !(length($v{PSK}) % 2);
+	my $psk = unhexs($v{PSK});
+	return unless ($psk =~ /^[\x20-\x7e]{8,63}$/) || ($psk =~ /^[0-9a-fA-F]{64}$/);
+	return ($v{SSID}, $psk);
+}
+sub pad_profile_add {   # the pad's profile as a network of its own (priority 10); every older one goes
+	my ($ssid_hex, $psk) = @_;
+	wpa('remove_network', $_->[0]) for pad_ids();
+	$pad_id = undef;
+	my $id = wpa('add_network');
+	return logmsg('add_network failed') unless $id =~ /^(\d+)\s*$/;
+	$id = $1;
+	my $pskarg = $psk =~ /^[0-9a-fA-F]{64}$/ ? lc($psk) : '"' . $psk . '"';
+	unless (ok('set_network', $id, 'ssid', $ssid_hex) && ok('set_network', $id, 'psk', $pskarg)
+		&& ok('set_network', $id, 'key_mgmt', 'WPA-PSK') && ok('set_network', $id, 'scan_ssid', '1')
+		&& ok('set_network', $id, 'priority', '10') && ok('set_network', $id, 'id_str', $PAD_TAG)) {
+		wpa('remove_network', $id);
+		return logmsg('pad profile not accepted by wpa_supplicant');
+	}
+	wpa('enable_network', $id);
+	$pad_id = $id;
+	logmsg('pad profile added (' . length(unhexs($ssid_hex)) . '-byte name)');   # never the name or the password
+	return 1;
+}
+sub pad_ensure {   # the saved profile is in wpa_supplicant (after its restart or a dongle re-plug it is gone)
+	$pad_at = time;
+	my ($s, $p) = pad_profile_read($wifi_file);
+	return unless defined $s;
+	my @have = pad_ids();
+	if (@have == 1) { $pad_id = $have[0][0]; return }
+	logmsg(@have ? 'more than one pad profile: replaced' : 'saved pad profile not in wpa_supplicant: added') if $wpa_ok || @have;
+	pad_profile_add($s, $p);
+}
+
+sub ap_fail {   # no setup network this time: stay a station, try again after SETUP_AFTER s
+	logmsg(@_);
+	($mode, $bad_since) = ('sta', time);
+	state_write();
+	return 0;
+}
+sub ap_on {   # the setup network now
+	my ($sec, $why) = @_;
+	return ap_fail('no setup network: SETUP_PSK (8-63 characters) is not set') unless $setup_psk =~ /^[\x20-\x7e]{8,63}$/;
+	cleanup();
+	my $id = wpa('add_network');
+	return ap_fail('add_network failed') unless $id =~ /^(\d+)\s*$/;
+	$id = $1;
+	unless (ok('set_network', $id, 'ssid', '"' . $setup_ssid . '"') && ok('set_network', $id, 'mode', '2')
+		&& ok('set_network', $id, 'frequency', $freq) && ok('set_network', $id, 'key_mgmt', 'WPA-PSK')
+		&& ok('set_network', $id, 'proto', 'RSN') && ok('set_network', $id, 'pairwise', 'CCMP')
+		&& ok('set_network', $id, 'group', 'CCMP') && ok('set_network', $id, 'psk', '"' . $setup_psk . '"')
+		# no WPS in the beacon (the AP advertised [WPS]; Android 10's network request did not match it, 2026-12-09)
+		&& (ok('set_network', $id, 'wps_disabled', '1') || do { logmsg('wps_disabled not accepted (WPS stays advertised)'); 1 })
+		&& ok('select_network', $id)) {
+		wpa('remove_network', $id);
+		wpa('enable_network', 'all');
+		return ap_fail('the setup network could not be started (wpa_supplicant refused)');
+	}
+	($mode, $until, $hard, $forced) = ('setup', time + $sec, time + ($sec > $ap_max ? $sec : $ap_max), $why eq 'asked');
+	logmsg("setup network '$setup_ssid' on ($why), for ${sec}s");
+	reconfigure('AP');
+	state_write();
+	return 1;
+}
+sub sta_on {   # back to the home network(s), judged after STA_TRY s
+	my ($why, $first) = @_;   # $first: the pad's profile is tried first (the others come back after the try)
+	cleanup();
+	wpa('select_network', $first) if defined $first;
+	wpa('reassociate');
+	($mode, $saw_wrong) = ('try', 0);
+	logmsg("home network ($why)");
+	reconfigure('managed');
+	$try_until = time + $sta_try;   # after the switch, which can take some seconds
+	state_write();
+}
+sub pad_flags { my ($n) = grep { defined $pad_id && $_->[0] eq $pad_id } networks(); return $n }
+sub fail_reason {
+	my %s = status();
+	return 'no_dhcp' if ($s{wpa_state} // '') eq 'COMPLETED' && ($s{mode} // 'station') eq 'station';
+	my $n = pad_flags();
+	return 'wrong_key' if $saw_wrong || ($n && $n->[2] =~ /TEMP-DISABLED/);
+	if ($n) {
+		my $seen = 0;
+		for (split /\n/, wpa('scan_results')) { my @c = split /\t/; $seen = 1 if @c >= 5 && $c[4] eq $n->[1] }
+		return 'not_found' unless $seen;
+	}
+	return 'timeout';
+}
+
+# start: nothing of ours left in wpa_supplicant, the pad's profile in (again once wpa_supplicant answers, if not yet)
+unlink $cmd_file;
+my $n0 = cleanup();
+logmsg("start: setup network '$setup_ssid' after ${after}s without the home network" . ($n0 ? " (removed $n0 left over)" : ''));
+{   # already on the home network (a restart of this program): the state names it at once (pads get no empty name)
+	my %s = status();
+	$cur_ssid = unescape($s{ssid}) if ($s{wpa_state} // '') eq 'COMPLETED' && ($s{mode} // 'station') eq 'station' && defined $s{ssid};
+}
+state_write();
+
+my $stop = 0;
+$SIG{TERM} = $SIG{INT} = sub { $stop = 1 };
+while (!$stop) {
+	sleep 1;
+	my $t = time;
+	if (-s $cmd_file && rename($cmd_file, "$cmd_file.work")) {   # commands from lancap-events / lancap-ctl (none lost)
+		my @c;
+		if (open(my $f, '<', "$cmd_file.work")) { @c = <$f>; close($f) }
+		unlink "$cmd_file.work";
+		for (@c) {
+			chomp;
+			if (/^setup (\d+)$/) {
+				my $sec = $1 > 900 ? 900 : $1 < ($fast ? 2 : 30) ? ($fast ? 2 : 30) : $1;
+				if ($mode eq 'setup') {   # already open: only the time changes (a joined pad stays on)
+					($until, $hard, $forced) = ($t + $sec, $t + ($sec > $ap_max ? $sec : $ap_max), 1);
+					logmsg("setup network: open for ${sec}s more");
+				} else { ap_on($sec, 'asked') }
+			}
+			elsif ($_ eq 'sta') { sta_on('asked') if $mode eq 'setup' }
+			elsif ($_ eq 'apply') {
+				my ($s, $p) = pad_profile_read($new_file);
+				unlink $new_file;
+				next unless defined $s;
+				pad_profile_add($s, $p) or next;
+				$cur_ssid = unhexs($s);
+				$last = 'ok';
+				sta_on('a pad gave a profile', $pad_id);
+			}
+		}
+	}
+	next if $t - $st_at < ($fast ? 1 : $mode eq 'try' ? 2 : $mode eq 'setup' ? 5 : 10);   # on the home network: every 10 s
+	$st_at = $t;
+	if ($mode eq 'setup') {
+		if ($until < $t + 60 && $until < $hard && `iw dev $if station dump 2>/dev/null` =~ /^Station /m) {   # a pad is on it
+			$until = $t + 60 < $hard ? $t + 60 : $hard;
+		}
+		sta_on($forced ? 'the asked time is over' : 'the setup time is over') if $t >= $until;
+		next;
+	}
+	my %s = status();
+	unless (%s) {   # no wpa_supplicant (no dongle yet): nothing to switch; counted from when it is back
+		logmsg('wpa_supplicant not reachable (no dongle?): waiting') if $wpa_ok // 1;
+		($wpa_ok, $bad_since) = (0, $t);
+		next;
+	}
+	logmsg('wpa_supplicant reachable') if defined $wpa_ok && !$wpa_ok;
+	pad_ensure() if !$wpa_ok || $t - $pad_at >= ($fast ? 2 : 30);   # first contact, then every 30 s
+	$wpa_ok = 1;
+	if ($mode eq 'try' && !$saw_wrong) { my $n = pad_flags(); $saw_wrong = 1 if $n && $n->[2] =~ /TEMP-DISABLED/ }
+	my $ssid = unescape($s{ssid} // '');
+	my $up = ($s{wpa_state} // '') eq 'COMPLETED' && ($s{mode} // 'station') eq 'station' && $ssid ne $setup_ssid
+		&& defined $s{ip_address} && $s{ip_address} !~ /^10\.77\.0\./;
+	if ($up) {
+		$bad_since = $t;
+		if ($mode ne 'sta' || $cur_ssid ne $ssid) {
+			$cur_ssid = $ssid;
+			$last = 'ok' if $mode eq 'try';
+			$mode = 'sta';
+			wpa('enable_network', 'all');   # after a pad's profile was tried first: the others are allowed again
+			logmsg('home network joined');
+			state_write();
+		}
+		next;
+	}
+	if ($mode eq 'try') {
+		next if $t < $try_until;
+		$last = 'fail:' . fail_reason();
+		wpa('enable_network', 'all');
+		logmsg("home network not joined within ${sta_try}s ($last)");
+		ap_on($ap_sec, 'the home network failed');
+		next;
+	}
+	ap_on($ap_sec, "no home network for ${after}s") if $t - $bad_since >= $after;
+}
+my $n = cleanup();
+wpa('reassociate') if $n;
+reconfigure('managed') if $n;
+unlink $state_file;
+logmsg('stopped');

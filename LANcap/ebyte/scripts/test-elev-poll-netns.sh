@@ -91,7 +91,7 @@ ip netns exec lc_srv python3 "$T/server.py" >"$T/server.log" 2>&1 & PIDS+=($!)
 ip netns exec lc_srv tcpdump -n -e -i srv0 -U -l tcp >"$T/srv.txt" 2>/dev/null & PIDS+=($!)
 ip netns exec lc_wp  tcpdump -n -e -i wp0  -U -l tcp >"$T/wp.txt"  2>/dev/null & PIDS+=($!)
 sleep 1
-ip netns exec lc_box perl "$SBIN/lancap-events" >"$T/events.log" 2>&1 & EV=$!; PIDS+=($EV)
+ip netns exec lc_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$T/events.log" 2>&1 & EV=$!; PIDS+=($EV)
 sleep 2
 ip netns exec lc_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 >"$T/pad.log" 2>&1 & PIDS+=($!)
 sleep 3
@@ -117,14 +117,16 @@ echo "== learned values: saved only on change, used again after a restart"
 LF="$T/learned.conf"
 [ -f "$LF" ] && [ "$(stat -c %a "$LF")" = 600 ] && pass "learned values saved (mode 600)" || fail "learned file missing or not mode 600"
 saves() { grep -c 'learned values saved' "$T/events.log" || true; }
-[ "$(saves)" = 1 ] && pass "saved once" || fail "expected 1 save, got $(saves)"
+# once for the values, once more when the confirmed wallpad port (WP_IF) is added (it may come with the first save)
+S0=$(saves)
+[ "$S0" -ge 1 ] && [ "$S0" -le 2 ] && grep -q '^WP_IF=' "$LF" && pass "saved once (+ once for the wallpad port)" || fail "expected 1-2 saves with WP_IF, got $S0"
 ip netns exec lc_wp python3 "$T/wallpad.py" >/dev/null; sleep 1
-[ "$(saves)" = 1 ] && pass "an unchanged request does not rewrite the file" || fail "unchanged request rewrote the file"
+[ "$(saves)" = "$S0" ] && pass "an unchanged request does not rewrite the file" || fail "unchanged request rewrote the file"
 ip netns exec lc_wp python3 "$T/wallpad.py" 2f01e005120a120201000000ff >/dev/null; sleep 1
-[ "$(saves)" = 2 ] && grep -q '^REQ=2f01e005120a120201000000ff$' "$LF" && pass "a changed request is learned and saved" || fail "changed request not saved"
+[ "$(saves)" = $((S0 + 1)) ] && grep -q '^REQ=2f01e005120a120201000000ff$' "$LF" && pass "a changed request is learned and saved" || fail "changed request not saved"
 kill $EV 2>/dev/null || true; sleep 1
 B=$(awk '$1 >= 40000 && $1 <= 40063' "$T/server.log" | wc -l)
-ip netns exec lc_box perl "$SBIN/lancap-events" >"$T/events2.log" 2>&1 & EV=$!; PIDS+=($EV)
+ip netns exec lc_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$T/events2.log" 2>&1 & EV=$!; PIDS+=($EV)
 sleep 2
 ip netns exec lc_wp ping -c 2 -i 0.2 -W 1 10.99.0.1 >/dev/null || true   # the box learns the wallpad address from this
 sleep 1
@@ -134,7 +136,8 @@ A=$(awk '$1 >= 40000 && $1 <= 40063 && $2 == "2f01e005120a120201000000ff"' "$T/s
 grep -q 'loaded the learned status request' "$T/events2.log" && pass "learned values loaded after the restart" || fail "nothing loaded after the restart"
 [ "$A" -ge 1 ] && pass "polls the server again without any wallpad request (restart)" || { fail "no poll after the restart"; echo "--- events2.log"; tail -15 "$T/events2.log"; echo "--- server.log"; tail -5 "$T/server.log"; }
 [ "$(grep -c 'learned values saved' "$T/events2.log" || true)" = 0 ] && pass "loading does not write" || fail "restart rewrote the file"
-grep -q "PING x1 (seq 1)" "$T/pad2.log" && grep -q "seq 2: WALLPAD|10.99.0.2" "$T/pad2.log" && pass "pad gets PING (seq 1) before WALLPAD (seq 2)" || { fail "WALLPAD did not follow a PING"; cat "$T/pad2.log"; }
+# the C daemon sends CAPS right after that first PING (pad protocol 2026-12-10), the Perl one does not
+grep -q "PING x1 (seq 1)" "$T/pad2.log" && { grep -q "seq 2: WALLPAD|10.99.0.2" "$T/pad2.log" || { grep -q "seq 2: CAPS|1|" "$T/pad2.log" && grep -q "seq 3: WALLPAD|10.99.0.2" "$T/pad2.log"; }; } && pass "pad gets PING (seq 1) before WALLPAD (seq 2, or 3 after CAPS)" || { fail "WALLPAD did not follow a PING"; cat "$T/pad2.log"; }
 
 echo "== kill switch"
 touch /run/lancap-poll-off; sleep 7; N1=$(wc -l < "$T/server.log"); sleep 14; N2=$(wc -l < "$T/server.log")

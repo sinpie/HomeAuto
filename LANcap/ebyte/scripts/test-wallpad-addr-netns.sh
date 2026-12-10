@@ -83,7 +83,7 @@ from_addr() {   # $1 = source address, $2 = interface
 	sleep 1
 }
 start_events() {   # $1 = log name
-	ip netns exec wa_box perl "$SBIN/lancap-events" >"$T/$1.log" 2>&1 & EV=$!; PIDS+=($EV)
+	ip netns exec wa_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$T/$1.log" 2>&1 & EV=$!; PIDS+=($EV)
 	sleep 2
 	ip netns exec wa_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 >"$T/$1.pad" 2>&1 & PADPID=$!; PIDS+=($PADPID)
 	sleep 2

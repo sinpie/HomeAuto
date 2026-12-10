@@ -22,9 +22,17 @@ PIDS=()
 RC=0
 fail() { echo "FAIL $*"; RC=1; }
 pass() { echo "PASS $*"; }
+# the daemon of THIS test only (it re-executes itself under the same pid; other tests' daemons and builds are left alone)
+kill_ns_events() {
+	local p
+	for p in $(ip netns pids lc_box 2>/dev/null); do
+		grep -qa 'lancap-events' "/proc/$p/cmdline" 2>/dev/null && kill "$p" 2>/dev/null
+	done
+	return 0
+}
 cleanup() {
 	for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
-	pkill -f "$SBIN/lancap-events" 2>/dev/null || true
+	kill_ns_events
 	wait 2>/dev/null || true
 	for n in lc_srv lc_wp lc_box; do ip netns del $n 2>/dev/null || true; done
 	rm -f /run/lancap-poll-filter /run/lancap-poll-off
@@ -81,14 +89,14 @@ ip netns exec lc_wp tcpdump -l -n -i wp0 'tcp src port 7020 and dst portrange 40
 ip netns exec lc_srv python3 "$T/server.py" >"$T/server.log" 2>&1 & PIDS+=($!)
 
 polls() { awk '$2 >= 40000 && $2 <= 40063' "$T/server.log" | wc -l; }
-ctl() { ip netns exec lc_box perl "$SBIN/lancap-ctl" "$@"; }
+ctl() { ip netns exec lc_box ${CTL_CMD:-perl $SBIN/lancap-ctl} "$@"; }
 filter_on() { ip netns exec lc_box tc filter show dev "$1" egress 2>/dev/null | grep -q drop; }
 EV=
 start_events() {   # log file
-	ip netns exec lc_box perl "$SBIN/lancap-events" >"$1" 2>&1 & EV=$!; PIDS+=($EV)
+	ip netns exec lc_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$1" 2>&1 & EV=$!; PIDS+=($EV)
 	sleep 2
 }
-stop_events() { kill $EV 2>/dev/null || true; pkill -f "$SBIN/lancap-events" 2>/dev/null || true; sleep 1; }
+stop_events() { kill $EV 2>/dev/null || true; kill_ns_events; sleep 1; }
 pad() {   # name
 	ip netns exec lc_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 >"$T/$1.log" 2>&1 &
 	PIDS+=($!); eval "PID_$1=$!"
@@ -130,9 +138,24 @@ grep -q 'WALLPAD|10.99.0.2' "$T/A.log" && pass "panel got the wallpad address" |
 [ ! -s "$T/wp_leak.log" ] && pass "no reply to a poll port reached the wallpad" || { fail "replies leaked to the wallpad"; cat "$T/wp_leak.log"; }
 kill $PID_A 2>/dev/null || true
 
-echo "== 3. learned values, wrong config again: nothing leaves until a learned MAC proves the roles"
+echo "== 3a. the wallpad's port stored in the learned set (WP_IF): the roles are known at once after a restart"
+grep -q '^WP_IF=lan0$' "$T/learned.conf" && pass "learned set keeps the wallpad's port (WP_IF=lan0)" || { fail "no WP_IF in the learned set"; cat "$T/learned.conf"; }
 stop_events
 rm -f "$T/sides"
+ip netns exec lc_box sh "$SBIN/lancap-bridge" start >/dev/null
+start_events "$T/ev3a.log"
+sleep 2
+ctl status | grep -q 'wallpad lan0.*stored: wallpad on lan0' && pass "started swapped and confirmed from the stored port" || { fail "stored port not used"; ctl status | head -3; }
+pad S
+N0=$(polls)
+sleep 8
+[ "$(polls)" -gt "$N0" ] && pass "polls without waiting for frames" || fail "no polls with the stored port"
+kill $PID_S 2>/dev/null || true
+
+echo "== 3. learned values without the port, wrong config again: nothing leaves until a learned MAC proves the roles"
+stop_events
+rm -f "$T/sides"
+sed -i '/^WP_IF=/d' "$T/learned.conf"
 ip netns exec lc_box sh "$SBIN/lancap-bridge" start >/dev/null
 start_events "$T/ev3.log"
 pad B

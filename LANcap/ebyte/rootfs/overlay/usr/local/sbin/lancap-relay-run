@@ -8,9 +8,42 @@ if [ "${1:-}" = check ]; then [ "${WIRE_RELAY:-0}" = 1 ]; exit $?; fi
 # Broker links (BROKER_LINKS=1, default): the learned set says who the wallpad is; RELAY_STATE tells lancap-events.
 if [ "${BROKER_LINKS:-1}" = 1 ]; then
 	ports="${SPLICE_PORTS:-7001 1720}"
-	# The intercom relay (way A) works on the wallpad's own TCP connection: not together with a broker link on 1720.
-	[ "${INTERCOM_RELAY:-0}" = 1 ] && ports=$(echo " $ports " | sed "s/ ${INTERCOM_PORT:-1720} / /g")
+	# The intercom relay (INTERCOM_RELAY=1) takes a lobby call over through the broker link (user 2026-12-08: every
+	# relay job on the broker): the relay gets the call port and a control socket for lancap-events.
+	if [ "${INTERCOM_RELAY:-0}" = 1 ]; then
+		echo " $ports " | grep -q " ${INTERCOM_PORT:-1720} " || ports="$ports ${INTERCOM_PORT:-1720}"
+		export RELAY_CALL_PORT="${INTERCOM_PORT:-1720}" RELAY_CTL="${RELAY_CTL:-/run/lancap-relay.ctl}"
+	fi
 	export RELAY_LEARNED="${LEARN_FILE:-/var/lib/lancap/learned.conf}" RELAY_STATE="${RELAY_STATE:-/run/lancap-relay.state}"
 	export RELAY_SPLICE="$ports" RELAY_ELEV_PORT="${ELEV_PORT:-7020}" RELAY_ELEV_CACHE="${ELEV_CACHE_SEC:-12}"
+	export RELAY_RAS_PORT="${RAS_PORT:-1719}" RELAY_RAS_IVAL="${RAS_IVAL:-360}"
+	# the confirmed registration template (private: the wallpad's addresses): the relay writes it to tmpfs, lancap-events
+	# copies it to flash next to the learned set (the config partition is read-only but for its short rw windows)
+	export RELAY_RAS_SAVE="${RAS_RUN:-/run/lancap-ras.conf}" RELAY_RAS_LOAD="${RAS_SAVE:-$(dirname "$RELAY_LEARNED")/ras.conf}"
+	# The broker as the lobby call's endpoint (INTERCOM_RELAY.md §12, user 2026-12-09): with a confirmed call script
+	# (tests/call_script.py from a captured call; private, next to the learned set) it answers the station as the
+	# wallpad and calls the wallpad as the station; without one, or for a SETUP it does not know, the call is spliced.
+	# One script per station (call.conf, call-b2.conf, ...): the relay picks the one whose CALLER is the calling station.
+	export RELAY_CALL_PORT="${RELAY_CALL_PORT:-${INTERCOM_PORT:-1720}}"
+	export RELAY_CALL_EP="${CALL_ENDPOINT:-1}" RELAY_CALL_SCRIPT="${CALL_SCRIPT:-$(dirname "$RELAY_LEARNED")/call*.conf}"   # one per lobby station
+	export RELAY_CALL_MEDIA_PORT="${CALL_MEDIA_PORT:-40000}"
+	# a station without a script of its own (user 2026-12-10: answer any caller) is answered with this script made its
+	# own (relay/tpl.c); empty: the first confirmed script by name
+	export RELAY_CALL_TEMPLATE="${CALL_TEMPLATE:-}"
+	# The broker as the wallpad toward the apartment network (WALLPAD_PROXY.md §6): it answers ARP for the wallpad's
+	# address and accepts the car-arrival link (7001) at once, whatever the wallpad does.
+	export RELAY_ARP="${WALLPAD_ARP:-1}" RELAY_ACCEPT="${ACCEPT_PORTS-7001}"
+	# replies to lancap-events' poll ports never go to the wallpad (lancap-bridge's tc filter, done earlier by the relay)
+	export RELAY_POLL_BASE="${POLL_PORT_BASE:-40000}"
+	# The wallpad's port until its first frame shows it (a quiet wallpad sends nothing for up to 6 minutes): LAN_IF, or
+	# the other one when lancap-events found the cables the other way round (the same rule as lancap-bridge).
+	wp_if="$LAN_IF"
+	sides="${LANCAP_SIDES:-/run/lancap-sides}"
+	if [ "${SIDES:-auto}" != fixed ] && [ -r "$sides" ]; then
+		sw=$(sed -n 's/^WAN_IF=\([A-Za-z0-9_.:-]*\)$/\1/p' "$sides")
+		sl=$(sed -n 's/^LAN_IF=\([A-Za-z0-9_.:-]*\)$/\1/p' "$sides")
+		[ "$sw $sl" = "$LAN_IF $WAN_IF" ] && wp_if=$sl
+	fi
+	export RELAY_WP_IF="$wp_if"
 fi
 exec "${LANCAP_RELAY_BIN:-/usr/local/sbin/lancap-relay}" "$WAN_IF" "$LAN_IF"

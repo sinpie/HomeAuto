@@ -10,7 +10,10 @@ Environment=LANG=C
 ExecStart=/usr/local/sbin/lancap-events
 Restart=always
 RestartSec=5
-CPUAffinity=0
+# CPU0 (Wi-Fi, captures) and CPU2 (the wallpad port's interrupts, few), never CPU1 (the apartment port's interrupts):
+# while a call's video goes to the pads its sealing (one HMAC-SHA256 per 32 bytes and viewer, about 20 us each on this
+# board, measured 2026-12-09) can use a second core.
+CPUAffinity=0 2
 Nice=5
 
 [Install]

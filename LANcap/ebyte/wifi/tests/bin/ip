@@ -1,0 +1,11 @@
+#!/bin/sh
+# ip for test_sm: "ip -4 -o addr show dev IF" shows the fake status's ip_address (or $FAKE_WPA/addr); others logged.
+echo "ip $*" >> "$FAKE_WPA/tools.log"
+if [ "$1" = -4 ]; then
+	a=$(sed -n 's/^ip_address=//p' "$FAKE_WPA/status" 2>/dev/null)
+	[ -e "$FAKE_WPA/addr" ] && a=$(cat "$FAKE_WPA/addr")
+	[ -n "$a" ] && echo "3: $6    inet $a/24 brd 0.0.0.0 scope global $6"
+elif [ "$2" = del ]; then
+	rm -f "$FAKE_WPA/addr"
+fi
+exit 0

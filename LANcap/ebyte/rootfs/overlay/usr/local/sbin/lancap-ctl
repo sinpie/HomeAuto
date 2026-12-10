@@ -1,11 +1,16 @@
 #!/bin/sh
 # (shell first: perl would warn about a locale an SSH client passes in, before any Perl code runs)
+# the C version takes over when installed (way back: /run/lancap-use-perl or /var/lib/lancap/use-perl)
+[ -x /usr/local/sbin/lancap-ctl-c ] && [ ! -e /run/lancap-use-perl ] && [ ! -e /var/lib/lancap/use-perl ] && exec /usr/local/sbin/lancap-ctl-c "$@"
 LC_ALL=C exec perl -x "$0" "$@"
 #!perl
 # lancap-ctl: ask the running lancap-events about its state (root only; reads nothing from the network).
 #   lancap-ctl            status: panels, poll mode and counters, call state, every topic with its age
 #   lancap-ctl get TOPIC  one topic as the panels get it: ST|topic|value|s since change|s since confirmed
 #   lancap-ctl watch [N]  status every N s (default 2) until Ctrl-C
+#   lancap-ctl wifi       the Wi-Fi setup network (lancap-wifi): mode sta|setup|try, last try
+#   lancap-ctl wifi setup S   open the setup network "lancap-wifi-setup" now for S s (30-900), then the home network
+#   lancap-ctl wifi sta   back to the home network now
 # Topics: elev, call, wallpad, link. Talks to the unix socket /run/lancap-events.sock (CTL_SOCKET in lancap.conf).
 use strict;
 use warnings;
@@ -31,8 +36,24 @@ if ($cmd eq 'get') {
 	my $n = shift // 2;
 	$n = 2 unless $n =~ /^\d+$/ && $n >= 1;
 	while (1) { print "\e[H\e[2J", scalar(localtime), "\n", ask('status'); sleep $n }
+} elsif ($cmd eq 'wifi') {
+	my $sub = shift // '';
+	if ($sub eq '') {
+		my $st = ($ENV{LANCAP_WIFI_RUN} || '/run') . '/lancap-wifi.state';
+		open(my $f, '<', $st) or die "lancap-ctl: $st missing: is lancap-wifi running (systemctl status lancap-wifi)?\n";
+		while (<$f>) {
+			chomp;
+			if (/^SSID=([0-9a-f]*)$/) { print 'SSID=', pack('H*', $1), "\n" }
+			elsif (/^AT=(\d+)$/) { print 'AT=', scalar(localtime $1), "\n" }
+			else { print "$_\n" }
+		}
+	} elsif ($sub eq 'setup' && ($ARGV[0] // '') =~ /^\d{1,4}$/ || $sub eq 'sta') {
+		exec('/usr/local/sbin/lancap-wifi', $sub, @ARGV) or die "lancap-ctl: lancap-wifi: $!\n";
+	} else {
+		die "usage: lancap-ctl wifi [setup SECONDS | sta]\n";
+	}
 } elsif ($cmd eq 'status') {
 	print ask('status');
 } else {
-	die "usage: lancap-ctl [status | get TOPIC | watch [seconds]]\n";
+	die "usage: lancap-ctl [status | get TOPIC | watch [seconds] | wifi [setup SECONDS | sta]]\n";
 }

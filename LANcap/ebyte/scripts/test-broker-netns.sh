@@ -86,7 +86,7 @@ pad() {   # name, address, extra args...
 	ip netns exec lc_box python3 "$HERE/tests/fake_pad.py" --connect 127.0.0.1 --bind "$a" "$@" >"$T/$n.log" 2>&1 &
 	PIDS+=($!); eval "PID_$n=$!"
 }
-ctl() { ip netns exec lc_box perl "$SBIN/lancap-ctl" "$@"; }
+ctl() { ip netns exec lc_box ${CTL_CMD:-perl $SBIN/lancap-ctl} "$@"; }
 
 echo "== start: bridge, server, events; the wallpad asks once"
 ip netns exec lc_box sh "$SBIN/lancap-bridge" start
@@ -103,7 +103,7 @@ fi
 [ -e /run/lancap-poll-filter ] || { fail "no reply filter"; exit 1; }
 ip netns exec lc_srv python3 "$T/server.py" >"$T/server.log" 2>&1 & PIDS+=($!)
 sleep 1
-ip netns exec lc_box perl "$SBIN/lancap-events" >"$T/events.log" 2>&1 & EV=$!; PIDS+=($EV)
+ip netns exec lc_box ${EVENTS_CMD:-perl $SBIN/lancap-events} >"$T/events.log" 2>&1 & EV=$!; PIDS+=($EV)
 sleep 2
 ip netns exec lc_wp python3 "$T/wallpad.py"
 sleep 6

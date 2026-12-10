@@ -170,6 +170,10 @@
 #            nothing is proven, and never replaces an address already shown. Addresses the wallpad asks for (ARP
 #            who-has), the elevator server and frames from the learned next-hop MAC are never taken.
 # Payloads this script does not understand are logged (journal is in RAM only) for later analysis.
+# The C version (events/ or wifi/ in the source tree, built into lancap-events-c) takes over when it is installed. This Perl
+# file stays as the reference and the way back: touch /run/lancap-use-perl (until reboot) or
+# /var/lib/lancap/use-perl (kept), then restart the service.
+BEGIN { exec '/usr/local/sbin/lancap-events-c', @ARGV if -x '/usr/local/sbin/lancap-events-c' && !-e '/run/lancap-use-perl' && !-e '/var/lib/lancap/use-perl' }
 use strict;
 use warnings;
 use IO::Socket::INET;
@@ -212,6 +216,16 @@ if ($sides_auto && open(my $fh, '<', $sides_file)) {
 	if (join(' ', sort @f) eq join(' ', sort ($cfg_wan, $cfg_lan))) { @cfg{qw(WAN_IF LAN_IF)} = @f }   # same two ports only
 	else { %sides_rec = () }
 }
+# The wallpad's port as found once and kept in the learned set (user 2026-12-08: "once eth0/eth1 are known, keep that
+# direction"): used from the start when the RAM file has nothing newer, so the roles are known without waiting for frames
+# (a quiet wallpad sends nothing for minutes; a missing wallpad sends nothing at all). Frames still correct it.
+my ($sides_stored, $stored_swap);
+if ($sides_auto && !%sides_rec && open(my $lf, '<', $cfg{LEARN_FILE} // '/var/lib/lancap/learned.conf')) {
+	while (<$lf>) { $sides_stored = $1 if /^WP_IF=([\w.:-]+)\s*$/ }
+	if (defined $sides_stored && $sides_stored eq $cfg_wan) { @cfg{qw(WAN_IF LAN_IF)} = ($cfg_lan, $cfg_wan); $stored_swap = 1 }
+	elsif (!defined $sides_stored || $sides_stored ne $cfg_lan) { $sides_stored = undef }
+	close($lf);   # file-scope lexicals are not freed: an open handle on the replaced file keeps the partition from going ro
+}
 die "lancap-events: PANEL_KEY (64 hex chars) must be set in /etc/lancap/panel.conf\n"
 	unless ($cfg{PANEL_KEY} // '') =~ /^[0-9a-fA-F]{64}$/;
 my $key = pack('H*', $cfg{PANEL_KEY});
@@ -232,7 +246,7 @@ sub now { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) }   # fract
 # With the relay on, every segment of the call signalling is read (the relay must know both sides' sequence numbers).
 my $filter = "(tcp port $port and (tcp[tcpflags] & tcp-push != 0))"
 	. ($relay_on ? " or (tcp port $h323_port)" : " or (tcp port $h323_port and (tcp[tcpflags] & (tcp-push|tcp-fin|tcp-rst) != 0))")
-	. " or (tcp dst port $car_port and (tcp[tcpflags] & tcp-push != 0))";
+	;   # car alerts: read where they ARRIVE (apartment port, below)
 # --immediate-mode: without it libpcap hands frames over in blocks, up to 1 s late. The relay decides a takeover from the
 # latest signalling bytes (a wallpad message not read yet would be overwritten on the caller's TCP), so they must be prompt.
 my $tpid = open(my $cap, '-|', 'tcpdump', '--immediate-mode', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{LAN_IF}, $filter)
@@ -241,8 +255,15 @@ logmsg("watching $cfg{LAN_IF} ($filter); pad link: tcp $cfg{PANEL_PORT}, beacon 
 # Port roles and the wallpad address: what ARRIVES on each port (-Q in), with Ethernet addresses (-e).
 my %side_cap;   # fileno => { if, h, buf }
 my @kids = ($tpid);   # capture processes, stopped before this program starts itself again
-for my $if ($cfg{WAN_IF}, $cfg{LAN_IF}) {
-	my $pid = open(my $h, '-|', 'tcpdump', '-l', '-n', '-e', '-Q', 'in', '-B', '128', '-i', $if, 'arp or ip')
+# Not every frame (2026-12-09: a call's voice and video as text lines cost CPU and the kernel dropped frames): ARP,
+# ICMP, the start and end of TCP connections and registration (1719) show both MACs and the wallpad's address often
+# enough (the gateway asks ARP every few seconds); media and TCP data are left out.
+my $side_filter = $cfg{SIDE_FILTER} // 'arp or icmp or (tcp and tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0) or (udp and port '
+	. ($cfg{RAS_PORT} || 1719) . ')';
+# The apartment port's arrivals are read by the one apartment capture below (2026-12-09: 3 tcpdumps on that port were
+# merged into one, about 1.2 MB each); the wallpad port keeps its own (its other capture needs both directions).
+for my $if ($cfg{LAN_IF}) {
+	my $pid = open(my $h, '-|', 'tcpdump', '-l', '-n', '-e', '-Q', 'in', '-B', '128', '-i', $if, $side_filter)
 		or die "lancap-events: tcpdump (arrivals on $if): $!\n";
 	push @kids, $pid;
 	$side_cap{fileno $h} = { if => $if, h => $h, buf => '' };
@@ -269,10 +290,12 @@ my ($vls, $v_ka) = (undef, NEVER);   # video listening socket, last keepalive
 # send) | relay (a panel has the call) | closing (ending, filters still on). Per signalling connection, both directions:
 my %h323_tcp;      # caller end "ip:port" => { c => {..}, w => {..} (see relay_track), setup, wconn (Q.931 messages) }
 my $rl;            # the relay state of the call now
+my ($lk_ctl, $lk_t, $lk_sock, $lk_id) = ('', NEVER, undef, 0);   # calls on the broker link (call_links)
+my %lk_ep;   # calls the broker is the endpoint of (relay event EP): "caller ip:port" => when (INTERCOM_RELAY.md §12)
 my %itpl;          # learned message templates (INTERCOM_FILE): KIND => { tpl, ref, conf }
 my $itpl_file = $cfg{INTERCOM_FILE} // '/var/lib/lancap/intercom.conf';
 my ($wcap, $wcap_pid, $wcap_buf, $wcap_fmt) = (undef, 0, '', undef);   # the wallpad's RTP to the caller (relay only)
-my ($icap, $icap_s);   # relay only: what ARRIVES on the apartment port for the signalling port (the caller's side)
+my ($icap, $icap_s);   # what ARRIVES on the apartment port: car alerts; with the relay on also the call signalling (the caller's side)
 my $wps;               # the wallpad port capture's frame parser (make_stream, set below)
 sub relay_busy { $rl && $rl->{state} ne 'watch' }   # the relay holds a call: no slow shell commands in the loop meanwhile
 sub kid_stop {   # stop a capture child and close its pipe without hanging (close waits for the child to exit)
@@ -302,7 +325,7 @@ $SIG{__DIE__} = sub { return if $^S; print STDERR $_[0]; quit(1) };   # not insi
 # ---- counters (lancap-ctl status) ----
 my %stat = map { $_ => 0 } qw(auth_ok auth_fail dropped replaced polls poll_failed calls_sent calls_ok calls_joined
 	calls_denied gets subs sets set_bad door_calls cars v_frames v_bad v_dropped relay_frames relay_answers relay_opens
-	rtp_out rtp_in);
+	rtp_out rtp_in wifi_ok wifi_bad);
 
 # ---- state store ----
 my %store;   # topic => { v => value or undef, chg => when it last changed, chk => when it was last confirmed }
@@ -374,6 +397,7 @@ sub conn_flush {   # false: the connection was dropped
 		}
 		substr($c->{out}, 0, $n) = '';
 	}
+	undef $c->{out}; $c->{out} = '';   # empty: give its buffer back (a peak stays allocated otherwise)
 	return 1;
 }
 sub seal {   # plaintext line -> framed, encrypted, authenticated line for one connection
@@ -469,6 +493,77 @@ sub panel_accept {   # new TCP connections: not trusted until AUTH checks out ($
 	}
 }
 sub pend_expire { $_->{deadline} < time and pend_fail($_, 'no AUTH within 5 s') for values %pend }
+# ---- Wi-Fi setup network (WIFI_SETUP.md, lancap-wifi) ----
+# A pad hands over a home Wi-Fi profile in pieces (lines are at most 63 bytes): WIFI|BEGIN, WIFI|SSID|<hex> ..,
+# WIFI|PSK|<hex> .., WIFI|APPLY|<ssid bytes>|<psk bytes>. Answer WIFI|OK (saved, switching now) or WIFI|ERR|<why>.
+# Accepted on the setup network and on the home network alike (only from an authenticated pad). The profile is
+# kept on the config partition (WIFI_FILE, 0600) and handed to lancap-wifi through /run; never logged.
+# Every pad gets WIFI|MODE|sta|<ssid hex> or WIFI|MODE|setup|<last ssid hex> (first 23 bytes), and in setup mode
+# after a failed try WIFI|LAST|fail|<wrong_key|not_found|no_dhcp|timeout>: after connecting and when it changes.
+my $wifi_run = $cfg{WIFI_RUN} // '/run';
+my $wifi_file = $cfg{WIFI_FILE} // '/var/lib/lancap/wifi.conf';
+my ($wmode_line, $wmode_at, $wapply_at) = ('', 0, 0);
+sub wifi_mode_lines {
+	open(my $f, '<', "$wifi_run/lancap-wifi.state") or return ();
+	my %s;
+	while (<$f>) { $s{$1} = $2 if /^([A-Z]+)=(\S*)/ }
+	close($f);
+	my $m = $s{MODE} // '';
+	return () unless $m eq 'sta' || $m eq 'setup';
+	my $ssid = ($s{SSID} // '') =~ /^((?:[0-9a-f]{2}){0,23})/ ? $1 : '';
+	my @l = ("WIFI|MODE|$m|$ssid");
+	push @l, "WIFI|LAST|fail|$1" if $m eq 'setup' && ($s{LAST} // '') =~ /^fail:([a-z_]{1,16})$/;
+	return @l;
+}
+sub wifi_mode_tick {
+	return if time - $wmode_at < 2;
+	$wmode_at = time;
+	my @l = wifi_mode_lines();
+	my $j = join("\n", @l);
+	return if $j eq $wmode_line;
+	my $first = $wmode_line eq '';
+	$wmode_line = $j;
+	$bcast = undef;   # the address follows the mode (10.77.0.1 on the setup network): the beacon reads it again now
+	return unless @l;
+	logmsg('wifi: ' . ($l[0] =~ /^WIFI\|MODE\|(\w+)/ ? $1 : '?') . (@l > 1 ? " (last try: " . (split /\|/, $l[1])[3] . ')' : ''));
+	return if $first && !%conns;
+	for my $c (values %conns) { send_to($c, $_) for @l }
+}
+sub wifi_line {
+	my ($c, $pt) = @_;
+	if ($pt eq 'WIFI|BEGIN') { $c->{wf} = { at => time, s => '', p => '' }; return }
+	my $w = $c->{wf};
+	if ($w && time - $w->{at} > 30) { delete $c->{wf}; $w = undef }   # a profile older than 30 s is thrown away
+	if ($pt =~ /^WIFI\|(SSID|PSK)\|((?:[0-9a-fA-F]{2}){1,24})$/) {
+		return unless $w;   # no BEGIN: dropped (APPLY answers)
+		my $k = $1 eq 'SSID' ? 's' : 'p';
+		$w->{$k} .= lc $2;
+		delete $c->{wf} if length($w->{$k}) > 128;   # longer than any valid value: the whole profile goes
+		return;
+	}
+	unless ($pt =~ /^WIFI\|APPLY\|(\d{1,3})\|(\d{1,3})$/) { logmsg("unknown WIFI line from $c->{peer} (ignored)"); return }
+	my ($sn, $pn) = ($1, $2);
+	delete $c->{wf};
+	my $err = !$w ? 'nobegin' : length($w->{s}) != 2 * $sn || length($w->{p}) != 2 * $pn ? 'length' : undef;
+	unless ($err) {
+		my ($ssid, $psk) = (pack('H*', $w->{s}), pack('H*', $w->{p}));
+		$err = 'ssid' unless $sn >= 1 && $sn <= 32;
+		$err //= 'psk' unless $psk =~ /^[\x20-\x7e]{8,63}$/ || $psk =~ /^[0-9a-fA-F]{64}$/;   # no open networks
+		$err //= 'nowifi' unless -e "$wifi_run/lancap-wifi.state";   # lancap-wifi is not running
+		$err //= 'busy' if time - $wapply_at < 10;
+	}
+	if ($err) { $stat{wifi_bad}++; logmsg("wifi: profile from $c->{peer} refused ($err)"); return send_to($c, "WIFI|ERR|$err") }
+	$stat{wifi_ok}++;
+	$wapply_at = time;
+	my $body = "SSID=$w->{s}\nPSK=$w->{p}\n";
+	logmsg("wifi: profile from $c->{peer} ($sn-byte name): saved, switching to it");
+	send_to($c, 'WIFI|OK');   # before the switch: the link drops when wlan0 changes networks
+	my $old = umask(077);
+	if (open(my $f, '>', "$wifi_run/lancap-wifi.new")) { print $f $body; close($f) }
+	if (open(my $f, '>>', "$wifi_run/lancap-wifi.cmd")) { print $f "apply\n"; close($f) }
+	umask($old);
+	save_file($wifi_file, $body, 'Wi-Fi profile');
+}
 sub conn_new {   # AUTH checked out: the pending connection becomes a panel
 	my ($p, $np) = @_;
 	delete $pend{$p->{fd}};
@@ -502,6 +597,7 @@ sub conn_new {   # AUTH checked out: the pending connection becomes a panel
 	send_to($c, 'PING');
 	send_to($c, "WALLPAD|$wallpad") if defined $wallpad;
 	send_to($c, "WIFI|$store{wifi}{v}") if $store{wifi} && defined $store{wifi}{v};
+	send_to($c, $_) for wifi_mode_lines();   # sta / setup (and the last failed try) from lancap-wifi
 	send_to($c, 'RES|ANSWER|OK') if delete $c->{has_call};   # it came back during its call: the call is still its own
 	conn_lines($c) if length $c->{rx};   # anything the pad sent right after AUTH
 }
@@ -510,9 +606,9 @@ sub conn_new {   # AUTH checked out: the pending connection becomes a panel
 # board). Sent after each connect and when it moved 3 dB or more from the value last sent: v1 "WIFI|<dBm>", v2 ST|wifi.
 my $wifi_next = 0;
 sub wifi_tick {
-	return if time < $wifi_next || relay_busy();   # "iw" holds the loop for a moment: not while the relay carries a call
+	return if time < $wifi_next || relay_busy() || $door;   # "iw" holds the loop for a moment: not during a call
 	$wifi_next = time + 30;
-	my $o = `iw dev $cfg{WLAN_IF} link 2>/dev/null`;
+	my $o = `timeout 2 iw dev $cfg{WLAN_IF} link 2>/dev/null`;   # a hung driver must not hold the loop
 	return unless $o =~ /\bsignal:\s*(-\d+)\s*dBm/ && $1 >= -100 && $1 <= -1;   # not connected: the stored value goes stale
 	my $d = $1 + 0;
 	my $old = $store{wifi} ? $store{wifi}{v} : undef;
@@ -541,13 +637,15 @@ sub beacon {
 	if (!$bcast || (time - $bcast->[2] >= 30 && !relay_busy())) {   # read again every 30 s, not for every beacon
 		my $ai = `ip -4 -o addr show dev $cfg{WLAN_IF} 2>/dev/null`;
 		# e.g. "5: wlan0    inet 192.168.1.20/24 metric 1024 brd 192.168.1.255 scope global ..." (metric comes before brd)
+		my $old = $bcast;
 		$bcast = ($ai =~ /inet (\d+\.\d+\.\d+\.\d+)\/\d+ .*?brd (\d+\.\d+\.\d+\.\d+)/) ? [$1, $2, time] : undef;
 		return unless $bcast;
+		# the same addresses: keep the socket (one socket for all beacons, not a new one every 3-5 s)
+		$bcast->[3] = $old->[3] if $old && $old->[3] && $old->[0] eq $bcast->[0] && $old->[1] eq $bcast->[1];
 	}
-	my $u = IO::Socket::INET->new(Proto => 'udp', LocalAddr => $bcast->[0], PeerAddr => $bcast->[1], PeerPort => $cfg{BEACON_PORT}, Broadcast => 1)
+	$bcast->[3] //= IO::Socket::INET->new(Proto => 'udp', LocalAddr => $bcast->[0], PeerAddr => $bcast->[1], PeerPort => $cfg{BEACON_PORT}, Broadcast => 1)
 		or do { $bcast = undef; return };   # the address went away: read it again next time
-	syswrite($u, "LANCAP|1|$cfg{PANEL_PORT}\n");
-	close($u);
+	defined syswrite($bcast->[3], "LANCAP|1|$cfg{PANEL_PORT}\n") or $bcast = undef;   # e.g. the address went away
 }
 # ---- elevator decoding ----
 # A call is "waiting" from the moment it was accepted by the server (or seen on the wire from the wallpad) until the
@@ -647,6 +745,19 @@ sub req_retry {   # after the arrival captures were read: decide the waiting req
 		}
 	}
 }
+if (defined $sides_stored) { ($sides_ok, $sides_how, $sides_at) = (1, "stored: wallpad on $sides_stored", time) }
+if ($stored_swap) {   # the stored port is the other way round from lancap.conf: tell lancap-bridge (and the relay), move the filter
+	my $tmp = "$sides_file.tmp";
+	if (open(my $f, '>', $tmp)) {
+		print $f "WAN_IF=$cfg{WAN_IF}\nLAN_IF=$cfg{LAN_IF}\nSWAPS=0\nAT=" . time . "\n";
+		close($f);
+		rename($tmp, $sides_file);
+	}
+	(my $dir = $0) =~ s{/[^/]*$}{};
+	$dir = '.' if $dir eq $0;
+	system('sh', "$dir/lancap-bridge", 'filter') == 0 or logmsg('ports: lancap-bridge filter failed (the poll stays off until the filter is seen)');
+	logmsg("ports: stored wallpad port $cfg{LAN_IF} (the other way round from lancap.conf): sides file written, reply filter moved");
+}
 # Started again by a swap moments ago: the roles were just proven by the frames that caused it.
 if ($sides_auto && %sides_rec && ($sides_rec{AT} // '') =~ /^-?\d+$/ && time - $sides_rec{AT} < 15) {
 	($sides_ok, $sides_how, $sides_at) = (1, 'found just before this start', $sides_rec{AT} + 0);
@@ -681,8 +792,10 @@ sub side_vote {   # $role ('wallpad' or 'apartment') was seen on port $if
 	return if time - $carrier_at < 3;   # may be a frame captured before the link change (old cable layout)
 	my $wall = $role eq 'wallpad' ? $if : other_if($if);
 	if ($wall eq $cfg{LAN_IF}) {
-		logmsg("ports confirmed: apartment $cfg{WAN_IF}, wallpad $cfg{LAN_IF} ($how)") unless $sides_ok;
+		logmsg("ports confirmed: apartment $cfg{WAN_IF}, wallpad $cfg{LAN_IF} ($how)") unless $sides_ok && ($sides_how // '') !~ /^stored/;
 		($sides_ok, $sides_how, $sides_at, $sides_warned, $fixed_warned) = (1, $how, time, 0, 0);
+		# keep the direction in the learned set (flash) once the wallpad's address is known there too
+		if (defined $status_req && ($sides_stored // '') ne $cfg{LAN_IF}) { $sides_stored = $cfg{LAN_IF}; save_learned() }
 		return;
 	}
 	$sides_ok = 0;
@@ -799,8 +912,14 @@ sub save_file {   # whole file, atomically (tmp + rename), 0600; through a short
 		(my $dir = $path) =~ s{/[^/]*$}{};
 		-d $dir or mkdir($dir, 0700) or return 0;
 		my $tmp = "$path.tmp";
-		open(my $f, '>', $tmp) or return 0;
+		my $old = umask(077);   # 0600 from the start (the Wi-Fi profile, addresses): never readable for a moment
+		my $f;
+		my $opened = open($f, '>', $tmp);
+		umask($old);
+		return 0 unless $opened;
 		print $f $body;
+		$f->flush;
+		$f->sync;   # on the disk before the rename: a power cut leaves the old file or the new one, never an empty one
 		close($f) or return 0;
 		chmod 0600, $tmp;
 		return rename($tmp, $path) ? 1 : 0;
@@ -816,9 +935,29 @@ sub save_file {   # whole file, atomically (tmp + rename), 0600; through a short
 	system('mount', '-o', 'remount,ro', $mnt) == 0 or logmsg("WARNING: remount ro of $mnt failed, it may stay writable");
 	logmsg($ok ? "$what saved to $path" : "could not save the $what to $path");
 }
+# The relay's registration template (WALLPAD_PROXY.md §4.8): the relay writes it to tmpfs when it changes (rare); a
+# changed one is copied here to flash so the broker registers without the wallpad after a reboot. Private (addresses).
+my ($ras_run, $ras_flash) = ($cfg{RAS_RUN} // '/run/lancap-ras.conf', $cfg{RAS_SAVE} // ($learn_file =~ s{[^/]*$}{ras.conf}r));
+my ($ras_mtime, $ras_at) = (0, 0);
+sub ras_tick {
+	return if time - $ras_at < 30;
+	$ras_at = time;
+	my $m = (stat $ras_run)[9] or return;
+	return if $m == $ras_mtime;
+	$ras_mtime = $m;
+	my $body = do { local $/; open(my $f, '<', $ras_run) or return; <$f> };
+	return unless defined $body && $body =~ /^RRQ=[0-9a-f]+$/m && $body =~ /^RCF=[0-9a-f]+$/m;
+	my $old = do { local $/; my $f; open($f, '<', $ras_flash) ? <$f> : undef };
+	# the relay writes on every confirmation (number, IP id and checksums change); the template's signature (SIG,
+	# addresses + payload without the number) only when the wallpad's registration itself changes
+	my ($sa) = $body =~ /^SIG=([0-9a-f]+)$/m;
+	my ($sb) = ($old // '') =~ /^SIG=([0-9a-f]+)$/m;
+	save_file($ras_flash, $body, 'registration template') unless defined $sa && defined $sb && $sa eq $sb;
+}
 sub save_learned {
+	$sides_stored = $cfg{LAN_IF} if sides_ready();
 	save_file($learn_file, sprintf("WP_IP=%s\nWP_MAC=%s\nSRV_IP=%s\nHOP_MAC=%s\nREQ=%s\n", $wp_ip, $wp_mac, $srv_ip, $hop_mac,
-		unpack('H*', $status_req)), 'learned values');
+		unpack('H*', $status_req)) . (defined $sides_stored ? "WP_IF=$sides_stored\n" : ''), 'learned values');
 }
 
 # ---- shared settings (SET, see the top comment) ----
@@ -962,7 +1101,7 @@ sub parse_ip {   # IPv4/TCP packet bytes -> hash, or undef
 		sp => $sp, dp => $dp, seq => $sq, ack => $ak, fl => $fl, win => $win, o => substr($pk, $ihl + 20, $doff - 20),
 		ttl => ord(substr($pk, 8, 1)), id => unpack('n', substr($pk, 4, 2)), p => substr($pk, $ihl + $doff, $tot - $ihl - $doff) };
 }
-sub make_stream { { buf => '', hdr => undef, hex => '', done => 0, at => 0, cb => $_[0] } }
+sub make_stream { { buf => '', hdr => undef, hex => '', done => 0, at => 0, cb => $_[0], hcb => $_[1] } }
 sub stream_flush {
 	my ($s) = @_;
 	return unless defined $s->{hdr} && length $s->{hex};
@@ -993,12 +1132,21 @@ sub stream_feed {   # tcpdump: header line, then "\t0xNNNN:  4500 0041 ..." line
 		} else {
 			stream_flush($s);
 			($s->{hdr}, $s->{hex}, $s->{done}) = ($l, '', 0);
+			$s->{hcb}->($l) if $s->{hcb};
 		}
 	}
 }
+# An IPv4 frame is handed on by its length; one still short after 50 ms quiet is waited for (2026-12-09 review: with every
+# capture on one core tcpdump can pause mid-frame, and a cut 1720 segment misled the call's byte count), up to 1 s.
+my $n_short = 0;
 sub stream_idle {
 	my ($s) = @_;
 	return unless $s && stream_pending($s) && $s->{buf} eq '' && now() - $s->{at} >= 0.05;
+	my $hx = $s->{hex};
+	if (length $hx && (length($hx) < 28 || substr($hx, 24, 4) eq '0800')) {
+		return if now() - $s->{at} < 1;
+		logmsg('capture: a frame stayed short for 1 s: handed on as it is' . (++$n_short > 1 ? " ($n_short so far)" : ''));
+	}
 	stream_flush($s);
 	$s->{hdr} = undef;   # a header without bytes: nothing to hand on
 }
@@ -1016,15 +1164,15 @@ sub on_wallpad_pkt {   # wallpad port capture: frames with an Ethernet header
 	($cur_dmac, $cur_smac) = (mac_str(substr($pk, 0, 6)), mac_str(substr($pk, 6, 6)));
 	@$t{qw(dmac smac)} = ($cur_dmac, $cur_smac);
 	return h323_seg($t, 'lan') if $t->{sp} == $h323_port || $t->{dp} == $h323_port;
-	return car_seg($t) if $t->{dp} == $car_port;
 	if (length $t->{p}) { $lan_reply = 1; payload($t->{sa}, $t->{sp}, $t->{da}, $t->{dp}, $t->{p}); $lan_reply = 0 }
 }
-sub on_apt_h323_pkt {   # relay only: a signalling frame that ARRIVED on the apartment port (the caller's side)
+sub on_apt_h323_pkt {   # a frame that ARRIVED on the apartment port: a car alert, or (relay on) the caller's signalling
 	my ($pk) = @_;
 	return if length($pk) < 54 || substr($pk, 12, 2) ne "\x08\x00";
 	my $t = parse_ip(substr($pk, 14)) or return;
 	@$t{qw(dmac smac)} = (mac_str(substr($pk, 0, 6)), mac_str(substr($pk, 6, 6)));
-	h323_seg($t, 'apt') if $t->{dp} == $h323_port;
+	return car_seg($t) if $t->{dp} == $car_port;
+	h323_seg($t, 'apt') if $relay_on && $t->{dp} == $h323_port;
 }
 
 # ---- intercom: lobby door calls (receive only, seen 2026-12-07; see "Intercom" in the header) ----
@@ -1070,7 +1218,8 @@ sub h323_seg {   # one TCP segment of a call's signalling connection (caller -> 
 	}
 	if ($t->{fl} & 0x05) {   # FIN or RST: the signalling connection is over
 		delete $h_flow{$key};
-		door_end($ck, ($t->{fl} & 0x04) ? 'connection reset' : 'connection closed');
+		# the broker is the endpoint: the wallpad's leg ending is not the call's end (the relay's END says that)
+		door_end($ck, ($t->{fl} & 0x04) ? 'connection reset' : 'connection closed') unless !$to_wp && $lk_ep{$ck};
 	}
 }
 sub q931 {   # one Q.931 message (H.225.0): protocol 08, call reference, message type, information elements
@@ -1102,7 +1251,7 @@ sub q931 {   # one Q.931 message (H.225.0): protocol 08, call reference, message
 	elsif ($type == 0x5a) {   # RELEASE COMPLETE
 		tpl_learn($to_wp ? 'RELC' : 'RELW', $m, $ck) unless $ours;
 		$rl->{c_released} = 1 if $ours && $to_wp;
-		door_end($ck, 'released by the ' . ($to_wp ? 'caller' : 'wallpad'));
+		door_end($ck, 'released by the ' . ($to_wp ? 'caller' : 'wallpad')) unless !$to_wp && $lk_ep{$ck};
 	}
 	elsif ($ours && $to_wp && $type != 0x07) {   # the caller says something the relay does not answer yet: kept for the analysis
 		logmsg(sprintf('relay: Q.931 type %02x from the caller not handled: %s', $type, unpack('H*', substr($m, 0, 200))));
@@ -1137,7 +1286,8 @@ sub door_state {   # answered or door opened (by the wallpad, or by a panel thro
 	my ($ck, $state, $by, $except) = @_;
 	return unless $door && $door->{ck} eq $ck && ($door->{state} ne $state || $door->{by} ne $by);
 	# The wallpad answered while a panel's answer was being prepared (nothing sent yet): the wallpad wins.
-	relay_cancel('LOST|wallpad', 'the wallpad answered first') if $by eq 'wallpad' && $rl && $rl->{ck} eq $ck && $rl->{state} eq 'taking';
+	# (on the broker link once the takeover was asked for, the relay's answer decides)
+	relay_cancel('LOST|wallpad', 'the wallpad answered first') if $by eq 'wallpad' && $rl && $rl->{ck} eq $ck && $rl->{state} eq 'taking' && !$rl->{take_sent};
 	@$door{qw(state by)} = ($state, $by);
 	logmsg("door: $state by the $by (station $door->{station})");
 	store_set('door', "$state,$door->{station},$by");
@@ -1330,6 +1480,7 @@ sub vflush {
 		}
 		substr($v->{out}, 0, $n) = '';
 	}
+	undef $v->{out}; $v->{out} = '';   # empty: give its buffer back (a call's pictures could leave 256 KB+ per viewer)
 	return 1;
 }
 sub vseal {   # record: length(4) seq(4) ciphertext tag(16); length counts seq + ciphertext + tag
@@ -1695,7 +1846,12 @@ sub tpl_load {
 	}
 	logmsg('relay: templates loaded: ' . join(', ', map { "$_ (confirmed $itpl{$_}{conf}x)" } sort keys %itpl)) if %itpl;
 }
-sub tpl_save {   # a call's messages (the caller's SETUP holds the building number): root only, never committed
+# Saved after the call (2026-12-09 review: the rw window and sync of the partition held the loop for a moment while the
+# call's video and panel lines were going).
+my $tpl_dirty = 0;
+sub tpl_save { $tpl_dirty = 1 }
+sub tpl_save_due { return unless $tpl_dirty && !$door && !relay_busy(); $tpl_dirty = 0; tpl_write() }
+sub tpl_write {   # a call's messages (the caller's SETUP holds the building number): root only, never committed
 	save_file($itpl_file, join('', map { my $t = $itpl{$_}; sprintf("TPL_%s=%s\nREF_%s=%s\nCONF_%s=%d\n", $_, unpack('H*', $t->{tpl}), $_,
 		unpack('H*', $t->{ref}), $_, $t->{conf} > 9 ? 9 : $t->{conf}) } sort keys %itpl), 'intercom templates');
 }
@@ -1830,6 +1986,13 @@ sub tcp_out {   # $to 'c': to the caller as the wallpad (apartment port); 'w': t
 sub seg_send { my ($s) = @_; $s->{at} = now(); $s->{tries}++; tcp_out('c', $s->{seq}, 0x10 | (length $s->{d} ? 0x08 : 0) | ($s->{fin} ? 0x01 : 0), $s->{d}) }
 sub to_caller {   # data (and/or FIN) to the caller as the wallpad; kept until acknowledged, sent again if not
 	my ($data, $fin, $on_ack) = @_;
+	if ($rl->{links}) {   # the broker link: the relay keeps and resends it
+		my $id = ++$lk_id;
+		$rl->{lk_cb}{$id} = $on_ack if $on_ack;
+		$rl->{fin_sent} = 1 if $fin;
+		lk_send("SEND $rl->{cip} $rl->{cport} $id " . (length $data ? unpack('H*', $data) : '-') . ' ' . ($fin ? 1 : 0));
+		return;
+	}
 	my $s = { seq => $rl->{snd}, d => $data, fin => $fin ? 1 : 0, on_ack => $on_ack, tries => 0 };
 	$rl->{snd} = ($rl->{snd} + length($data) + $s->{fin}) & M32;
 	$rl->{fin_sent} = 1 if $fin;
@@ -1838,6 +2001,7 @@ sub to_caller {   # data (and/or FIN) to the caller as the wallpad; kept until a
 }
 sub relay_from_caller {   # a segment from the caller after the takeover: acknowledge it, take its acknowledgements
 	my ($t, $plen) = @_;
+	return if $rl->{links};   # the relay acknowledges on the broker link
 	tcp_out('c', $rl->{snd}, 0x10) if $plen || ($t->{fl} & 0x01);   # ACK (also a repeat: the ACK may have been lost)
 	return unless $t->{fl} & 0x10;
 	while (my $s = $rl->{q}[0]) {
@@ -1857,6 +2021,7 @@ sub relay_filters {
 	# holds for the kernel bridge and for lancap-relay alike (a packet socket reads a frame before ingress tc, so an
 	# ingress filter would not stop the relay). LANcap's own frames skip these filters (wire_send: PACKET_QDISC_BYPASS).
 	my ($on) = @_;
+	return 1 if $rl->{links};   # the broker link: the relay holds the call's frames back itself
 	my @f = ([$cfg{LAN_IF}, $rl->{cip}, $rl->{wip}], [$cfg{WAN_IF}, $rl->{wip}, $rl->{cip}]);
 	unless ($on) {
 		for my $x (@f) { system("tc filter del dev $x->[0] $_ prio 10 2>/dev/null") for qw(ingress egress) }
@@ -1881,6 +2046,107 @@ sub relay_filters {
 		return 0 unless $o =~ /\Q$hs\E\/ffffffff at 12/ && $o =~ /\Q$hd\E\/ffffffff at 16/ && $o =~ /drop/;
 	}
 	return 1;
+}
+
+# Calls on the broker link (user 2026-12-08: every relay job on the broker; INTERCOM_RELAY.md §10). When lancap-relay
+# carries the call port (its state file names CALL_PORT and CTL), lancap-relay already ends the call's TCP connection
+# on both sides: the takeover, the bytes to the caller, acknowledgements and resending are its job, asked for on its
+# control socket. No tc filter and no raw TCP from here; the panel's voice is still sent from here (wire_send).
+sub call_links {   # the relay's control socket path while it carries the call port, else ''
+	return '' unless links_on();
+	if (time != $lk_t) {
+		$lk_t = time;
+		$lk_ctl = '';
+		if (open(my $f, '<', $links_file)) {
+			my %v = map { /^([A-Z_]+)=(.*)$/ ? ($1, $2) : () } <$f>;
+			$lk_ctl = $v{CTL} if ($v{CALL_PORT} // '') eq $h323_port && ($v{CTL} // '') =~ m{^/[\w./-]+$};
+		}
+	}
+	return $lk_ctl;
+}
+sub lk_open {   # the socket the relay's events come to (its name is the relay's default address for them)
+	return 1 if $lk_sock;
+	socket($lk_sock, Socket::AF_UNIX(), Socket::SOCK_DGRAM(), 0) or do { logmsg("relay: control socket: $!"); $lk_sock = undef; return 0 };
+	bind($lk_sock, Socket::pack_sockaddr_un("\0lancap-events-relay")) or do { logmsg("relay: control socket bind: $!"); close $lk_sock; $lk_sock = undef; return 0 };
+	return 1;
+}
+sub lk_send {   # one command to the relay; 0 when it could not be sent
+	my ($line) = @_;
+	my $ctl = ($rl && $rl->{links}) || $lk_ctl or return 0;
+	lk_open() or return 0;
+	return 1 if defined send($lk_sock, $line, 0, Socket::pack_sockaddr_un($ctl));
+	logmsg("relay: to lancap-relay ($ctl): $!");
+	return 0;
+}
+sub lk_read {   # events from the relay
+	while (defined recv($lk_sock, my $m, 512, Socket::MSG_DONTWAIT())) {
+		last unless length $m;
+		my ($ev, $k, @a) = split ' ', $m;
+		next unless defined $k;
+		if ($ev eq 'EP') {   # the broker answers this call as the wallpad (the wallpad is its client): see relay_answer
+			delete $lk_ep{$_} for grep { time - $lk_ep{$_} > 900 } keys %lk_ep;
+			$lk_ep{$k} = time;
+			logmsg("relay: the broker is the endpoint of the call from $k");
+			next;
+		}
+		my $ep = $ev eq 'END' ? delete $lk_ep{$k} : undef;
+		my $mine = $rl && $rl->{links} && $k eq "$rl->{cip}:$rl->{cport}";
+		if (!$mine && $ep) {   # an endpoint call no panel has: its end is the call's end (the wallpad's own frames do not say it)
+			door_end($k, 'the call ended (' . ($a[0] // '?') . ')') if $door && $door->{ck} eq $k;
+			relay_cleanup() if $rl && $rl->{ck} eq $k && $rl->{state} eq 'watch';
+			next;
+		}
+		if (!$mine) {   # a call this program no longer follows (ended or replaced meanwhile): end it, never leave it taken
+			if ($ev eq 'TAKEN') { logmsg("relay: the broker took a call that is no longer followed ($k): dropped"); my ($ip, $pt) = split /:/, $k; lk_send("DROP $ip $pt") }
+			next;
+		}
+		if ($ev eq 'TAKEN') {
+			if ($rl->{state} eq 'taking') { lk_taken() }
+			else { logmsg('relay: the broker took a call that was given up meanwhile: dropped'); lk_send("DROP $rl->{cip} $rl->{cport}"); door_end($rl->{ck}, 'given up') if $door && $door->{ck} eq $rl->{ck} }
+		}
+		elsif ($ev eq 'TAKEFAIL') {
+			my $why = $a[0] // '?';
+			$rl->{take_sent} = 0;   # nothing pending in the relay any more
+			relay_cancel($why eq 'over' ? 'FAIL|over' : $why eq 'wallpad' ? 'LOST|wallpad' : 'FAIL|busy', "the broker could not take the call ($why)") if $rl->{state} eq 'taking';
+		}
+		elsif ($ev eq 'CANCELLED') { $rl->{take_sent} = 0 }
+		elsif ($ev eq 'ACK') { my $cb = delete $rl->{lk_cb}{$a[0] // ''}; $cb->() if $cb }
+		elsif ($ev eq 'END') {
+			logmsg("relay: the call's broker link ended (" . ($a[0] // '?') . ')');
+			if ($rl->{state} eq 'relay' || $ep) {
+				relay_res($rl->{panel}, 'RES|ANSWER|FAIL|over', 'the call connection ended') if $rl->{state} eq 'relay' && !$rl->{ok} && live($rl->{panel});
+				door_end($rl->{ck}, 'the call connection ended') if $door && $door->{ck} eq $rl->{ck};
+			}
+			relay_cleanup() if $rl && $rl->{state} ne 'watch';
+		}
+		elsif ($ev eq 'ERR') { logmsg("relay: lancap-relay refused a command (" . ($a[0] // '?') . ')') }
+	}
+}
+sub lk_taken {   # the relay sent the caller our CONNECT and the wallpad the caller's RELEASE
+	return unless $rl->{state} eq 'taking';
+	my $p = $rl->{panel};
+	$rl->{state} = 'relay';
+	$rl->{fwall} = Time::HiRes::time();   # the wallpad's RTP after this does not reach the caller (the relay holds it back)
+	logmsg('relay: the broker took the call over');
+	door_state($rl->{ck}, 'talk', 'panel', $p);
+	vsend($_, 'Eanswered on another panel') for grep { $_->{peer} ne $p->{peer} } values %vconns;
+}
+sub lk_go {   # ask the relay for the takeover (between messages, it waits up to 1.5 s)
+	h323_drain();
+	return unless $rl && $rl->{state} eq 'taking' && !$rl->{take_sent};
+	my $hc = $h323_tcp{$rl->{ck}};
+	my $id = ++$lk_id;
+	$rl->{lk_cb}{$id} = sub {
+		$rl->{ok} = 1;
+		$stat{relay_answers}++;
+		relay_res($rl->{panel}, 'RES|ANSWER|OK') if live($rl->{panel});
+	};
+	$rl->{take_sent} = 1;
+	$rl->{until} = now() + 3;
+	logmsg('relay: asking the broker to ' . ($rl->{ep} ? 'answer the call' : 'take the call over'));
+	lk_send($rl->{ep} ? "ANSWER $rl->{cip} $rl->{cport} $id"
+		: "TAKE $rl->{cip} $rl->{cport} $id " . unpack('H*', tpkt($rl->{msg})) . ' ' . unpack('H*', tpkt(release_msg('RELC', $hc))))
+		or relay_cancel('FAIL|busy', 'lancap-relay did not get the request');
 }
 
 # The call's life in the relay.
@@ -1910,12 +2176,22 @@ sub relay_answer {   # ANSWER|<station> from panel $c
 		unless defined $wallpad && $wallpad_src eq 'proven' && $rl->{wip} eq $wallpad;
 	return relay_res($c, 'RES|ANSWER|FAIL|novideo', 'the panel has no video link (picture and voice go there)')
 		unless $video_on && $vpid && grep { $_->{peer} eq $c->{peer} } values %vconns;
+	if ($lk_ep{$rl->{ck}} && (my $ctl = call_links())) {   # the broker is the call's endpoint: it makes the messages
+		@$rl{qw(state panel msg go until links take_sent ep)} = ('taking', $c, undef, now(), now() + 3, $ctl, 0, 1);
+		logmsg("relay: $c->{peer} answers the call from station $door->{station} (the broker is the endpoint)");
+		return lk_go();
+	}
 	my $hc = $h323_tcp{$rl->{ck}};
 	return relay_res($c, 'RES|ANSWER|FAIL|notseen', 'the connection was not followed from its start')
 		unless $hc && defined $hc->{setup} && defined $hc->{wconn} && 4 == scalar(grep { defined } ($hc->{c}{nxt}, $hc->{c}{ack}, $hc->{w}{nxt}, $hc->{w}{ack}))
 		&&($hc->{c}{smac} // '') =~ /:/ && ($hc->{w}{smac} // '') =~ /:/ && !$hc->{c}{fin} && !$hc->{w}{fin} && !$hc->{c}{rst} && !$hc->{w}{rst};
 	my ($msg, $why) = tpl_make('CONNECT', $hc);
 	return relay_res($c, "RES|ANSWER|FAIL|$why", 'no confirmed CONNECT template for this call') unless defined $msg;
+	if (my $ctl = call_links()) {   # the broker carries the call: it takes it over
+		@$rl{qw(state panel msg go until links take_sent)} = ('taking', $c, $msg, now(), now() + 3, $ctl, 0);
+		logmsg("relay: $c->{peer} answers the call from station $door->{station} (broker link)");
+		return lk_go();
+	}
 	unless (relay_filters(1)) { relay_filters(0); return relay_res($c, 'RES|ANSWER|FAIL|filter', 'the tc filters could not be set') }
 	@$rl{qw(state panel msg go until)} = ('taking', $c, $msg, now() + 0.3, now() + 1.5);
 	logmsg("relay: $c->{peer} answers the call from station $door->{station}: filters on, taking it over");
@@ -1975,6 +2251,8 @@ sub relay_cancel {   # before anything was sent: filters off, the call stays as 
 	my $p = $rl->{panel};
 	relay_filters(0);
 	@$rl{qw(state panel msg)} = ('watch', undef, undef);
+	# the relay may still wait for the moment between messages: it stops (CANCEL); a TAKEN that comes anyway is dropped
+	lk_send("CANCEL $rl->{cip} $rl->{cport}") if $rl->{links} && $rl->{take_sent};
 	relay_res($p, "RES|ANSWER|$res", $why) if $p && live($p);
 }
 sub relay_open {   # OPEN from panel $c
@@ -1983,6 +2261,14 @@ sub relay_open {   # OPEN from panel $c
 	my $idx = $door_idx{$door->{station}};
 	return relay_res($c, 'RES|OPEN|DENY|station', 'only for the 1F and parking-level lobby doors (INTERCOM_DOORS 1, 2)') unless defined $idx && $idx >= 1;
 	return relay_res($c, 'RES|OPEN|DENY|toosoon', 'one OPEN every 3 s') if now() - ($rl->{opened} // -10) < 3;
+	if ($rl->{ep}) {   # the broker sends the script's "OPEN" (ACK when the station has it)
+		$rl->{opened} = now();
+		my ($ck, $id) = ($rl->{ck}, ++$lk_id);
+		$rl->{lk_cb}{$id} = sub { $stat{relay_opens}++; relay_res($c, 'RES|OPEN|SENT') if live($c); door_state($ck, 'open', 'panel', $c) };
+		logmsg("relay: OPEN from $c->{peer} sent to the caller (by the broker)");
+		lk_send("OPEN $rl->{cip} $rl->{cport} $id") or relay_res($c, 'RES|OPEN|DENY|busy', 'lancap-relay did not get it');
+		return;
+	}
 	my ($msg, $why) = tpl_make('OPEN', $h323_tcp{$rl->{ck}});
 	return relay_res($c, "RES|OPEN|DENY|$why", 'no confirmed OPEN template for this call') unless defined $msg;
 	$rl->{opened} = now();
@@ -2001,7 +2287,8 @@ sub relay_hangup {   # the panel hangs up (or went away): RELEASE COMPLETE + FIN
 	return unless $rl->{state} eq 'relay';
 	my $hc = $h323_tcp{$rl->{ck}};
 	logmsg("relay: hanging up ($why)");
-	to_caller(tpkt(release_msg('RELW', $hc)), 1);
+	if ($rl->{ep}) { lk_send("BYE $rl->{cip} $rl->{cport}") }   # the broker ends it (endSession, RELEASE COMPLETE, DRQ)
+	else { to_caller(tpkt(release_msg('RELW', $hc)), 1) }
 	@$rl{qw(state until)} = ('closing', now() + 3);
 	door_end($rl->{ck}, $why);
 }
@@ -2012,7 +2299,8 @@ sub relay_end {   # the call ended (door_end): release what the relay holds
 	return unless $rl->{state} eq 'relay';   # closing: relay_tick finishes it
 	relay_res($rl->{panel}, 'RES|ANSWER|FAIL|over', $why) if !$rl->{ok} && live($rl->{panel});
 	my $hc = $h323_tcp{$ck};
-	unless ($hc->{c}{rst}) {   # the caller released or went quiet: end our side politely
+	if ($rl->{ep}) { lk_send("BYE $rl->{cip} $rl->{cport}") }   # the broker ends it (nothing if it is over already)
+	elsif (!$hc->{c}{rst}) {   # the caller released or went quiet: end our side politely
 		to_caller($rl->{c_released} ? '' : tpkt(release_msg('RELW', $hc)), 1) unless $rl->{fin_sent};
 	}
 	@$rl{qw(state until)} = ('closing', now() + 3);
@@ -2030,7 +2318,13 @@ sub relay_tick {
 	return unless $rl;
 	if ($rl->{state} ne 'watch' && !wire_ok()) {   # kill switch, port roles lost (or relay off): filters off now
 		my $why = -e '/run/lancap-poll-off' ? 'kill switch' : 'port roles not confirmed';
-		logmsg("relay: $why: the caller and the wallpad are joined again, the relay lets the call go");
+		if ($rl->{links}) {   # the broker link cannot give the call back to the wallpad: it is ended at once
+			logmsg("relay: $why: the call is dropped (broker link reset), nothing more is sent");
+			# still waiting in the relay: CANCEL (nothing is sent); already taken: DROP (the relay resets the caller's side)
+			lk_send(($rl->{state} eq 'taking' ? 'CANCEL' : 'DROP') . " $rl->{cip} $rl->{cport}") if $rl->{take_sent} || $rl->{state} ne 'taking';
+		} else {
+			logmsg("relay: $why: the caller and the wallpad are joined again, the relay lets the call go");
+		}
 		return relay_cancel(-e '/run/lancap-poll-off' ? 'FAIL|kill' : 'FAIL|sides', $why) if $rl->{state} eq 'taking';
 		relay_filters(0);
 		relay_res($rl->{panel}, 'RES|ANSWER|FAIL|' . (-e '/run/lancap-poll-off' ? 'kill' : 'sides'), $why) if $rl->{state} eq 'relay' && !$rl->{ok} && live($rl->{panel});
@@ -2047,6 +2341,11 @@ sub relay_tick {
 		}
 	}
 	my $s = $rl->{state};
+	if ($s eq 'taking' && $rl->{links}) {
+		return lk_go() unless $rl->{take_sent};
+		return relay_cancel('FAIL|busy', 'no answer from lancap-relay') if now() > $rl->{until};
+		return;
+	}
 	return relay_go() if $s eq 'taking' && now() >= $rl->{go};
 	return unless $s eq 'relay' || $s eq 'closing';
 	if (my $q = $rl->{q}[0]) {   # resend what the caller did not acknowledge: 0.4 s, 0.8 s, ... 6 tries
@@ -2214,6 +2513,7 @@ sub pad_command {
 		if ($rl && $rl->{panel} && $rl->{panel} == $c) { relay_hangup('hung up on the panel') }
 		else { logmsg("HANGUP from $c->{peer}: it has no call (ignored)") }
 	}
+	elsif ($pt =~ /^WIFI\|/) { wifi_line($c, $pt) }   # a Wi-Fi profile for LANcap (setup network)
 	elsif ($pt eq 'PING') { }
 	else { logmsg("unknown command from $c->{peer} (ignored)") }
 }
@@ -2280,6 +2580,9 @@ sub status_text {
 	}
 	push @o, sprintf('settings: %s; %d SET received, %d refused', %settings ? join(', ', map { "$_=$settings{$_}" } sort keys %settings) : 'none',
 		@stat{qw(sets set_bad)});
+	push @o, 'wifi: ' . ($wmode_line =~ /^WIFI\|MODE\|(\w+)/ ? "$1 network" : 'lancap-wifi not running (or trying the home network)')
+		. ($wmode_line =~ /\|LAST\|fail\|(\w+)/ ? " (last try failed: $1)" : '')
+		. sprintf('; %d profile(s) from pads, %d refused', @stat{qw(wifi_ok wifi_bad)});
 	push @o, 'door: ' . ($door ? "$door->{state}" . ($door->{by} ne '' ? " by the $door->{by}" : '') . ", station $door->{station}, " . (time - $door->{at}) . ' s' : 'no call')
 		. sprintf('; %d calls since start; RING index: %s', $stat{door_calls}, %door_idx ? join(', ', map { "$_=$door_idx{$_}" } sort keys %door_idx) : 'none (INTERCOM_DOORS)');
 	push @o, sprintf('video: %s; capture %s; %d viewer(s)%s; %d pictures, %d bad, %d skipped for slow viewers', $video_on ? "tcp $video_port" : 'off (VIDEO=0)',
@@ -2335,13 +2638,12 @@ END { quit($?) }   # any other way out
 load_learned() if $poll_on;
 load_settings();
 $wps = make_stream(\&on_wallpad_pkt);
-my ($pcap, $pps);
+my $pcap;   # the poll filter, joined into the apartment capture
 if ($poll_on || $links_maybe) {
 	# With broker links the replies to the wallpad are read here too (only while the links are on, see links_on).
 	my $pf = $links_maybe ? "tcp src port $port and (dst portrange $pbase-" . ($pbase + 63) . " or tcp[tcpflags] & tcp-push != 0)"
 		: "tcp src port $port and dst portrange $pbase-" . ($pbase + 63);
-	push @kids, open($pcap, '-|', 'tcpdump', '--immediate-mode', '-l', '-n', '-xx', '-B', '256', '-i', $cfg{WAN_IF}, $pf) || die "lancap-events: tcpdump (poll): $!\n";
-	$pps = make_stream(\&on_poll_pkt);
+	$pcap = $pf;   # read by the apartment capture below (all of it arrives on that port)
 	logmsg("elevator poll " . ($poll_on ? 'ON' : 'off') . ": every ${poll_sec}s (${poll_fast}s for ${poll_hold}s after a change"
 		. ($links_maybe ? ", ${poll_view}s while the wallpad's elevator screen is open" : '') . "), source ports $pbase-" . ($pbase + 63) . ", replies read on $cfg{WAN_IF}");
 }
@@ -2351,17 +2653,27 @@ store_set('call', 'idle');
 # from every call even with the relay off.
 for my $if ($cfg{WAN_IF}, $cfg{LAN_IF}) { system("tc filter del dev $if $_ prio 10 2>/dev/null") for qw(ingress egress) }
 tpl_load();
-if ($relay_on) {
-	push @kids, open($icap, '-|', 'tcpdump', '--immediate-mode', '-l', '-n', '-xx', '-B', '256', '-Q', 'in', '-i', $cfg{WAN_IF}, "tcp port $h323_port")
-		|| die "lancap-events: tcpdump (intercom, apartment port): $!\n";
-	$icap_s = make_stream(\&on_apt_h323_pkt);
-	logmsg('intercom relay ON: a panel may answer, open and talk (INTERCOM_RELAY=1)');
+# Car alerts are read on the apartment port (2026-12-09): with the broker links the server's alert ends at the broker,
+# and the wallpad port carries the broker's copy only while a wallpad answers; without a wallpad the pads got nothing.
+# One capture of what arrives on the apartment port (-e for the MACs of the side check, -xx for the frames): the arrivals
+# (side_line), the elevator server's replies (on_poll_pkt), car alerts and the caller's signalling (on_apt_h323_pkt).
+# Each handler checks the ports and addresses itself.
+{
+	my $f = join(' or ', map { "($_)" } $side_filter, ($pcap ? $pcap : ()),
+		"tcp dst port $car_port and (tcp[tcpflags] & tcp-push != 0)", ($relay_on ? "tcp port $h323_port" : ()));
+	my $wan = $cfg{WAN_IF};
+	push @kids, open($icap, '-|', 'tcpdump', '--immediate-mode', '-l', '-n', '-e', '-xx', '-B', '256', '-Q', 'in', '-i', $wan, $f)
+		|| die "lancap-events: tcpdump (apartment port): $!\n";
+	my $poll = $pcap;
+	$icap_s = make_stream(sub { on_poll_pkt($_[0]) if $poll; on_apt_h323_pkt($_[0]) }, sub { side_line($wan, $_[0]) });
+	$pcap = undef;
 }
+logmsg('intercom relay ON: a panel may answer, open and talk (INTERCOM_RELAY=1)') if $relay_on;
 
 logmsg("ports: apartment $cfg{WAN_IF}, wallpad $cfg{LAN_IF}" . ($cfg{WAN_IF} ne $cfg_wan ? " (from $sides_file: the cables are the other way round)" : '') .
 	'; confirming from the frames that arrive' . ($sides_auto ? '' : ' (SIDES=fixed: never swapped)'));
-my $sel = IO::Select->new($cap, (map { $_->{h} } values %side_cap), ($pcap ? $pcap : ()), ($icap ? $icap : ()), $wake_r);
-my @streams = ([$cap, $wps, 'tcpdump'], ($pcap ? [$pcap, $pps, 'tcpdump (poll)'] : ()), ($icap ? [$icap, $icap_s, 'tcpdump (intercom, apartment port)'] : ()));
+my $sel = IO::Select->new($cap, (map { $_->{h} } values %side_cap), ($icap ? $icap : ()), $wake_r);
+my @streams = ([$cap, $wps, 'tcpdump'], ($icap ? [$icap, $icap_s, 'tcpdump (apartment port)'] : ()));
 my $hk_at = NEVER;
 while (!$stop) {
 	# Housekeeping at most 5 times a second: the loop wakes for every captured frame (hundreds a second while the video
@@ -2371,6 +2683,7 @@ while (!$stop) {
 		beacon();
 		carrier_tick();
 		wifi_tick();
+		wifi_mode_tick();
 		# every 10 s whatever else was sent (older pad firmware refreshed its link timer only on PING; with an event every 5 s
 		# a PING that waits for an idle link never came and the pad showed LANcap as missing, found 2026-12-06)
 		if (time - $last_ping >= 10) { $last_ping = time; send_to($_, 'PING') for values %conns }
@@ -2380,6 +2693,7 @@ while (!$stop) {
 		poll_tick();
 		v1_refresh();
 		settings_tick();
+		ras_tick();
 		door_tick();
 		video_tick();
 		store_set('link', scalar(keys %conns) . ',' . poll_mode());
@@ -2387,8 +2701,9 @@ while (!$stop) {
 		if (%save_due && !relay_busy()) { my %d = %save_due; %save_due = (); save_file($_, @{$d{$_}}) for sort keys %d }
 	}
 	relay_tick();
+	lk_open() if !$lk_sock && $relay_on && call_links();   # the relay's events (EP) may come before any command
 	if ($dump) { $dump = 0; logmsg($_) for split /\n/, status_text() }
-	my $rs = IO::Select->new($sel->handles, $listen, ($ctl ? $ctl : ()), ($vls ? $vls : ()), ($vcap ? $vcap : ()), ($wcap ? $wcap : ()),
+	my $rs = IO::Select->new($sel->handles, $listen, ($ctl ? $ctl : ()), ($vls ? $vls : ()), ($vcap ? $vcap : ()), ($wcap ? $wcap : ()), ($lk_sock ? $lk_sock : ()),
 		map({ $_->{sock} } values %conns), map({ $_->{sock} } values %pend), map({ $_->{sock} } values %vconns), map({ $_->{s} } values %ctlc));
 	my @wh = map { $_->{sock} } grep { length $_->{out} } values(%conns), values(%vconns);
 	# Short waits while the relay holds a call (takeover, resending) or a captured frame waits for its capture to go quiet.
@@ -2401,8 +2716,9 @@ while (!$stop) {
 	panel_accept($vls, 1) if $vls && $ready{fileno $vls};
 	video_read() if $vcap && $ready{fileno $vcap};
 	wcap_read() if $wcap && $ready{fileno $wcap};
+	lk_read() if $lk_sock && $ready{fileno $lk_sock};
 	if ($icap && $ready{fileno $icap}) {
-		my $d = cap_read($icap) // die "lancap-events: tcpdump (intercom, apartment port) ended\n";
+		my $d = cap_read($icap) // die "lancap-events: tcpdump (apartment port) ended\n";
 		stream_feed($icap_s, $d) if length $d;
 	}
 	for my $fd (keys %vconns) { vconn_read($vconns{$fd}) if $ready{$fd} && $vconns{$fd} }
@@ -2419,10 +2735,6 @@ while (!$stop) {
 		$s->{buf} = '' if length $s->{buf} > 4096;
 	}
 	req_retry() if @req_wait;
-	if ($pcap && $ready{fileno $pcap}) {
-		my $d = cap_read($pcap) // die "lancap-events: tcpdump (poll) ended\n";
-		stream_feed($pps, $d) if length $d;
-	}
 	if ($ready{fileno $cap}) {
 		my $d = cap_read($cap) // die "lancap-events: tcpdump ended\n";
 		stream_feed($wps, $d) if length $d;
@@ -2430,6 +2742,8 @@ while (!$stop) {
 	# A frame whose end was not known from its length: handed on once its capture stayed quiet for 50 ms (each capture on
 	# its own: the others are often busy while polling fast, which held the last frame back until the next one).
 	stream_idle($_->[1]) for @streams;
+	tpl_save_due();
 }
 logmsg('stopping (signal)');
+tpl_write() if $tpl_dirty;   # templates learned in a call that had not ended yet
 quit(0);

@@ -1,0 +1,22 @@
+#!/bin/sh
+# wpa_cli for test_sm: tests/fake_wpa_cli.pl ($FAKE_PERL) plus switches in $FAKE_WPA:
+#   hang         no answer at all (a stuck wpa_supplicant / driver)
+#   refuse_psk   "set_network <id> psk ..." answers FAIL
+#   status.next  becomes the status right after the next "status" (the network changes between two calls)
+# Called as: wpa_cli -p DIR -i IF <command> [args]
+#   refuse_add   "add_network" answers FAIL
+[ -e "$FAKE_WPA/hang" ] && exec sleep 100
+if [ "$5" = add_network ] && [ -e "$FAKE_WPA/refuse_add" ]; then
+	echo FAIL
+	exit 0
+fi
+if [ "$5" = set_network ] && [ "$7" = psk ] && [ -e "$FAKE_WPA/refuse_psk" ]; then
+	echo FAIL
+	exit 0
+fi
+perl "$FAKE_PERL" "$@"
+rc=$?
+if [ "$5" = status ] && [ -e "$FAKE_WPA/status.next" ]; then
+	mv "$FAKE_WPA/status.next" "$FAKE_WPA/status"
+fi
+exit $rc
