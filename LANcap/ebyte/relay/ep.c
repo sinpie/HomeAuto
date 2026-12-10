@@ -388,6 +388,7 @@ void ep_bytes(struct flow *fl, struct leg *l, const unsigned char *d, size_t n)
 	if (x->inn[s] + n > sizeof x->in[s]) {
 		logm("lobby call %s: a message too long from the %s: dropped", x->key, s ? "wallpad" : "station");
 		x->inn[s] = 0;
+		ep_bye(x, "a message too long");   /* the framing is lost from here on: the call ends */
 		return;
 	}
 	memcpy(x->in[s] + x->inn[s], d, n);
@@ -531,6 +532,11 @@ void ep_tick(void)
 		}
 		if (x->alerted && !x->connected && !x->bye && t >= x->connect_at)
 			ep_connect(x);
+		/* nobody answered and the station never ended the call (it vanished: nothing of its own is outstanding, so no
+		 * retransmission notices): the ring sound must not go on for the 15 minutes of the idle limit. A real call
+		 * rings well under a minute. */
+		if (x->connected && x->answer == A_NONE && !x->bye && t - x->connect_at > 180)
+			ep_bye(x, "nobody answered in 3 minutes");
 		if (x->misc_at && t >= x->misc_at) {
 			x->misc_at = 0;
 			if (!x->bye)

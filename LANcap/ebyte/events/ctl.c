@@ -17,6 +17,7 @@
 #include "wallpad.h"
 #include "wifi.h"
 #include <errno.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,6 +100,10 @@ void ctl_serve(void)
 		if (s < 0) {
 			if (errno == EINTR)
 				continue;
+			if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {   /* the socket stays readable: no busy loop */
+				struct timespec ts = { 0, 50000000 };
+				nanosleep(&ts, NULL);
+			}
 			return;
 		}
 		if (ncl >= 4) {

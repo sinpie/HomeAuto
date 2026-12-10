@@ -13,6 +13,7 @@
 #include "wifi.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdio.h>
@@ -266,6 +267,10 @@ void panel_accept(int lfd, int video)
 		if (fd < 0) {
 			if (errno == EINTR || errno == ECONNABORTED)
 				continue;
+			if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {   /* the socket stays readable: no busy loop */
+				struct timespec ts = { 0, 50000000 };
+				nanosleep(&ts, NULL);
+			}
 			return;
 		}
 		char peer[48] = "?";
