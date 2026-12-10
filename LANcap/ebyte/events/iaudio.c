@@ -6,6 +6,7 @@
 #include "door.h"
 #include "ev.h"
 #include "pkt.h"
+#include "rec.h"
 #include "video.h"
 #include <errno.h>
 #include <stdio.h>
@@ -179,4 +180,5 @@ void relay_audio_out(const char *peer, const unsigned char *pl, int n)   /* pane
 	int fl = ip_frame(r->smac, r->dmac, sip, dip, 17, udp, ul, r->ttl, fr);
 	if (wire_send(WAN_IF, fr, fl))
 		ST.rtp_out++;
+	rec_audio(1, pl, n);
 }

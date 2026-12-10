@@ -11,6 +11,13 @@ split, repeated, reordered or sent a few microseconds apart, which real TCP stac
 Test values only (station "9003", building "101", plate "4684" ...): no real building, station or plate data."""
 import os, re, socket, struct, sys, time
 
+def nodoorid(l):   # the call's id at the end of DOOR lines (C lancap-events, WALLPAD_PROXY.md 7.5): checked in test-rec-netns.sh
+    f = l.split("|")
+    if f[0] == "DOOR" and len(f) > 1 and len(f) >= {"ring": 4, "end": 4, "talk": 5, "open": 5}.get(f[1], 99) and f[-1].isdigit():
+        return "|".join(f[:-1])
+    return l
+
+
 SRV_IP, CALLER_IP, WP_IP, NB_IP = "10.99.0.1", "10.99.0.163", "10.99.0.2", "10.99.0.77"
 PSH, ACK, FIN, RST, SYN = 0x08, 0x10, 0x01, 0x04, 0x02
 
@@ -129,7 +136,7 @@ def pad_rx(d, since=0.0):
     for l in Log(d + "/pad.log").lines():
         m = re.match(r"^(\d+\.\d+) RX (.*)$", l)
         if m and float(m.group(1)) >= since:
-            out.append((float(m.group(1)), m.group(2)))
+            out.append((float(m.group(1)), nodoorid(m.group(2))))
     return out
 
 

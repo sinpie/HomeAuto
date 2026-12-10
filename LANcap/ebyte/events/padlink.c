@@ -3,6 +3,7 @@
 #include "hist.h"
 #include "pages.h"
 #include "rs485.h"
+#include "rec.h"
 #include "padx.h"
 #include "crypto.h"
 #include "ev.h"
@@ -366,6 +367,7 @@ static void conn_new(struct pend *p, const unsigned char np[8])
 	/* PING first: the v1 pad drops every line until its first PING (it is "offline" before that) */
 	send_to(c, "PING");
 	padx_caps(c);
+	rec_hello(c);   /* REC|S (no line when REC=0: the pad records by itself) */
 	char l[96];
 	if (wallpad_known()) {
 		snprintf(l, sizeof l, "WALLPAD|%s", WALLPAD);
@@ -579,6 +581,7 @@ static void pad_command(struct conn *c, const char *s, size_t n)
 		hist_cmd(c, v);
 	} else if (pages_cmd(c, s, n)) {   /* ENERGY, NOTICE, ELOG, EDAY */
 	} else if (rs485_cmd(c, s, n)) {   /* RS|SUB, RS|C */
+	} else if (rec_cmd(c, s, n)) {     /* REC|LIST, REC|DEL */
 	} else if (eq(s, n, "OPEN")) {
 		relay_open_cmd(c);
 	} else if (eq(s, n, "HANGUP")) {

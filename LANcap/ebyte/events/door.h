@@ -11,6 +11,7 @@ struct door {
 	long at, last;
 	long long epoch;    /* wall clock when it rang (0 = not synchronised) */
 	int opened;         /* the door was opened during it */
+	long long id;       /* the call's id: its recording's, else the epoch it rang (0 = not known) */
 };
 extern struct door DOOR;
 extern int DOOR_MAX;

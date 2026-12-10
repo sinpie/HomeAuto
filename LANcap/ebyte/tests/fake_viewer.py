@@ -5,6 +5,8 @@ Usage: fake_viewer.py --connect HOST [--port 8893] [--keyfile local.env] [--out 
 --hashes prints the SHA-256 of every picture (the netns test compares them with what the fake caller sent).
 --talk N: after the first caller voice record (A) arrives, send N voice records (A + one 24-byte G.723.1 frame whose
 bytes 1..5 are "UPnnn", nnn = 0, 1, 2 ..) 30 ms apart (stage 2, "Intercom relay" in the header).
+--send "T[:REC]..": records sent up after the link is there, each T seconds after the one before (recordings: "0.5:P1765400000|0",
+"1:T1765400000", "3:X"). B records (the home's voice of a recording) are counted like A.
 Test key by default (never the real PANEL_KEY); --keyfile reads PANEL_KEY=... from a private file and never prints it."""
 import hashlib, hmac, os, socket, struct, sys, threading, time
 
@@ -50,7 +52,13 @@ def talk(n):
         send_up(b"A" + (b"\x00UP%03d" % i).ljust(24, b"\x00"))
         time.sleep(0.03)
     print(f"{ts()} sent {n} voice records", flush=True)
-talking = False
+def sender(spec):
+    for item in spec.split(","):
+        t, rec = item.split(":", 1)
+        time.sleep(float(t)); send_up(rec.encode())
+        print(f"{ts()} sent {rec}", flush=True)
+if arg("--send"): threading.Thread(target=sender, args=(arg("--send"),), daemon=True).start()
+talking = False; home = 0
 try:
     while time.time() < until:
         ln, s = struct.unpack(">II", read_n(8))
@@ -75,6 +83,11 @@ try:
             if "--talk" in sys.argv and not talking:
                 talking = True
                 threading.Thread(target=talk, args=(int(arg("--talk")),), daemon=True).start()
-        else: print(f"{ts()} {k.decode()} {pt[1:].decode(errors='replace')}", flush=True)
+        elif k == b"B":
+            home += 1
+            if home <= 3 or home % 20 == 0: print(f"{ts()} home voice {home}: {len(pt) - 1} B {pt[1:9].hex()}", flush=True)
+        else:
+            if k in (b"Z", b"E"): print(f"{ts()} so far {pics} pictures, {audio} voice, {home} home voice", flush=True)
+            print(f"{ts()} {k.decode()} {pt[1:].decode(errors='replace')}", flush=True)
 except (EOFError, socket.timeout, ConnectionError) as e:
     print(f"{ts()} link ended ({type(e).__name__}), {pics} pictures, {audio} voice records", flush=True)

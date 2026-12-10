@@ -272,7 +272,7 @@ waitf() { local i; for i in $(seq ${2:-300}); do [ -e "$T/$1" ] && return 0; sle
 cmd() { echo "$2" >> "$T/cmd$1"; }
 ring_count() { grep -c 'DOOR|ring|9003' "$T/pad2.txt" || true; }
 wait_ring() { local i; for i in $(seq 100); do [ "$(ring_count)" -ge "$1" ] && return 0; sleep 0.1; done; fail "call $1 did not ring"; }
-got() { grep -c -- "seq [0-9]*: $1\$" "$T/$2" || true; }
+got() { grep -c -- "seq [0-9]*: $1\(|[0-9]*\)\{0,1\}\$" "$T/$2" || true; }   # the call's id may follow DOOR lines
 
 echo "== call 1: learn (a panel answers too early: no template)"
 ip netns exec ir_srv python3 "$T/lobby.py" "$T" 1 learn & PIDS+=($!)

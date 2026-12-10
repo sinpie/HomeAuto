@@ -11,6 +11,13 @@ Roles: commands "connect ID" (station) | "listen" (wallpad) | "send ID HEX" | "a
 "ACCEPT ID", "RX ID hex", "FIN ID", "RST ID", "UDP hex", "ELEV ok"."""
 import hashlib, os, queue, random, re, select, socket, struct, subprocess, sys, threading, time
 
+def nodoorid(l):   # the call's id at the end of DOOR lines (C lancap-events, WALLPAD_PROXY.md 7.5): checked in test-rec-netns.sh
+    f = l.split("|")
+    if f[0] == "DOOR" and len(f) > 1 and len(f) >= {"ring": 4, "end": 4, "talk": 5, "open": 5}.get(f[1], 99) and f[-1].isdigit():
+        return "|".join(f[:-1])
+    return l
+
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from call_ep_check import messages, ras_payloads, REF_CONF, REF_CALL, REF_PORT, Lines, tpkt_msgs, SRV, WP
 from call_script import fill
@@ -185,13 +192,13 @@ def check(d):
         return r
 
     def prx(name, since):
-        return [x[2] for x in plines(name, since) if x[1] == "RX"]
+        return [nodoorid(x[2]) for x in plines(name, since) if x[1] == "RX"]
 
     def pwait(name, since, pat, t=3.0):
         end = time.monotonic() + t
         while time.monotonic() < end:
             for tt, k, l in plines(name, since):
-                if k == "RX" and re.search(pat, l): return l, tt
+                if k == "RX" and re.search(pat, nodoorid(l)): return nodoorid(l), tt
             time.sleep(0.01)
         return None, None
 
@@ -262,7 +269,7 @@ def check(d):
     # ---------------------------------------------------------------- 1: ANSWER the moment it rings
     print("== 1: pad A answers the moment DOOR|ring arrives", flush=True)
     t0 = time.monotonic()
-    pcmd("A", r"ON ^DOOR\|ring\|12$ ANSWER|12")
+    pcmd("A", r"ON ^DOOR\|ring\|12(\|\d+)?$ ANSWER|12")
     time.sleep(0.05)
     cid, new, ts = ring(0x0301)
     l, tr = pwait("A", t0, r"^DOOR\|ring\|12$", 3)

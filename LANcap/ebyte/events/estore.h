@@ -17,6 +17,9 @@ long estore_days(void);
 int estore_dirty(void);
 void estore_flush(void);   /* writes the file if something changed (through save_file: put off during a call) */
 void estore_status(char *o, size_t n);
+int estore_check(void);   /* the file and its copy compared and put right; 1 = both right */
+void estore_tick(void);   /* that, once a day */
+void estore_close(void);
 
 /* a value as 8 bytes and back (exposed for the unit tests): the digits and how many of them follow the point */
 long long estore_enc(const char *s);

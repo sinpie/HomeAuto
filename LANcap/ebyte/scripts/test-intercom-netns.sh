@@ -196,7 +196,7 @@ ip netns exec ic_srv python3 "$T/car.py" || fail "car script failed"
 sleep 2
 
 set +e +o pipefail   # the checks below report, they do not stop the script
-got() { grep -c -- "seq [0-9]*: $1\$" "$T/$2" || true; }
+got() { grep -c -- "seq [0-9]*: $1\(|[0-9]*\)\{0,1\}\$" "$T/$2" || true; }   # the call's id may follow DOOR lines
 [ "$(got 'RING|1' pad1.txt)" = 1 ] && pass "RING|1 for station 9003" || fail "RING|1 count $(got 'RING|1' pad1.txt)"
 [ "$(got 'DOOR|ring|9003' pad1.txt)" = 1 ] && pass "DOOR|ring|9003" || fail "no DOOR|ring|9003"
 grep -q 'seq [0-9]*: ST|door|ring,9003|' "$T/pad2.txt" && pass "v2 ST|door|ring,9003" || fail "no v2 ring"

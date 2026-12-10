@@ -1124,6 +1124,7 @@ void pages_tick(void)
 		save_now();
 	if (bf_months && !bf_done && !njobs && h_state == H_IDLE && mono_s() >= bf_at && wall_synced())
 		backfill();
+	estore_tick();   /* the file against its copy, once a day */
 	/* the store is a whole-file write: not for every month of the history, but soon after a day's values */
 	if (estore_dirty() && !DOOR.on && !relay_busy() && !njobs && mono_s() - store_at >= (bf_done || !bf_months ? 10 : 10 * bf_every())) {
 		store_at = mono_s();
@@ -1339,7 +1340,7 @@ void pages_status(char *o, size_t n)
 		return;
 	}
 	const char *code, *why = blocked(&code);
-	char es[160];
+	char es[320];
 	estore_status(es, sizeof es);
 	snprintf(o, n, "on, server %s; %d queued%s%s; %d energy samples, %d days kept; store: %s", server()[0] ? server() : "unknown", njobs,
 		 *why ? "; held: " : "", why, ns, nd, es);

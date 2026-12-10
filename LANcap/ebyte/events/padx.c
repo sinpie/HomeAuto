@@ -130,12 +130,12 @@ void padx_connected(struct conn *c)
 {
 	char l[96];
 	if (DOOR.on && !strcmp(DOOR.state, "ring")) {
-		snprintf(l, sizeof l, "DOOR|ring|%s", DOOR.station);
+		snprintf(l, sizeof l, "DOOR|ring|%s|%lld", DOOR.station, DOOR.id);
 		send_to(c, l);
 		caller_line(l, sizeof l);
 		send_to(c, l);
 	} else if (DOOR.on) {   /* answered (talk, or the door opened during it) */
-		snprintf(l, sizeof l, "DOOR|talk|%s|%s", DOOR.station, DOOR.by[0] ? DOOR.by : "-");
+		snprintf(l, sizeof l, "DOOR|talk|%s|%s|%lld", DOOR.station, DOOR.by[0] ? DOOR.by : "-", DOOR.id);
 		send_to(c, l);
 		caller_line(l, sizeof l);
 		send_to(c, l);

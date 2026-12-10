@@ -10,6 +10,7 @@
 #include "rlink.h"
 #include "hist.h"
 #include "pages.h"
+#include "rec.h"
 #include "rs485.h"
 #include "poll.h"
 #include "settings.h"
@@ -359,6 +360,11 @@ void status_text(struct buf *o)
 		char rs[400];
 		rs485_status(rs, sizeof rs);
 		buf_addf(o, "rs485: %s\n", rs);
+	}
+	if (cfg_int("REC", 0, 0) == 1) {
+		char rc[300];
+		rec_status(rc, sizeof rc);
+		buf_addf(o, "rec: %s\n", rc);
 	}
 	if (hist_count())
 		buf_addf(o, "call history: %d entries\n", hist_count());

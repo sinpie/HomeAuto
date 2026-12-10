@@ -2,6 +2,7 @@
  * the caller rings; INFORMATION "CONNECT"/"OPEN" from the wallpad = answered / door opened there; RELEASE COMPLETE,
  * FIN/RST or INTERCOM_MAX s without signalling = the call is over. Car alerts: TCP to the wallpad port 7001. */
 #include "door.h"
+#include "rec.h"
 #include "ev.h"
 #include "irelay.h"
 #include "itpl.h"
@@ -198,7 +199,11 @@ static void door_ring(const char *ck, struct seg *t, const unsigned char *cpn, i
 		snprintf(l, sizeof l, "RING|%d", idx);
 		event(l, NULL);
 	}
-	snprintf(l, sizeof l, "DOOR|ring|%s", station);
+	DOOR.id = DOOR.epoch;
+	rec_start(station, DOOR.epoch);   /* playbacks end first (Zcall) */
+	if (rec_id())
+		DOOR.id = rec_id();
+	snprintf(l, sizeof l, "DOOR|ring|%s|%lld", station, DOOR.id);
 	event(l, NULL);
 	padx_caller();
 	video_start();
@@ -219,19 +224,20 @@ void door_state(const char *ck, const char *state, const char *by, const struct 
 	logmsg("door: %s by the %s (station %s)", state, by, DOOR.station);
 	snprintf(l, sizeof l, "%s,%s,%s", state, DOOR.station, by);
 	store_set(T_DOOR, l, 0);
-	snprintf(l, sizeof l, "DOOR|%s|%s|%s", state, DOOR.station, by);
+	snprintf(l, sizeof l, "DOOR|%s|%s|%s|%lld", state, DOOR.station, by, DOOR.id);
 	event(l, except);
 	/* Only the device that answered gets the call (user rule 2026-12-07): answered on the wallpad, the panels stop. */
 	if (!strcmp(by, "wallpad")) {
 		char why[48];
 		snprintf(why, sizeof why, "answered on the %s", by);
-		video_stop(why);
+		video_panels_end(why);   /* the pads' pictures end; the recording goes on */
 	}
 }
 
 void door_end(const char *ck, const char *why)
 {
-	char l[48], st[16], ckc[32];
+	char l[64], st[16], ckc[32];
+	long long id = DOOR.id;
 	if (!(DOOR.on && !strcmp(DOOR.ck, ck)))
 		return;
 	logmsg("door: call from station %s over after %ld s (%s)", DOOR.station, mono_s() - DOOR.at, why);
@@ -243,7 +249,8 @@ void door_end(const char *ck, const char *why)
 	if (RL && !strcmp(RL->ck, ckc))
 		relay_end(ckc, why);
 	store_set(T_DOOR, "idle", 0);
-	snprintf(l, sizeof l, "DOOR|end|%s", st);
+	rec_stop(DOOR.by, DOOR.opened);
+	snprintf(l, sizeof l, "DOOR|end|%s|%lld", st, id);
 	event(l, NULL);
 	video_stop("call over");
 }

@@ -748,6 +748,152 @@ static int rs_put(unsigned char *o, int n, ...)
 	return n + 1;
 }
 
+/* the store's file and its copy: every way one or both can be wrong */
+static long es_size(const char *p)
+{
+	FILE *f = fopen(p, "rb");
+	long n = -1;
+	if (f) {
+		fseek(f, 0, SEEK_END);
+		n = ftell(f);
+		fclose(f);
+	}
+	return n;
+}
+
+static void es_flip(const char *p, long at)
+{
+	FILE *f = fopen(p, "r+b");
+	int c;
+	if (!f)
+		return;
+	fseek(f, at, SEEK_SET);
+	c = fgetc(f);
+	fseek(f, at, SEEK_SET);
+	fputc(c ^ 0x10, f);
+	fclose(f);
+}
+
+static void es_cut(const char *p, long n)
+{
+	if (truncate(p, n) != 0)
+		perror("truncate");
+}
+
+static int es_same(const char *a, const char *b)
+{
+	char x[4096], y[4096];
+	FILE *f = fopen(a, "rb"), *g = fopen(b, "rb");
+	size_t n = f ? fread(x, 1, sizeof x, f) : 0, m = g ? fread(y, 1, sizeof y, g) : 0;
+	if (f)
+		fclose(f);
+	if (g)
+		fclose(g);
+	return f && g && n == m && n > 0 && !memcmp(x, y, n);
+}
+
+static void es_open(const char *p, int *months, long *days)
+{
+	estore_close();
+	estore_init(p, 0);
+	*months = estore_months();
+	*days = estore_days();
+}
+
+static void es_files(void)
+{
+	char p[128], bak[140], cmd[300];
+	struct energy e, g;
+	char v[5][16];
+	int m, fin;
+	long d;
+	snprintf(p, sizeof p, "/tmp/lancap-unit-es-%d.bin", (int)getpid());
+	snprintf(bak, sizeof bak, "%s.bak", p);
+	unlink(p);
+	unlink(bak);
+	es_open(p, &m, &d);
+	CHECK(m == 0 && d == 0, "estore: a new store is empty");
+	memset(&e, 0, sizeof e);
+	for (int k = 0; k < 5; k++) {
+		snprintf(e.use[k], sizeof e.use[k], "%d.5", 10 + k);
+		snprintf(e.meter[k], sizeof e.meter[k], "%d.25", 1000 + k);
+		snprintf(v[k], sizeof v[k], "%d.25", 1000 + k);
+	}
+	estore_month_put(202510, &e, 20251105);
+	estore_month_put(202511, &e, 20251130);
+	estore_day_put(20251129, v);
+	estore_day_put(20251130, v);
+	estore_flush();
+	CHECK(!estore_dirty() && es_size(p) == 32 + 2 * 96 + 2 * 48 && es_same(p, bak), "estore: written, and the copy is the same file (%ld B)", es_size(p));
+	CHECK(estore_check() == 1, "estore: the check finds both right");
+	es_open(p, &m, &d);
+	CHECK(m == 2 && d == 2 && estore_month_get(202510, &g, &fin) && fin == 1 && !strcmp(g.meter[4], "1004.25") && estore_month_get(202511, &g, &fin) && fin == 0,
+	      "estore: read again: 2 months (one final), 2 days");
+	long sz = es_size(p);
+	/* one byte wrong in the file: every place of it, the copy puts it right */
+	int ok = 1;
+	for (long at = 0; at < sz; at += 7) {
+		es_flip(p, at);
+		es_open(p, &m, &d);
+		ok &= m == 2 && d == 2 && es_same(p, bak) && estore_check() == 1;
+	}
+	CHECK(ok, "estore: a wrong byte anywhere in the file: read from the copy and the file restored");
+	ok = 1;
+	for (long at = 0; at < sz; at += 7) {
+		es_flip(bak, at);
+		es_open(p, &m, &d);
+		ok &= m == 2 && d == 2 && es_same(p, bak);
+	}
+	CHECK(ok, "estore: a wrong byte anywhere in the copy: the copy written again");
+	/* cut short, empty, gone */
+	es_cut(p, sz - 5);
+	es_open(p, &m, &d);
+	CHECK(m == 2 && d == 2 && es_same(p, bak), "estore: the file cut short: restored");
+	es_cut(p, 0);
+	es_open(p, &m, &d);
+	CHECK(m == 2 && d == 2 && es_same(p, bak), "estore: the file empty: restored");
+	unlink(p);
+	es_open(p, &m, &d);
+	CHECK(m == 2 && d == 2 && es_same(p, bak), "estore: the file gone: restored");
+	unlink(bak);
+	es_open(p, &m, &d);
+	CHECK(m == 2 && d == 2 && es_same(p, bak), "estore: the copy gone: written again");
+	/* the power went between the two writes: the file is the newer one */
+	snprintf(cmd, sizeof cmd, "cp %s %s.old", p, p);
+	CHECK(system(cmd) == 0, "estore: (a copy for the next case)");
+	estore_day_put(20251201, v);
+	estore_month_put(202511, &e, 20251201);
+	estore_flush();
+	snprintf(cmd, sizeof cmd, "cp %s.old %s", p, bak);
+	CHECK(system(cmd) == 0 && !es_same(p, bak), "estore: (the copy is the older state)");
+	es_open(p, &m, &d);
+	CHECK(m == 2 && d == 3 && es_same(p, bak) && estore_month_get(202511, &g, &fin) && fin == 1, "estore: an older copy: the file wins, the copy follows");
+	/* damaged while running: found by the check, and a write that follows keeps the days */
+	es_flip(p, 40);
+	CHECK(estore_check() == 1 && es_same(p, bak), "estore: damaged while running: the check restores it");
+	es_flip(p, sz + 10);
+	estore_day_put(20251202, v);
+	estore_flush();
+	es_open(p, &m, &d);
+	CHECK(m == 2 && d == 4 && es_same(p, bak), "estore: the file damaged before a write: the days come from the copy (%ld days)", d);
+	/* both wrong: nothing invented; what RAM holds is written again */
+	es_flip(p, 50);
+	es_flip(bak, 60);
+	CHECK(estore_check() == 0 && estore_dirty(), "estore: both damaged while running: to be written from memory");
+	estore_flush();
+	es_open(p, &m, &d);
+	CHECK(m == 2 && d == 0 && es_same(p, bak) && estore_check() == 1, "estore: then the months are back, the days on flash lost (%d, %ld)", m, d);
+	es_flip(p, 50);
+	es_flip(bak, 60);
+	es_open(p, &m, &d);
+	CHECK(m == 0 && d == 0, "estore: both damaged at the start: started anew");
+	estore_close();
+	unlink(p);
+	unlink(bak);
+	snprintf(cmd, sizeof cmd, "%s.old", p);
+	unlink(cmd);
+}
+
 static void t_estore(void)
 {
 	static const char *v[] = { "0", "0.0", "183.4", "43210.5", "24.58", "1027.90", "-3.25", "-7", "0.007", "123456789012.25", "00012.50" };
@@ -763,6 +909,7 @@ static void t_estore(void)
 		CHECK(!o[0], "estore: \"%s\" is no value (%s)", none[i], o);
 	}
 	CHECK(estore_enc("0") / 16 == 0 && estore_enc("0.00") / 16 == 0 && estore_enc("0.1") / 16 != 0, "estore: zero is told from a value");
+	es_files();
 }
 
 static void t_rsbus(void)

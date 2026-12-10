@@ -13,6 +13,13 @@ The wired side is crafted frames (tests/corner_wire.py) from a second namespace.
 Test values only (stations 9003 / 8801, made-up plates, the test PANEL_KEY)."""
 import os, re, shlex, signal, socket, subprocess, sys, threading, time
 
+def nodoorid(l):   # the call's id at the end of DOOR lines (C lancap-events, WALLPAD_PROXY.md 7.5): checked in test-rec-netns.sh
+    f = l.split("|")
+    if f[0] == "DOOR" and len(f) > 1 and len(f) >= {"ring": 4, "end": 4, "talk": 5, "open": 5}.get(f[1], 99) and f[-1].isdigit():
+        return "|".join(f[:-1])
+    return l
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from corner_pad import Pad   # noqa: E402
@@ -101,7 +108,7 @@ class TPad:
                     break
                 continue
             with self.lock:
-                self.got.append((time.monotonic(), l))
+                self.got.append((time.monotonic(), nodoorid(l)))
         self.closed = True
 
     def lines(self, since=0.0):

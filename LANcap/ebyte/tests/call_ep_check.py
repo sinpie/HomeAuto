@@ -557,7 +557,7 @@ def check(d, events=False):
 
 def check_events(d, m, ids, gk, st, wp, ring, rx, rx_kind, gk_next, F):
     def pad_n(pat):
-        try: return sum(1 for l in open(d + "/pad.txt", errors="replace") if re.search(r"seq \d+: " + pat + "$", l.strip()))
+        try: return sum(1 for l in open(d + "/pad.txt", errors="replace") if re.search(r"seq \d+: " + pat + r"(\|\d+)?$", l.strip()))
         except OSError: return 0
     def until(f, t=5.0):
         end = time.monotonic() + t

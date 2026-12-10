@@ -571,9 +571,16 @@ def check(d):
     b0 = open(d + "/energy.bin", "rb").read()
     open(d + "/energy.bin", "wb").write(b0[:40] + bytes([b0[40] ^ 1]) + b0[41:])
     start("lancap.conf")
-    ok(until(lambda: "is not a file of this program or is damaged" in evlog(), 3), "a damaged file is not believed")
+    ok(until(lambda: "restored from its copy" in evlog(), 3), "a damaged file is restored from its copy")
+    stop()
+    ok(open(d + "/energy.bin", "rb").read() == b0 and open(d + "/energy.bin.bak", "rb").read() == b0, "both files right again")
+    open(d + "/energy.bin", "wb").write(b0[:40] + bytes([b0[40] ^ 1]) + b0[41:])
+    open(d + "/energy.bin.bak", "wb").write(b0[:50] + bytes([b0[50] ^ 1]) + b0[51:])
+    start("lancap.conf")
+    ok(until(lambda: "neither" in evlog() and "is a right file of this program" in evlog(), 3), "both damaged: neither is believed")
     stop()
     open(d + "/energy.bin", "wb").write(b0)
+    open(d + "/energy.bin.bak", "wb").write(b0)
 
     # ---------------------------------------------------------------- SERVER_PAGES=0: nothing on the wire
     print("== SERVER_PAGES=0: nothing on the wire", flush=True)
