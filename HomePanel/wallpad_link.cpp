@@ -484,6 +484,10 @@ void rsCommandStep() {
     cmdRequested = false;
     portEXIT_CRITICAL(&lock);
   };
+  if(attempts == 0 && !rsTx) {   // LANcap reads only (RSBUS_TX=0, kill switch): it would answer fail|tx
+    portENTER_CRITICAL(&lock); memcpy(rsWhy, "tx", 3); portEXIT_CRITICAL(&lock);
+    finish(false); return;
+  }
   if(attempts == 0) {   // not sent yet (LANcap's command queue may be full for a moment)
     if(now - startedAt > CMD_TOTAL_MS) { finish(false); return; }
     char line[2 * LANCAP_RS_PACKET_MAX + 24];
@@ -697,7 +701,7 @@ void rsLine(const char* s) {
   } else if(lancapRsResult(s, id, flag, why, sizeof(why))) {
     portENTER_CRITICAL(&lock);
     rsResultId = id; rsResult = flag ? 1 : 2;
-    memcpy(rsWhy, why, sizeof(rsWhy));
+    if(!flag) { why[sizeof(why) - 1] = 0; memset(rsWhy, 0, sizeof(rsWhy)); memcpy(rsWhy, why, strlen(why)); }
     portEXIT_CRITICAL(&lock);
   }
 }
@@ -1248,8 +1252,9 @@ void wallpadDiagnose(Print& out, const char* targetSsid, bool scan) {
   {   // the bus through LANcap: mode (CAPS has rs), its state (0 off 1 down 2 quiet 3 up), tx allowed, last failure
     char why[sizeof(rsWhy)];
     portENTER_CRITICAL(&lock); memcpy(why, rsWhy, sizeof(why)); portEXIT_CRITICAL(&lock);
+    const uint32_t seen = rsSeenAt, nowMs = millis();   // seen first: a newer value must not come after the clock
     out.printf("NET|rs|mode|%d|state|%u|tx|%d|ago_ms|%lu|last_fail|%s\n", rsMode, unsigned(rsState), rsTx,
-               rsSeenAt ? (unsigned long)(millis() - rsSeenAt) : 0UL, *why ? why : "-");
+               seen ? (unsigned long)(nowMs - seen) : 0UL, *why ? why : "-");
   }
   if(!useWifi) {
     out.printf("NET|eth|link|%d|ip|%s\n", ETH.linkUp(), ETH.localIP().toString().c_str());

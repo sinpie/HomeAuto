@@ -209,6 +209,17 @@ class EnergyTest(unittest.TestCase):
         self.assertEqual(self.ask(f'NEXT 3 {now} 111'), '-')
         self.assertEqual(self.ask(f'MISSING {now} 111'), '0')
 
+    def test_month_turned(self):
+        dec, jan = at(2026, 12, 31, 12), at(2027, 1, 1, 0, 10)
+        self.line('ENERGY|202612|E|500|66000|kWh'); self.line('ENERGY|202612|END|1')
+        self.line('ENERGY|202701|E|0|66010|kWh'); self.line('ENERGY|202701|END|1')
+        self.assertEqual(self.ask(f'MISSING {dec} 001'), '8')      # November was never read
+        self.assertEqual(self.ask(f'MISSING {jan} 001'), '0')      # December counts as read...
+        self.ask(f'TURNED {jan}')
+        self.assertEqual(self.ask(f'MISSING {jan} 001'), '8')      # ...until the month turned
+        self.line('ENERGY|202612|E|510|66010|kWh'); self.line('ENERGY|202612|END|1')
+        self.assertEqual(self.ask(f'MISSING {jan} 001'), '0')
+
     def test_month_without_day_one(self):
         now = at(2026, 12, 10, 12)
         self.line('EDAY|S|20261205|500|-|-|-|-')

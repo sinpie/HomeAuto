@@ -74,6 +74,8 @@ void energyStart(EnergyRequests& r, uint8_t skip = 0);
 // What is still missing at `now`, as step bits (same numbering): no EDAY for today (looked for from 01:05, when
 // LANcap has the day's first sample), a month that did not answer in full. Asked again every 30 min while the link
 // stays up (the panel's own timer); ELOG is never missing (LANcap pushes it).
+// The month turned: last month's figures were read while it still ran, so they count as missing until read again.
+void energyMonthTurned(EnergyStore& s, uint32_t now);
 uint8_t energyMissing(const EnergyStore& s, const EnergyCaps& caps, uint32_t now);
 // The command to send now, if any (nothing changes until energySent).
 bool energyNext(EnergyRequests& r, const EnergyStore& s, const EnergyCaps& caps, uint32_t ms, uint32_t now, char* out, size_t cap);

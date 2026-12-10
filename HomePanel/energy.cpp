@@ -305,6 +305,10 @@ int energyGraph(const EnergyStore& s, int k, uint32_t now, const EnergyView& v, 
 }
 
 void energyStart(EnergyRequests& r, uint8_t skip) { r = EnergyRequests{}; r.active = true; r.skip = skip; }
+void energyMonthTurned(EnergyStore& s, uint32_t now) {
+  const uint32_t last = prevYm(thisYm(now));
+  for(EnergyMonth& m : s.month) if(m.ym == last && m.state == MONTH_DONE) m.state = MONTH_PARTIAL;
+}
 uint8_t energyMissing(const EnergyStore& s, const EnergyCaps& caps, uint32_t now) {
   uint8_t missing = 0;
   if(caps.eday) {

@@ -237,7 +237,7 @@ class LancapProtoTest(unittest.TestCase):
         return bytes(body + [x & 0x7f]).hex()
 
     def test_rs_pairs(self):
-        q, r = self.rs([0xAE, 0x7C, 0x01, 0, 0, 0, 0]), self.rs([0xB0, 0x7C, 0x01, 0x01, 23, 21, 0x7f])
+        q, r = self.rs([0xAE, 0x7C, 0x01, 0, 0, 0, 0]), self.rs([0xB0, 0x7C, 0x01, 0x01, 23, 21, 0xFF])   # FF as on the bus
         self.assertEqual(self.h.ask(f'RSP RS|P|{q}|{r}'), f'OK {q} {r}')
         ring = self.rs([0xA1, 0x32, 0x00])
         self.assertEqual(self.h.ask(f'RSP RS|P|{ring}|-'), f'OK {ring} -')
@@ -252,7 +252,6 @@ class LancapProtoTest(unittest.TestCase):
                'RS|P|ae7c|-',                     # too short
                'RS|P|' + self.rs([0xCC] + [1] * 24) + '|-',   # too long
                'RS|P|' + self.rs([0x2E, 0x7C, 0x01]) + '|-',  # no header byte
-               'RS|P|' + self.rs([0xAE, 0xFC, 0x01]) + '|-',  # a header byte inside
                f'RS|X|{q}|{r}']
         for b in bad:
             self.assertEqual(self.h.ask(f'RSP {b}'), 'BAD', b)

@@ -54,6 +54,7 @@ int main() {
     else if(cmd == "EPOCH") { unsigned long d; in >> d; std::cout << energyEpochOf(uint32_t(d)) << "\n"; }
     else if(cmd == "DAYS") { unsigned long m; in >> m; std::cout << energyDaysIn(uint32_t(m)) << "\n"; }
     else if(cmd == "START") { unsigned skip = 0; in >> skip; energyStart(r, uint8_t(skip)); std::cout << "ok\n"; }
+    else if(cmd == "TURNED") { unsigned long now; in >> now; energyMonthTurned(*s, uint32_t(now)); std::cout << "ok\n"; }
     else if(cmd == "MISSING") {
       unsigned long now; std::string c; in >> now >> c;
       const EnergyCaps caps = {c[0] == '1', c[1] == '1', c[2] == '1'};

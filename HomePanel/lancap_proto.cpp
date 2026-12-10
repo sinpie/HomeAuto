@@ -187,13 +187,14 @@ bool lancapVideoOpen(uint8_t* rec, size_t n, uint32_t seq, const LancapVideoCryp
 
 // ---- RS485 bus lines ----
 namespace {
-// One packet from hex: 3..LANCAP_RS_PACKET_MAX bytes, a header byte (>= 0x80) first, 7-bit bytes after it, XOR checksum.
+// One packet from hex: 3..LANCAP_RS_PACKET_MAX bytes, a header byte (>= 0x80) first, XOR checksum. Bytes after the
+// header may be anything (a heating reply carries FF, meter digits are BCD up to 99).
 bool rsPacket(const char* hex, size_t hexLen, uint8_t* out, int& n) {
   if(hexLen % 2 || hexLen < 6 || hexLen > 2 * LANCAP_RS_PACKET_MAX || !fromHex(hex, hexLen, out)) return false;
   n = int(hexLen / 2);
   if(out[0] < 0x80) return false;
   uint8_t x = 0;
-  for(int i = 0; i < n - 1; ++i) { if(i && out[i] >= 0x80) return false; x ^= out[i]; }
+  for(int i = 0; i < n - 1; ++i) x ^= out[i];
   return (x & 0x7F) == out[n - 1];
 }
 bool decimal(const char* s, size_t n, size_t maxDigits, uint32_t& out) {

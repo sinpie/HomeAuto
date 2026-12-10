@@ -52,7 +52,9 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
   한 번만 보냄(버스 타이밍·다시 보내기·승인 범위 재검사는 LANcap). 성공은 `RS|R|<id>|ok`(장치가 확인함)로만, 20초 안에 답이 없으면 실패 표시.
   `RS|S`가 `quiet`(포트는 열렸으나 조용)이면 "LANcap 버스 응답 대기". `RS|S`가 `down`/`off`이거나 45초 동안 RS 줄이 없거나, `rs`가 없거나
   LANcap 링크가 끊기면 EW11 경로로 돌아가고, `up`/`quiet`가 다시 오면 RS 경로로. 두 경로로 동시에 보내지 않음.
-  줄 해석은 `lancap_proto.cpp`(PC 테스트 포함). 규격: `LANcap/ebyte/WALLPAD_PROXY.md` 7.4. **실제 `rs` 보드에서는 아직 미확인.**
+  줄 해석은 `lancap_proto.cpp`(PC 테스트 포함). 규격: `LANcap/ebyte/WALLPAD_PROXY.md` 7.4. LANcap이 읽기 전용(`RS|S`의 tx 0)이면 버스는 계속
+  LANcap으로 읽고 명령은 보내지 않고 바로 실패 처리. 설정 화면 첫 칸은 `RS485 LANcap` / `LANcap 경유 · 패킷 n`.
+  실제 보드에서 확인(2026-12-10): 난방 값 수신, 설정 온도 명령 2건이 각각 1.5초 안에 `ok`. 조명·콘센트·환기·가스 명령과 `quiet`/`down` 전환은 실기기 미확인.
 - **안드로이드 탭(선택, `android/`)**: 같은 화면을 태블릿에서. EW11·LANcap에 P4와 나란히 접속(EW11은 두 클라이언트에
   같은 버스 데이터를 줌, 실측). 디버그는 127.0.0.1:8890 + `adb forward`. 자세한 것은 [android/README.md](../android/README.md).
 - **디버그**: 같은 USB 시리얼로 화면 캡처(`SHOT`), 터치 흉내(`TAP|x|y`), 상태 조회(`NET`, `DEV`, `ASSETS`),

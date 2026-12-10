@@ -2231,17 +2231,19 @@ void energyTick(bool connected) {
   // All of it again on a new day (from 01:05) and at once on a new month (last month's figure was read while that
   // month still ran). A round still running: after it.
   static uint32_t dayKey = 0, monthKey = 0, missingAt = 0;
+  static uint8_t missingRounds = 0;   // per day: a month the server does not have is not asked for without end
   const uint32_t key = energyYmd(now - 3900), month = energyYmd(now) / 100;
   if(!dayKey) { dayKey = key; monthKey = month; missingAt = millis(); }
   if((key != dayKey || month != monthKey) && !energyReq.active) {
-    energyStart(energyReq); dayKey = key; monthKey = month; missingAt = millis();
+    if(month != monthKey) energyMonthTurned(*energy, now);
+    energyStart(energyReq); dayKey = key; monthKey = month; missingAt = millis(); missingRounds = 0;
   }
   // The link stays up for days: what did not arrive (no EDAY for today, a month that failed) is asked again every
   // 30 min, only that.
   if(!energyReq.active && millis() - missingAt > 30u * 60 * 1000) {
     missingAt = millis();
     const uint8_t missing = energyMissing(*energy, energyCaps, now);
-    if(missing) energyStart(energyReq, uint8_t(~missing));
+    if(missing && missingRounds < 6) { ++missingRounds; energyStart(energyReq, uint8_t(~missing)); }
   }
 }
 const char* energyUnit(const char* u) {   // as shown: m3 -> ㎥
@@ -2398,7 +2400,9 @@ void drawSettings() {
   uint16_t ink[3];
   if(wallpad.viaLancap) snprintf(top[0], sizeof(top[0]), "RS485 LANcap");
   else snprintf(top[0], sizeof(top[0]), "RS485 %s", *WALLPAD_HOST ? WALLPAD_HOST : "-.-.-.-");
-  if(wallpad.state==WALLPAD_CONNECTED) {
+  if(wallpad.viaLancap && wallpad.state==WALLPAD_CONNECTED) {   // no link of its own: the panel's Wi-Fi signal says nothing here
+    snprintf(bottom[0], sizeof(bottom[0]), "LANcap 경유 · 패킷 %lu", (unsigned long)(wallpad.packets % 10000));
+  } else if(wallpad.state==WALLPAD_CONNECTED) {
     char medium[16];
     if(wallpad.wifi) snprintf(medium, sizeof(medium), "WiFi %ddBm", wallpad.rssi); else snprintf(medium, sizeof(medium), "유선");
     snprintf(bottom[0], sizeof(bottom[0]), "%s · 패킷 %lu", medium, (unsigned long)(wallpad.packets % 10000));
