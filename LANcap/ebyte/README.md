@@ -93,6 +93,23 @@ TX20U면 선로 전체(약 94 Mbit/s)를 Wi-Fi로 실시간 전송할 수 있습
 
 **주의:** 보드가 꺼지거나 재부팅되면 브리지가 없으므로 **월패드와 아파트 망 연결이 끊깁니다**(바이패스 회로 없음).
 
+## 프로그램과 소스 위치 (2026-12-10)
+
+| 폴더 | 내용 |
+|---|---|
+| `events/` | `lancap-events`(C): 캡처, 패드 링크, 엘리베이터 조회·호출, 공동현관·차량 이벤트, 통화 기록, 단지 서버 페이지. `lancap-ctl.c` |
+| `relay/` | `lancap-relay`(C): 두 유선 포트 사이의 L2 중계와 브로커 링크(엘리베이터 캐시, 등록, 공동현관 통화 응답) |
+| `wifi/` | `lancap-wifi`(C): 집 Wi-Fi에 못 붙을 때 설정용 망 |
+| `common/` | 공용 코드(SHA-256, 버퍼, 설정 파일, 자식 프로세스, 저장, 로그, TCP 조립) |
+| `rootfs/overlay/` | 보드에 그대로 올라가는 파일. `usr/local/sbin`의 Perl `lancap-events`·`lancap-ctl`·`lancap-wifi`는 C 바이너리가 있으면 넘겨주는 예비 구현 |
+| `scripts/` | 빌드(`build-*.sh`), 이미지(`make-rootfs.sh`), netns 시험(`test-*-netns.sh`) |
+| `tests/` | 시험용 가짜 패드·서버·검사 스크립트 |
+| `ota/` | 전체 이미지 OTA와 파일 배포(`lancap_deploy.py`) |
+
+문서: 현재 상태·이력 [STATUS.md](STATUS.md), 빌드·배포 [BUILD.md](BUILD.md), 패드 줄 형식 [WALLPAD_PROXY.md](WALLPAD_PROXY.md),
+브로커 [BROKER.md](BROKER.md), 공동현관 통화 [INTERCOM_RELAY.md](INTERCOM_RELAY.md), 엘리베이터 [ELEVATOR_PROTOCOL.md](ELEVATOR_PROTOCOL.md),
+Wi-Fi 설정 망 [WIFI_SETUP.md](WIFI_SETUP.md), 전력 [POWER.md](POWER.md), OTA [OTA.md](OTA.md).
+
 ## SDK 코드에서 확인한 사실 (커밋 3a2e0ddf)
 
 - 보드 DTS `rk3506g-ebyte-sd-v10-sdmmc.dts`: `model = "EBYTE RK3506G(QFN128) V10 Board"`.

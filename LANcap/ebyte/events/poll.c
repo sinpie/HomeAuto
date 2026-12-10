@@ -25,6 +25,8 @@ int POLL_ON, POLL_SEC, POLL_FAST, POLL_HOLD, POLL_VIEW, PBASE, CALL_ON;
 long POLL_NEXT;
 char POLL_OFF[200];
 static int poll_fails;
+static long poll_off_at;   /* when the failures switched the poll off: one try again every POLL_RETRY_S */
+#define POLL_RETRY_S 1800
 
 enum { C_IDLE, C_SYN, C_SENT };
 static int c_state = C_IDLE, c_port, c_got, c_fin, c_finseen, c_kind_call, got_call;
@@ -235,6 +237,7 @@ static void poll_fail(const char *why)
 	poll_fails++;
 	if (poll_fails >= 5) {
 		snprintf(POLL_OFF, sizeof POLL_OFF, "%d failures in a row (last: %s)", poll_fails, why);
+		poll_off_at = mono_s();
 		logmsg("poll switched off: %s", POLL_OFF);
 		return;
 	}
@@ -322,6 +325,13 @@ const char *poll_mode(void)
 {
 	if (!POLL_ON)
 		return "off";
+	/* Off after failures in a row (the server was away): one status poll again every half hour, so the elevator
+	 * comes back by itself (user 2026-12-10). One more failure switches it off again for the next half hour. */
+	if (POLL_OFF[0] && strstr(POLL_OFF, "failures in a row") && mono_s() - poll_off_at >= POLL_RETRY_S) {
+		logmsg("poll: trying again after %d min off", POLL_RETRY_S / 60);
+		POLL_OFF[0] = 0;
+		poll_fails = 4;
+	}
 	if (POLL_OFF[0] || kill_switch())
 		return "off";
 	if (!NCONNS)

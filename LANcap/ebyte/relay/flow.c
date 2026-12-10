@@ -366,6 +366,10 @@ void broker_tick(void)
 		for (struct leg *l = &fl->c; l; l = l == &fl->c ? &fl->r : NULL) {
 			if (!l->synsent || !l->rto_at || t < l->rto_at)
 				continue;
+			/* the peer's window is closed: these are window probes, not lost segments. A peer that is alive but busy
+			 * is not reset for it (the idle limit still ends a dead one). */
+			if (l->syn_acked && !l->peer_win && l->tries)
+				l->tries--;
 			if (++l->tries > TRIES_MAX && (fl->take == T_TAKEN || fl->own_c) && l == &fl->r) {   /* the wallpad is silent: */
 				fl->r_dead = 1;                                                                  /* its side is over */
 				l->fin_rcvd = l->fin_sent = l->fin_acked = 1;

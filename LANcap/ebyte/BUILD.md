@@ -87,8 +87,30 @@ README.md의 "빌드 순서"를 실제로 돌린 절차와 함정까지 합친 �
    mount -o remount,ro /
    systemctl daemon-reload && systemctl restart lancap-events
    ```
-3. `perl -c /usr/local/sbin/lancap-events`로 문법 확인, `journalctl -u lancap-events`로 동작 확인.
+3. `journalctl -u lancap-events`와 `lancap-ctl`로 동작 확인(지금 도는 것은 C 바이너리 `lancap-events-c`; Perl 스크립트를 고쳤다면 `perl -c`로 문법 확인).
 4. 무선으로 올린 변경도 키트 소스에 이미 있어야 하고, 다음 전체 이미지에 같은 내용이 들어갑니다.
+
+## C 프로그램 빌드·시험 (2026-12-10)
+
+`lancap-events`·`lancap-ctl`(`events/`), `lancap-wifi`(`wifi/`), `lancap-relay`(`relay/`)는 C입니다. 공용 코드는 `common/`. 산출물은 `work/`(git 제외).
+
+| 스크립트 | 모드 | 산출물 |
+|---|---|---|
+| `scripts/build-events.sh` | (없음)=보드, `host`, `asan`, `test`(단위 시험 실행) | `work/events-build/lancap-events`, `lancap-ctl`, `-host`, `-asan` |
+| `scripts/build-relay.sh` | (없음)=보드, `host`, `asan`, `unit`(단위 시험 실행) | `work/relay-build/lancap-relay`, `-host`, `-asan` |
+| `scripts/build-wifi.sh` | (없음)=보드, `host`, `asan` | `work/wifi-build/lancap-wifi`, `-host`, `-asan` |
+
+- 보드용은 SDK 툴체인(armhf, 정적 링크)으로 만들고 **WSL의 builder 사용자로** 돌립니다: `su builder -c "bash scripts/build-events.sh board"`.
+  root로 돌리면 새 바이너리가 생기지 않습니다(전에 낡은 바이너리를 배포한 적 있음).
+- EUC-KR 표(`events/euckr.c`용)는 빌드 때 `scripts/gen-euckr.py`가 파이썬 cp949 코덱에서 만듭니다(저장소에 두지 않음).
+- 시험: `scripts/test-*-netns.sh` 26개(WSL root, `flock /tmp/lancap-netns.lock` 아래에서 하나씩). `EVENTS_CMD`·`CTL_CMD`·`WIFI_CMD`로 시험할
+  구현(Perl, C, ASan)을 고릅니다. 예: `EVENTS_CMD=$PWD/work/events-build/lancap-events-asan CTL_CMD=$PWD/work/events-build/lancap-ctl-host bash scripts/test-pages-netns.sh`.
+  시험 도중에 다시 빌드하면 돌던 시험이 깨집니다.
+- 배포: `ota/lancap_deploy.py`가 오버레이 파일과 함께 위 보드용 바이너리 4개를 올립니다(`lancap-events-c`, `lancap-ctl-c`, `lancap-wifi-c`, `lancap-relay`).
+  `scripts/make-rootfs.sh`도 같은 4개를 이미지에 넣습니다(빌드되어 있을 때).
+- 배포 뒤: 서비스 재시작(`lancap-relay`를 다시 시작하면 월패드 통신이 몇 초 끊김), `mount -o remount,ro /`, `journalctl -u lancap-events`와 `lancap-ctl`로 확인.
+  `/var/lib/lancap`은 별도 파티션(읽기 전용)이라 `local.conf`를 손으로 고칠 때는 그 파티션을 잠깐 rw로.
+- Perl로 되돌리기: `touch /run/lancap-use-perl` 뒤 서비스 재시작.
 
 ## 확인 (보드에서, 읽기 전용)
 
