@@ -1297,6 +1297,10 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             stepper(com.homepanel.tab.Chime.NAMES[cfg.chimeTune.coerceIn(0, com.homepanel.tab.Chime.NAMES.size - 1)], if (cfg.chimeOn) TEXT else FAINT,
                 { c.setChime(cfg.chimeTune - 1, cfg.chimeVolume) }, { c.setChime(cfg.chimeTune + 1, cfg.chimeVolume) }, 150f)
             rowEnd()
+            rowLabel(IconId.BELL, "내 벨소리 파일", cfg.chimeFile.ifEmpty { "mp3 같은 음악 파일을 벨소리로 씀" }, if (cfg.chimeOn) MUTED else FAINT)
+            p.button(x + w - 132, ry + 8, 100, 48, "선택", WHITE, 34, TEXT)
+            p.hitFlash(x + w - 140, ry + 2, 116, 60, x + w - 132, ry + 8, 100, 48) { _, _ -> c.pickChimeFile() }
+            rowEnd()
             rowLabel(IconId.BELL, "벨소리 볼륨", "태블릿 벨 볼륨 안에서의 크기", if (cfg.chimeOn) MUTED else FAINT)
             stepper("${cfg.chimeVolume}%", if (cfg.chimeOn) TEXT else FAINT, { c.setChime(cfg.chimeTune, cfg.chimeVolume - 10) }, { c.setChime(cfg.chimeTune, cfg.chimeVolume + 10) })
             rowEnd()

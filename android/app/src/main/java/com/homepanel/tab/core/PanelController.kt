@@ -79,6 +79,7 @@ interface PanelHost {
     fun bridgeOut(line: String)           // to the USB-bridge equivalent (debug port client), e.g. "CMD|E|call"
     fun ringtone(on: Boolean)             // visitor-call chime; called every tick, acts on a change
     fun chimeSetup(tune: Int, volume: Int, preview: Boolean) {}   // which ringtone, how loud (10..100), play it once
+    fun pickChimeFile() {}                // the system's file picker for a music file; then setChime(Chime.CUSTOM, ..)
     fun joinSetupWifi(ssid: String, psk: String)   // LANcap's setup network for the app alone: answer with wifi.setupNetwork()
     fun leaveSetupWifi()
     fun pickerClosed() {}                 // the location map is off the screen: its tiles can go
@@ -406,6 +407,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     fun energyLog() = if (demo) demoElog else elog
     var elogState = ""; private set                     // "" not asked, wait, ok, fail:<why>
     private var elogAsked = -1L
+    private var capsSession = -1L                       // the session lancapCaps is from
     private var rsSubbed = -1L    // the session RS|SUB|1 went out in (asked again each tick until the queue took it)
     private fun rsSubscribe() { if (rsSubbed != lancap.sessions && lancap.send(LancapLink.rsSubCommand(true))) rsSubbed = lancap.sessions }
     private var rsSession = -1L   // the LANcap session whose CAPS had `rs` (the bus comes through it)
@@ -423,6 +425,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         elogAsked = lancap.sessions
         if ("elog" in caps && lancap.send("ELOG|${elog.newest()}")) elogState = "wait"
         energyAsk.clear(); energyWaiting = ""; energyBusyRetry = false; energyRetried = false
+        energyTried.clear()    // a history month that failed is asked again on a new link
         energyRefreshAt = 0L   // the day starts and the month figures: at the next tick
         if (page == Page.ENERGY) dirty = true
     }
@@ -960,6 +963,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         host.chimeSetup(config.chimeTune, config.chimeVolume, config.chimeOn && activeRing < 0)
         dirty = true
     }
+    fun pickChimeFile() = host.pickChimeFile()
     fun setTalkVolume(v: Int) { config.talkVolume = v; VideoLink.talkGain = (config.talkVolume / 100f).let { it * it }; dirty = true }
     /** Meter k is posted once a day just after midnight, so what shows as today's use is yesterday's. Learned from
      *  the readings and kept; until a day has shown it, from today's readings so far. */
@@ -1219,7 +1223,12 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             fromLancap && l.startsWith("HIST|") -> { histLine(l); return }
             fromLancap && l.startsWith("NOTICE|") -> { noticeRaw.addLast(l); while (noticeRaw.size > NOTICE_RAW_MAX) noticeRaw.removeFirst(); return }
             fromLancap && l.startsWith("CAPS|") -> {   // CAPS|<version>|<feature>,<feature>..
-                lancapCaps = l.split('|').getOrNull(2)?.split(',')?.filter { it.isNotEmpty() }?.toSet() ?: emptySet(); dirty = true
+                // a second CAPS line in the same session adds to the first (the list may outgrow one 63-byte line)
+                val got = l.split('|').getOrNull(2)?.split(',')?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
+                val before = lancapCaps
+                if (before != null && capsSession == lancap.sessions) { if (!before.containsAll(got)) { elogAsked = -1L; histAsked = -1L; energyRefreshAt = 0L }; lancapCaps = before + got }
+                else lancapCaps = got
+                capsSession = lancap.sessions; dirty = true
                 // The bus through LANcap when it has the feature (WALLPAD_PROXY.md 7.4); otherwise the EW11, if one is set.
                 val rs = "rs" in lancapCaps!!
                 wallpadLink.rsMode(rs)

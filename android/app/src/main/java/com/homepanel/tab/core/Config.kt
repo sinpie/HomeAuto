@@ -22,6 +22,14 @@ class Config(private val p: SharedPreferences) : LocationStore {
     var recordOn: Boolean get() = p.getBoolean("record_on", true); set(v) { p.edit().putBoolean("record_on", v).apply() }
     // Ringtone (index of Chime.NAMES), its level and the caller's voice level in percent of the tablet's own volume
     var chimeTune: Int get() = p.getInt("chime_tune", 0); set(v) { p.edit().putInt("chime_tune", v).apply() }
+    /** Once: the list lost its second entry (ding dong, 2026-12-11), so a saved choice after it moves up one. */
+    fun migrateChime() {
+        if (p.getInt("chime_list", 1) >= 2) return
+        val t = p.getInt("chime_tune", 0)
+        p.edit().putInt("chime_tune", if (t >= 2) t - 1 else 0).putInt("chime_list", 2).apply()
+    }
+    // the name of the music file the user picked as ringtone (the copy is files/ringtone), "" = none
+    var chimeFile: String get() = p.getString("chime_file", "") ?: ""; set(v) { p.edit().putString("chime_file", v).apply() }
     var chimeVolume: Int get() = p.getInt("chime_volume", 100).coerceIn(10, 100); set(v) { p.edit().putInt("chime_volume", v.coerceIn(10, 100)).apply() }
     var talkVolume: Int get() = p.getInt("talk_volume", 100).coerceIn(10, 100); set(v) { p.edit().putInt("talk_volume", v.coerceIn(10, 100)).apply() }
     // Meter k's readings come once a day just after midnight (then "today" is yesterday's use): 1 yes, 0 no, -1 not seen yet

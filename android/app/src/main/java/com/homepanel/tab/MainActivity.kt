@@ -98,7 +98,7 @@ class MainActivity : ComponentActivity(), PanelHost {
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
         controller = PanelController(WallpadLink(net), LancapLink(net), weather, SkyCache(), config, this, calls, video, java.io.File(filesDir, "energy_months.txt"))
-        chime.tune = config.chimeTune; chime.volume = config.chimeVolume
+        config.migrateChime(); chime.customFile = ringFile; chime.tune = config.chimeTune; chime.volume = config.chimeVolume; chime.warm()
         com.homepanel.tab.link.VideoLink.talkGain = (config.talkVolume / 100f).let { it * it }
         debug = DebugServer { line -> debugLine(line) }
         debug.start()
@@ -133,6 +133,31 @@ class MainActivity : ComponentActivity(), PanelHost {
     override fun bridgeOut(line: String) = debug.broadcast(line)
     private val chime = Chime { resources.openRawResource(R.raw.ring).use { it.readBytes() } }
     override fun ringtone(on: Boolean) = chime.set(on)
+    // The user's own ringtone: picked with the system's file picker (no storage permission needed), copied into the
+    // app's files (20 MB at most) so it is still there after the original moves.
+    private val ringFile by lazy { java.io.File(filesDir, "ringtone") }
+    private val pickRing = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        Thread({
+            var name = ""
+            val ok = try {
+                contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { q -> if (q.moveToFirst()) name = q.getString(0) ?: "" }
+                val tmp = java.io.File(filesDir, "ringtone.tmp")
+                var total = 0L
+                contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { out ->
+                    val buf = ByteArray(65536)
+                    while (true) { val n = input.read(buf); if (n < 0) break; total += n; if (total > 20L * 1024 * 1024) break; out.write(buf, 0, n) }
+                } }
+                if (total in 1..20L * 1024 * 1024) tmp.renameTo(ringFile) else { tmp.delete(); false }
+            } catch (e: Exception) { android.util.Log.w("HomePanel", "ringtone file: $e"); false }
+            runOnUiThread {
+                if (ok) { controller.config.chimeFile = name.ifEmpty { "음악 파일" }.take(60); controller.setChime(Chime.CUSTOM, controller.config.chimeVolume) }
+                else controller.notice("벨소리 파일을 가져오지 못했습니다 (20MB 이하의 음악 파일)")
+                controller.refresh()
+            }
+        }, "ringtone-copy").start()
+    }
+    override fun pickChimeFile() { try { pickRing.launch(arrayOf("audio/*")) } catch (e: Exception) { controller.notice("파일 선택 화면을 열 수 없습니다") } }
     override fun chimeSetup(tune: Int, volume: Int, preview: Boolean) { chime.tune = tune; chime.volume = volume; if (preview) chime.preview() }
 
     // LANcap's Wi-Fi setup network, joined for this app alone (Android 10+: no internet, the user confirms in a system
