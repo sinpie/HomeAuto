@@ -76,21 +76,24 @@ class EnergyLog(private val max: Int = 600) {
         var firstAt = 0L
         // the server updates: (time first seen, value)
         var upAt = 0L; var upV = Double.NaN; var prevUpAt = 0L; var prevUpV = Double.NaN; var updates = 0
-        var base = Double.NaN; var baseAfter = Double.NaN; var afterAt = 0L
+        var base = Double.NaN; var baseAt = 0L; var baseAfter = Double.NaN; var afterAt = 0L
         for (s in samples) {
             val x = s.v[k]
             if (x.isNaN()) continue
             if (firstAt == 0L) { firstAt = s.at; upAt = s.at; upV = x }
             else if (x != latest) { prevUpAt = upAt; prevUpV = upV; upAt = s.at; upV = x; updates++ }
-            if (s.at < midnight) base = x else if (baseAfter.isNaN()) { baseAfter = x; afterAt = s.at }
+            if (s.at < midnight) { base = x; baseAt = s.at } else if (baseAfter.isNaN()) { baseAfter = x; afterAt = s.at }
             prev = latest; latest = x; seenAt = s.at
         }
         if (firstAt == 0L) return null
+        // The last sample before midnight is the day's start only when it is from the hour before it: after a gap in
+        // the samples the day's own start value (EDAY) is the better one.
+        if (!base.isNaN() && !dayStart.isNaN() && midnight - baseAt > 3600) base = Double.NaN
         val since = if (!base.isNaN() || !dayStart.isNaN()) 0L else afterAt
         val todayBase = if (!base.isNaN()) base else if (!dayStart.isNaN()) dayStart else baseAfter
         return EnergyView(latest, seenAt, upAt, updates > 0, !prev.isNaN() && prev == latest,
             if (updates >= 1) upV - prevUpV else Double.NaN, if (updates >= 1) upAt - prevUpAt else 0L, updates >= 2,
-            if (seenAt >= midnight && !todayBase.isNaN()) latest - todayBase else Double.NaN, since)
+            if (seenAt >= midnight && !todayBase.isNaN() && latest >= todayBase) latest - todayBase else Double.NaN, since)   // a meter that went down: not known
     }
 
 

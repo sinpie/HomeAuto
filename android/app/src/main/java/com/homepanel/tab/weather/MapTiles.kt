@@ -60,7 +60,7 @@ class MapTiles(private val onTile: () -> Unit) {
             pending += k
         }
         pool.execute {
-            val b = try { fetch(z, x, y) } catch (_: Exception) { null }
+            val b = try { fetch(z, x, y) } catch (_: Throwable) { null }   // out of memory while decoding too: the tile must leave `pending`
             synchronized(pending) { pending -= k; if (b == null) failedAt[k] = System.currentTimeMillis() else failedAt.remove(k) }
             if (b != null) { cache.put(k, b); error = "" }
             onTile()

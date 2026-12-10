@@ -151,7 +151,11 @@ class WallpadLink(private val net: NetworkInfo) {
     }
 
     // The snapshot is immutable (every change makes a new one, lists included): handed out as it is.
-    fun snapshot(): WallpadSnapshot = synchronized(lock) { shared }
+    private var pktCount = 0L; private var pktAt = 0L   // under lock
+    fun snapshot(): WallpadSnapshot = synchronized(lock) {
+        if (shared.packets != pktCount) shared = shared.copy(packets = pktCount, lastPacketAt = pktAt)
+        shared
+    }
     fun target(): String = if (host.isEmpty()) "" else host
 
     // ---------------- parsing (package-visible for tests) ----------------
@@ -320,7 +324,7 @@ class WallpadLink(private val net: NetworkInfo) {
         val now = nowMs()
         val packet = p.copyOf(n)
         synchronized(lock) {
-            shared = shared.copy(packets = shared.packets + 1, lastPacketAt = now)
+            pktCount++; pktAt = now   // not a snapshot copy per packet: put in when a snapshot is asked for
             if (packet[0] == 0xB0) deviceReply(packet, n, now) else wallpadPacket(packet, n, now)
         }
     }
@@ -468,7 +472,8 @@ class WallpadLink(private val net: NetworkInfo) {
                 toSend?.let { output!!.write(it); output!!.flush() }
                 // Short waits only while they matter: a command waiting for a free bus slot, or a packet whose end is
                 // found by the line going idle (30 ms). Otherwise the bus's own bytes wake the read (it talks all the time).
-                val want = if (cmdRequested || len != 0) 5 else 20
+                // A packet waiting for its end is looked at once, when the 30 ms are over (not every 5 ms).
+                val want = if (cmdRequested) 5 else if (len != 0 && nowMs() - lastByte <= 30) (31 - (nowMs() - lastByte)).toInt().coerceIn(1, 31) else 20   // a piece idle did not settle waits for bytes
                 if (want != timeout) { socket?.soTimeout = want; timeout = want }
                 val n = try { input!!.read(chunk) } catch (_: SocketTimeoutException) { 0 }
                 if (n < 0) { close(); continue }   // EW11 closed the connection

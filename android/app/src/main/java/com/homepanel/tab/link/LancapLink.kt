@@ -175,7 +175,8 @@ class LancapLink(private val net: NetworkInfo) {
     // LANcap -> UI. The UI takes up to 32 lines a tick (250 ms); when it falls behind the reader waits (the lines stay
     // in TCP) instead of dropping one: a lost DOOR|end or RES would leave a call on screen.
     private val events = ArrayBlockingQueue<String>(64)
-    private val commands = ArrayBlockingQueue<String>(12)  // UI -> link, small and flushed on every connect
+    private class Cmd(val session: Long, val text: String)   // a command belongs to the session it was asked in
+    private val commands = ArrayBlockingQueue<Cmd>(12)  // UI -> link, small and flushed on every connect
     private var thread: Thread? = null
     private val random = SecureRandom()
 
@@ -209,14 +210,14 @@ class LancapLink(private val net: NetworkInfo) {
         if (lines.isEmpty() || lines.any { it.isEmpty() || it.length >= LINE }) return false
         if (!synchronized(lock) { status.connected }) return false
         if (commands.remainingCapacity() < lines.size) return false   // one producer (the UI thread): room stays
-        lines.forEach { commands.offer(it) }
+        val n = sessions; lines.forEach { commands.offer(Cmd(n, it)) }
         return true
     }
     /** Queue one command for the live link; false when not connected or the queue is full. */
     fun send(text: String): Boolean {
         if (text.isEmpty() || text.length >= LINE) return false
         if (!synchronized(lock) { status.connected }) return false
-        return commands.offer(text)
+        return commands.offer(Cmd(sessions, text))
     }
 
     private fun set(connected: Boolean, peer: String) = synchronized(lock) { status = status.copy(connected = connected, peer = peer) }
@@ -237,10 +238,11 @@ class LancapLink(private val net: NetworkInfo) {
         while (true) {
             val cmd = try { commands.take() } catch (_: InterruptedException) { return }
             val s = live ?: continue   // no link: dropped, never sent later
+            if (cmd.session != sessions) continue   // asked before the link was made again: not this session's
             try {
                 synchronized(s) {
                     if (!s.authed) return@synchronized
-                    val frame = commandFrame(cmd, ++s.txSeq, s.txEnc!!, s.txMac!!) + "\n"
+                    val frame = commandFrame(cmd.text, ++s.txSeq, s.txEnc!!, s.txMac!!) + "\n"
                     s.output.write(frame.toByteArray()); s.output.flush()
                 }
             } catch (_: Exception) { try { s.socket.close() } catch (_: Exception) {} }   // the reader sees it and redials
@@ -248,18 +250,18 @@ class LancapLink(private val net: NetworkInfo) {
     }
     // One line (without \r\n) within timeoutMs. null: timeout, closed, or longer than cap-1.
     private fun readLine(s: Session, cap: Int, timeoutMs: Long): String? {
-        val sb = StringBuilder()
+        val sb = StringBuilder(FRAME)
         val start = nowMs()
-        while (nowMs() - start < timeoutMs) {
+        while (true) {
             val ch = try { s.input.read() } catch (_: SocketTimeoutException) { -2 }
             if (ch == -1) return null
+            if (nowMs() - start >= timeoutMs) return null   // each byte: a peer dripping bytes must not hold a handshake step
             if (ch == -2) continue
             if (ch == '\r'.code) continue
             if (ch == '\n'.code) return sb.toString()
             if (sb.length >= cap - 1) return null
             sb.append(ch.toChar())
         }
-        return null
     }
     private fun handshake(s: Session, key: ByteArray): Boolean {
         val hello = readLine(s, FRAME, STEP_MS) ?: return false
@@ -341,8 +343,8 @@ class LancapLink(private val net: NetworkInfo) {
                     redialFlag = false
                     commands.clear()
                     s.authed = true
+                    sessions++   // before the writer can see the session: what was asked earlier is not this one's
                     live = s
-                    sessions++
                     set(true, from.hostAddress ?: "")
                     var seq = 1L
                     while ((rt != null || net.up()) && !redialFlag && gen == configGen) {   // redial is noticed at the next line (PING every 10 s)

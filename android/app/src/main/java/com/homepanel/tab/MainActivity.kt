@@ -98,7 +98,7 @@ class MainActivity : ComponentActivity(), PanelHost {
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
         controller = PanelController(WallpadLink(net), LancapLink(net), weather, SkyCache(), config, this, calls, video)
-        debug = DebugServer(config.debugPort) { line -> debugLine(line) }
+        debug = DebugServer { line -> debugLine(line) }
         debug.start()
         controller.start()
         val moon = MoonRender(assets)

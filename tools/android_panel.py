@@ -1,6 +1,7 @@
 """PC tool for the Android tablet panel (android/): settings push and the debug port.
 
-The tablet app listens on 127.0.0.1:8890 on the tablet only; `adb forward` makes it reachable from this PC.
+The tablet app listens on a local socket (homepanel-debug) that only adb may open; `adb forward` puts it on
+127.0.0.1:8890 of this PC.
 Nothing private is in the APK: the EW11 address, LANcap key and the configured place are read here from
 HomePanel/local_config.h (not in git) and pushed into the app's private storage; LANcap's Wi-Fi setup network
 password (SETUP_PSK) from LANcap/ebyte/local.env (not in git), when it is there.
@@ -21,7 +22,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEBUG_PORT = 8890
+DEBUG_PORT = 8890                 # on this PC; on the tablet the app listens on a local socket only adb may open
+DEBUG_SOCKET = 'homepanel-debug'
 
 
 def adb(serial, *args, **kw):
@@ -80,7 +82,7 @@ def config_lines(values):
 
 class Link:
     def __init__(self, serial=None, port=DEBUG_PORT):
-        adb(serial, 'forward', f'tcp:{port}', f'tcp:{port}', capture_output=True)
+        adb(serial, 'forward', f'tcp:{port}', f'localabstract:{DEBUG_SOCKET}', capture_output=True)
         self.sock = socket.create_connection(('127.0.0.1', port), timeout=10)
         self.buf = b''
 
