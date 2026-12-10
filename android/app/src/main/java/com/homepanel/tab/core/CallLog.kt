@@ -132,14 +132,24 @@ class CallLog(private val dir: File?) {
     }
     fun photoFile(name: String): File? = if (name.isEmpty() || dir == null) null else File(dir, name)
     fun loadPhoto(name: String): Bitmap? = fresh[name] ?: photoFile(name)?.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
+    private val toSave = java.util.concurrent.atomic.AtomicReference<List<CallEntry>?>(null)
     private fun save(dropped: List<String> = emptyList()) {
         val d = dir ?: return
-        val text = entries.joinToString("") { CallFormat.line(it) + "\n" }
+        // The text is made on the disk thread, and saves that pile up (a burst of HIST lines) become one write:
+        // each task writes the newest list still waiting, the ones after it find nothing left to write.
+        toSave.set(entries.toList())
         disk.execute {
+            val list = toSave.getAndSet(null)
             try {
-                val tmp = File(d, "calls.tmp"); tmp.writeText(text); tmp.renameTo(File(d, "calls.txt"))
+                if (list != null) {
+                    val text = list.joinToString("") { CallFormat.line(it) + "\n" }
+                    val tmp = File(d, "calls.tmp"); tmp.writeText(text); tmp.renameTo(File(d, "calls.txt"))
+                }
                 dropped.forEach { File(d, it).delete() }
-            } catch (x: Exception) { Log.w("HomePanel", "calls: $x") }
+            } catch (x: Exception) {
+                if (list != null) toSave.compareAndSet(null, list)   // not written: the next save task tries it again (unless a newer list waits)
+                Log.w("HomePanel", "calls: $x")
+            }
         }
     }
 }

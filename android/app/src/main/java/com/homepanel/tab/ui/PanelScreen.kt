@@ -126,6 +126,7 @@ fun PanelScreen(c: PanelController, painter: Painter, screens: Screens, map: Map
 @Composable
 private fun ClipPlayer(c: PanelController, screens: Screens, wPx: Float, hPx: Float) {
     @Suppress("UNUSED_VARIABLE") val v = c.version
+    if (c.activeRing >= 0) return   // a call came: its popup is on top, and the recording must not play over the bell
     val f = c.calls.clipFile(screens.clipOpen) ?: return
     val r = screens.clipBox()
     val density = LocalDensity.current

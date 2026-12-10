@@ -45,6 +45,8 @@ class MapTiles(private val onTile: () -> Unit) {
     private val pool = Executors.newFixedThreadPool(3) { r -> Thread(r, "map").apply { isDaemon = true } }
     @Volatile var error = ""; private set
     private object EMPTY
+    /** The picker closed: its tiles (up to ~65 MB) are not kept for the weeks until it opens again. */
+    fun release() { cache.evictAll(); labels.evictAll() }
 
     private fun key(z: Int, x: Int, y: Int) = (z.toLong() shl 48) or (x.toLong() shl 24) or y.toLong()
 

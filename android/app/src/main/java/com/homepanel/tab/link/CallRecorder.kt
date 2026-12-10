@@ -219,6 +219,7 @@ class CallRecorder(private val file: File, private val done: (File?, String) -> 
                         pos += k
                         inputDone = pos >= n
                         c.queueInputBuffer(i, 0, k * 2, pts, if (inputDone) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0)
+                        spins = 0
                     }
                 }
                 val o = c.dequeueOutputBuffer(bi, 10_000)
@@ -233,7 +234,8 @@ class CallRecorder(private val file: File, private val done: (File?, String) -> 
                         c.releaseOutputBuffer(o, false)
                         if (bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                     }
-                    inputDone && ++spins > 500 -> break
+                    // nothing came out: 5 s after the last input, or 60 s with the encoder taking no input at all
+                    ++spins > (if (inputDone) 500 else 3000) -> break
                 }
             }
         } finally { try { c.stop() } catch (_: Exception) {}; c.release() }

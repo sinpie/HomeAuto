@@ -170,8 +170,9 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
         frame = null; frames = 0; capture = null; station = ""; endReason = ""
         decoderKind = "-"; noPicture = 0; voiceIn = 0; voiceOut = 0; mic = "-"
         state = State.CONNECTING
-        val rec = clipTo?.let { f -> CallRecorder(f) { made, why -> clipState = why; if (made != null) { clip = made; ++clipSerial }; onFrame() } }
-        recorder = rec; if (rec != null) clipState = "on"
+        var self: CallRecorder? = null   // an earlier call's clip, done late, does not change this call's clip state
+        val rec = clipTo?.let { f -> CallRecorder(f) { made, why -> if (recorder === self || recorder == null) clipState = why; if (made != null) { clip = made; ++clipSerial }; onFrame() } }
+        self = rec; recorder = rec; if (rec != null) clipState = "on"
         Thread({ run(g, host, port, key, rec) }, "video").apply { isDaemon = true; start() }
     }
     fun stop() {

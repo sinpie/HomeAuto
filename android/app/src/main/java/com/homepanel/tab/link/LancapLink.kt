@@ -117,7 +117,11 @@ class LancapLink(private val net: NetworkInfo) {
         fun be(v: Long) = byteArrayOf((v shr 24).toByte(), (v shr 16).toByte(), (v shr 8).toByte(), v.toByte())
 
         /** E|<seq>|<ct>|<tag> -> plaintext, null: wrong seq, bad tag, malformed, not UTF-8 or with control characters. */
-        fun openFrame(line: String, seq: Long, kenc: ByteArray, kmac: ByteArray): String? {
+        fun openFrame(line: String, seq: Long, kenc: ByteArray, kmac: ByteArray): String? = openFrame(line, seq, keyed(kenc), keyed(kmac))
+        /** A MAC ready for one key: made once a session and used for every line (doFinal leaves it ready again). */
+        fun keyed(key: ByteArray): Mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(key, "HmacSHA256")) }
+        private val L2P = "L2P|".toByteArray(); private val P2L = "P2L|".toByteArray()
+        fun openFrame(line: String, seq: Long, kenc: Mac, kmac: Mac): String? {
             if (!line.startsWith("E|")) return null
             val bar1 = line.indexOf('|', 2)
             if (bar1 <= 2) return null
@@ -130,12 +134,12 @@ class LancapLink(private val net: NetworkInfo) {
             if (ctHex.length % 2 != 0 || n == 0 || n >= LINE) return null
             val ct = fromHex(ctHex) ?: return null
             val tag = fromHex(line.substring(bar2 + 1)) ?: return null
-            val mac = hmac(kmac, "L2P|".toByteArray() + be(seq) + ct)
+            kmac.update(L2P); kmac.update(be(seq)); val mac = kmac.doFinal(ct)
             if (!sameBytes(mac, tag, 16)) return null   // checked before decrypting
             val out = ByteArray(n)
             var b = 0
             while (b * 32 < n) {
-                val ks = hmac(kenc, be(seq) + be(b.toLong()))
+                kenc.update(be(seq)); val ks = kenc.doFinal(be(b.toLong()))
                 for (i in b * 32 until minOf(n, b * 32 + 32)) out[i] = (ct[i].toInt() xor ks[i - b * 32].toInt()).toByte()
                 b++
             }
@@ -147,16 +151,17 @@ class LancapLink(private val net: NetworkInfo) {
             } catch (_: java.nio.charset.CharacterCodingException) { null }
         }
         /** One pad -> LANcap command frame (without the newline). */
-        fun commandFrame(text: String, seq: Long, kenc: ByteArray, kmac: ByteArray): String {
+        fun commandFrame(text: String, seq: Long, kenc: ByteArray, kmac: ByteArray): String = commandFrame(text, seq, keyed(kenc), keyed(kmac))
+        fun commandFrame(text: String, seq: Long, kenc: Mac, kmac: Mac): String {
             val t = text.toByteArray()
             val ct = ByteArray(t.size)
             var b = 0
             while (b * 32 < t.size) {
-                val ks = hmac(kenc, byteArrayOf('P'.code.toByte()) + be(seq) + be(b.toLong()))
+                kenc.update('P'.code.toByte()); kenc.update(be(seq)); val ks = kenc.doFinal(be(b.toLong()))
                 for (i in b * 32 until minOf(t.size, b * 32 + 32)) ct[i] = (t[i].toInt() xor ks[i - b * 32].toInt()).toByte()
                 b++
             }
-            val mac = hmac(kmac, "P2L|".toByteArray() + be(seq) + ct)
+            kmac.update(P2L); kmac.update(be(seq)); val mac = kmac.doFinal(ct)
             return "C|$seq|${toHex(ct)}|${toHex(mac, 16)}"
         }
     }
@@ -220,7 +225,10 @@ class LancapLink(private val net: NetworkInfo) {
     }
 
     private class Session(val socket: Socket, val input: InputStream, val output: OutputStream, var txSeq: Long = 0,
-                          var kenc: ByteArray = ByteArray(0), var kmac: ByteArray = ByteArray(0), var authed: Boolean = false)
+                          var kenc: ByteArray = ByteArray(0), var kmac: ByteArray = ByteArray(0), var authed: Boolean = false) {
+        // one pair for the reader thread and one for the writer (a Mac is not for two threads at once)
+        var rxEnc: Mac? = null; var rxMac: Mac? = null; var txEnc: Mac? = null; var txMac: Mac? = null
+    }
 
     // The live, authenticated session (null between sessions). Commands are written by their own thread the moment they
     // are queued, so the reader can wait long (it used to wake every 50 ms to look for commands: CPU and battery).
@@ -232,7 +240,7 @@ class LancapLink(private val net: NetworkInfo) {
             try {
                 synchronized(s) {
                     if (!s.authed) return@synchronized
-                    val frame = commandFrame(cmd, ++s.txSeq, s.kenc, s.kmac) + "\n"
+                    val frame = commandFrame(cmd, ++s.txSeq, s.txEnc!!, s.txMac!!) + "\n"
                     s.output.write(frame.toByteArray()); s.output.flush()
                 }
             } catch (_: Exception) { try { s.socket.close() } catch (_: Exception) {} }   // the reader sees it and redials
@@ -267,6 +275,7 @@ class LancapLink(private val net: NetworkInfo) {
         if (!sameBytes(expect, got, 16)) return false   // not the LANcap that holds our key
         s.kenc = hmac(key, "enc|".toByteArray() + nl + np)
         s.kmac = hmac(key, "mac|".toByteArray() + nl + np)
+        s.rxEnc = keyed(s.kenc); s.rxMac = keyed(s.kmac); s.txEnc = keyed(s.kenc); s.txMac = keyed(s.kmac)
         return true
     }
 
@@ -338,7 +347,7 @@ class LancapLink(private val net: NetworkInfo) {
                     var seq = 1L
                     while ((rt != null || net.up()) && !redialFlag && gen == configGen) {   // redial is noticed at the next line (PING every 10 s)
                         val line = readLine(s, FRAME, SILENT_MS) ?: break
-                        val text = openFrame(line, seq, s.kenc, s.kmac)
+                        val text = openFrame(line, seq, s.rxEnc!!, s.rxMac!!)
                         if (text == null) { count(false); break }   // gap, replay, forgery
                         ++seq
                         if (!lancapEvent(text)) { count(false); continue }

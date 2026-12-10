@@ -96,7 +96,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         if (c.gasConfirm) drawGasConfirm()
         wifiListRect = null
         if (c.wifi.open && c.activeRing < 0) drawWifiSetup()
-        if (c.activeRing >= 0) DrawStats.time("ring") { drawRingOverlay() }
+        if (c.activeRing >= 0) { photoOpen = ""; clipOpen = ""; DrawStats.time("ring") { drawRingOverlay() } }   // a call closes the picture popup (its recording would start again after the call)
         else if (photoOpen.isNotEmpty()) drawPhoto()
         p.drawFlash()
     }
@@ -340,7 +340,12 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     }
     private fun drawDoorCard(x: Float, y: Float, w: Float, h: Float) {
         p.glass(x, y, w, h, 26)
-        p.hit(x, y, w, h, flash = false) { _, _ -> c.go(Page.CALLS) }
+        p.hit(x, y, w, h, flash = false) { _, _ ->
+            // a call not looked at yet: straight to its recording (or picture), over the list
+            val e = if (c.totalRings != c.seenRings) c.callEntries().firstOrNull() else null
+            c.go(Page.CALLS)
+            if (e != null && !e.car && photo(e.photo) != null) { photoOpen = e.photo; clipOpen = e.clip }
+        }
         p.icon(IconId.BELL, S24, x + 24, y + 20, MUTED)
         p.text(x + 58, y + 18, "방문 호출", TEXT)
         p.icon(IconId.CHEVRON, S24, x + w - 48, y + 20, FAINT)
@@ -797,6 +802,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             if (e.outcome.startsWith("open")) "$where 문 열림" else "$where 받음"
         }
     }
+    private val playMark = FloatArray(8)
     private fun drawCalls() {
         c.seeCalls()
         val h = if (portrait) 640f else 406f
@@ -846,8 +852,14 @@ class Screens(private val p: Painter, private val c: PanelController, private va
                 val tx = x + w - 32 - p.textWidth(day, Font.CAPTION) - 16 - 76
                 p.image(img, tx, y + 6, 72, 54)
                 p.shape(tx, y + 6, 72, 54, 6, WHITE, 60, 1f)
-                val name = e.photo
-                p.hit(x + 32, y + 1, w - 64, 64, flash = false) { _, _ -> photoOpen = name }
+                val name = e.photo; val clip = e.clip
+                if (clip.isNotEmpty()) {   // a recording: marked on the picture, and the tap plays it at once
+                    p.circle(tx + 36, y + 33, 15, BLACK, 150)
+                    playMark[0] = tx + 31; playMark[1] = y + 26; playMark[2] = tx + 43; playMark[3] = y + 33
+                    playMark[4] = tx + 31; playMark[5] = y + 40; playMark[6] = tx + 31; playMark[7] = y + 26
+                    p.polyline(playMark, 4, WHITE, 256, 3f)
+                }
+                p.hit(x + 32, y + 1, w - 64, 64, flash = false) { _, _ -> photoOpen = name; clipOpen = clip }
             }
         }
     }

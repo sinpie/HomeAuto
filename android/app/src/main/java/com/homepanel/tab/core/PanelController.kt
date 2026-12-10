@@ -80,6 +80,7 @@ interface PanelHost {
     fun ringtone(on: Boolean)             // visitor-call chime; called every tick, acts on a change
     fun joinSetupWifi(ssid: String, psk: String)   // LANcap's setup network for the app alone: answer with wifi.setupNetwork()
     fun leaveSetupWifi()
+    fun pickerClosed() {}                 // the location map is off the screen: its tiles can go
     fun lowLatency(on: Boolean)           // WiFi without power save (bus timing); called every tick, acts on a change
     fun scanWifi()                        // nearby Wi-Fi names: answer with wifi.scanned() (maybe twice: cached, fresh)
 }
@@ -385,6 +386,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     fun energyLog() = if (demo) demoElog else elog
     var elogState = ""; private set                     // "" not asked, wait, ok, fail:<why>
     private var elogAsked = -1L
+    private var rsSubbed = -1L    // the session RS|SUB|1 went out in (asked again each tick until the queue took it)
+    private fun rsSubscribe() { if (rsSubbed != lancap.sessions && lancap.send(LancapLink.rsSubCommand(true))) rsSubbed = lancap.sessions }
     private var rsSession = -1L   // the LANcap session whose CAPS had `rs` (the bus comes through it)
     fun elogSupported() = demo || lancapCaps?.let { "elog" in it || "eday" in it || "energy" in it } == true
     var energySel = 0                                   // the meter on the energy page (0 electricity .. 4 heating)
@@ -629,7 +632,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 val same = calls.entries.firstOrNull { !it.car && it.station == st && kotlin.math.abs(it.at - at) < HIST_SAME_MS }
                 if (same != null) {
                     if ((same.caller.isEmpty() && ip.isNotEmpty()) || (same.outcome.isEmpty() && outcome.isNotEmpty()))
-                        calls.replace(same, same.copy(caller = same.caller.ifEmpty { ip }, outcome = same.outcome.ifEmpty { outcome }))
+                        updateEntry(same) { it.copy(caller = it.caller.ifEmpty { ip }, outcome = it.outcome.ifEmpty { outcome }) }   // the call on screen keeps pointing at it
                     return
                 }
                 val door = calls.entries.firstOrNull { !it.car && it.station == st }?.door ?: 3
@@ -766,11 +769,11 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         fun mix(v: Long) { s = s * 131 + v }
         mix(if (d.gas.seen) 1 else 0); mix(if (d.gas.closedAt != 0L) 1 + (nowMs() - d.gas.closedAt) / 60000 else 0)
         mix(wallpad.command.hashCode().toLong()); mix(wallpad.queue.hashCode().toLong())
-        mix(d.lights.hashCode().toLong()); mix(d.outlets.map { Triple(it.seen, it.mode, it.watts) }.hashCode().toLong())
-        mix(listOf(d.vent.seen, d.vent.on, d.vent.speed, d.vent.automatic).hashCode().toLong())
-        mix(d.energy.map { it.seen to it.value }.hashCode().toLong())
-        mix(listOf(d.entrance.seen, d.entrance.gasClosed, d.entrance.away, d.entrance.lightsAllOff).hashCode().toLong())
-        mix(listOf(d.intercom.seen, d.intercom.phase).hashCode().toLong())
+        for (l in d.lights) mix((if (l.seen) 1L else 0L) + l.count * 2 + l.bits * 32L); for (o in d.outlets) mix((if (o.seen) 1L else 0L) + o.mode * 2L + o.watts * 512L)
+        mix((if (d.vent.seen) 1L else 0L) + (if (d.vent.on) 1L else 0L) * 2 + (if (d.vent.automatic) 1L else 0L) * 4 + d.vent.speed * 8L)
+        for (e in d.energy) { mix((if (e.seen) 1L else 0L)); mix(e.value) }
+        mix((if (d.entrance.seen) 1L else 0L) + (d.entrance.gasClosed + 1) * 2L + (d.entrance.away + 1) * 8L + (d.entrance.lightsAllOff + 1) * 32L)
+        mix((if (d.intercom.seen) 1L else 0L) + d.intercom.phase.ordinal * 2L)
         mix(if (d.clock.valid) d.clock.minute.toLong() else 99)
         return s
     }
@@ -907,18 +910,18 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         searchState = SearchState.IDLE; searchResults = emptyList()
         dirty = true
     }
-    fun closePicker() { pickerOpen = false; dirty = true }
+    fun closePicker() { pickerOpen = false; dirty = true; host.pickerClosed() }
     fun pickLocation(lat: Double, lon: Double) {
         val l = ((lon + 180) % 360 + 360) % 360 - 180
         // OK with the map still on the location it opened at: change and share nothing. Compared with where it opened, not
         // with the saved value now: if another panel's location arrived meanwhile, OK must not put the old one back.
         val start = pickerStart
         if (!pickerOpenedOnNone && start != null && abs(start.first - lat) < 1e-5 && abs(start.second - l) < 1e-5) {
-            pickerOpen = false; dirty = true; return
+            closePicker(); return
         }
         weatherSvc.setLocation(lat, l)
         shareSetting("loc", "%.5f|%.5f".format(java.util.Locale.ROOT, lat, l))
-        pickerOpen = false; dirty = true
+        closePicker()
     }
 
     // ---------- shared settings ----------
@@ -1129,7 +1132,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 // The bus through LANcap when it has the feature (WALLPAD_PROXY.md 7.4); otherwise the EW11, if one is set.
                 val rs = "rs" in lancapCaps!!
                 wallpadLink.rsMode(rs)
-                if (rs) { rsSession = lancap.sessions; wallpadLink.rsLink(true); lancap.send(LancapLink.rsSubCommand(true)) }
+                if (rs) { rsSession = lancap.sessions; wallpadLink.rsLink(true); rsSubscribe() }
                 askHistory(); askElog(); return
             }
             fromLancap && l.startsWith("RS|") -> { wallpadLink.rsLine(l); return }
@@ -1226,8 +1229,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         wallpadLink.rsLink(lcs.connected && rsSession == lancap.sessions && lancapCaps?.contains("rs") == true)
         // Lines still queued from a link that is gone are dropped too (they would mark LANcap live again).
         // Up to 32 lines a tick (128/s): LANcap may send a burst (connect: PING, WALLPAD, WIFI, settings; a call).
-        if (lcs.connected) energyTick()
-        repeat(32) { val l = lancap.pop() ?: return@repeat; if (lcs.connected) bridgeLine(l, true) }
+        if (lcs.connected) { energyTick(); askHistory(); if (rsSession == lancap.sessions && lancapCaps?.contains("rs") == true) rsSubscribe() }   // history: once per session, as soon as the clock is known
+        // (a link made since `lcs` was read: its first lines, CAPS among them, wait for the next tick)
+        if (lcs.connected || !lancap.status().connected)
+            repeat(32) { val l = lancap.pop() ?: return@repeat; if (lcs.connected) bridgeLine(l, true) }
         if (!demo && !lcs.connected && lancapLive) {   // link gone: everything from it shows "-" at once
             lancapLive = false; wallpadAddr = ""; lancapRssi = 0
             if (!usbBridge()) {
@@ -1238,7 +1243,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             dirty = true
         }
         // No wallpad address while LANcap is connected: ask again by reconnecting, every 60 s (never during a call).
-        if (lcs.connected && wallpadAddr.isEmpty() && !elev.pending && !elev.calling) {
+        if (lcs.connected && wallpadAddr.isEmpty() && !elev.pending && !elev.calling && activeRing < 0 && talk == Talk.NONE) {
             if (addrMissingAt == 0L) addrMissingAt = nowMs()
             else if (nowMs() - addrMissingAt > 60000) { lancap.redial(); addrMissingAt = nowMs() }
         } else addrMissingAt = 0

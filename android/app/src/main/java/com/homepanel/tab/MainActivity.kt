@@ -86,7 +86,7 @@ class MainActivity : ComponentActivity(), PanelHost {
         val config = Config(getSharedPreferences("panel", MODE_PRIVATE))
         val net = AndroidNet(this)
         val weather = Weather(net, config)
-        val tiles = MapTiles { controller.invalidate() }
+        val tiles = MapTiles { controller.invalidate() }.also { mapTiles = it }
         map = MapView(tiles)
         val calls = CallLog(java.io.File(filesDir, "calls").apply { mkdirs() }).apply { load() }
         // a new video picture: redraw on the main thread at once (at most one redraw waiting)
@@ -165,6 +165,8 @@ class MainActivity : ComponentActivity(), PanelHost {
         try { cm.requestNetwork(request, cb) }
         catch (e: Exception) { android.util.Log.w("HomePanel", "setup wifi requestNetwork", e); setupRequest = null; controller.wifi.setupNetwork(null) }
     }
+    private var mapTiles: MapTiles? = null
+    override fun pickerClosed() { mapTiles?.release() }
     private var wifiLockHeld = true
     override fun lowLatency(on: Boolean) {
         if (on == wifiLockHeld) return
