@@ -14,10 +14,11 @@ import java.util.concurrent.Executors
  *  Otherwise a visit: door index (DOOR_NAMES), station = the lobby station number from LANcap ("" if not known),
  *  outcome "" (rang, no end seen), "miss" (ended unanswered), "talk" (answered) or "open" (door opened), the last two
  *  with "@here" (this tablet) or "@other" (another panel) appended; none = on the wallpad. at: epoch ms.
- *  clip: the call's recording (c<at>.mp4, CallRecorder), "" = none or removed to keep the clips under CLIPS_MAX. */
+ *  clip: the call's recording (c<at>.mp4, CallRecorder), "" = none or removed to keep the clips under CLIPS_MAX.
+ *  caller: the calling device's address as LANcap saw it (CALLER|<station>|<ip>, HIST), "" = not known. */
 data class CallEntry(val car: Boolean, val at: Long, val door: Int = 0, val station: String = "", val outcome: String = "",
                      val photo: String = "", val time: String = "", val plate: String = "", val kind: String = "",
-                     val clip: String = "")
+                     val clip: String = "", val caller: String = "")
 
 object CallFormat {
     /** The outcome after a call was answered ("talk") or the door opened ("open") at where ("", "@here", "@other"):
@@ -26,15 +27,15 @@ object CallFormat {
         if (what == "talk" && old.substringBefore('@') == "open") old else what + where
     private fun clean(s: String) = s.filter { it != '\t' && it != '\n' && it != '\r' }
     fun line(e: CallEntry): String = if (e.car) listOf("C", e.at, clean(e.kind), clean(e.time), clean(e.plate)).joinToString("\t")
-        else listOf("V", e.at, e.door, clean(e.station), clean(e.outcome), clean(e.photo), clean(e.clip)).joinToString("\t")
+        else listOf("V", e.at, e.door, clean(e.station), clean(e.outcome), clean(e.photo), clean(e.clip), clean(e.caller)).joinToString("\t")
     fun parse(l: String): CallEntry? {
         val f = l.split('\t')
         val at = f.getOrNull(1)?.toLongOrNull() ?: return null
         return when {
             f[0] == "C" && f.size == 5 -> CallEntry(true, at, kind = f[2], time = f[3], plate = f[4])
-            f[0] == "V" && (f.size == 6 || f.size == 7) -> {   // 6: before clips
+            f[0] == "V" && f.size in 6..8 -> {   // 6: before clips, 7: before the caller's address
                 val door = f[2].toIntOrNull()?.takeIf { it in DOOR_NAMES.indices } ?: return null
-                CallEntry(false, at, door, f[3], f[4], f[5], clip = f.getOrElse(6) { "" })
+                CallEntry(false, at, door, f[3], f[4], f[5], clip = f.getOrElse(6) { "" }, caller = f.getOrElse(7) { "" })
             }
             else -> null
         }
@@ -82,6 +83,15 @@ class CallLog(private val dir: File?) {
     }
     fun add(e: CallEntry) {
         entries.add(0, e)
+        val dropped = ArrayList<String>()
+        while (entries.size > MAX) entries.removeAt(entries.size - 1).let { old -> listOf(old.photo, old.clip).filterTo(dropped) { it.isNotEmpty() } }
+        save(dropped)
+    }
+    /** An entry learned later (LANcap's HIST): goes where its time puts it (entries stay newest first). */
+    fun insert(e: CallEntry) {
+        val i = entries.indexOfFirst { it.at < e.at }.let { if (it < 0) entries.size else it }
+        if (i >= MAX) return
+        entries.add(i, e)
         val dropped = ArrayList<String>()
         while (entries.size > MAX) entries.removeAt(entries.size - 1).let { old -> listOf(old.photo, old.clip).filterTo(dropped) { it.isNotEmpty() } }
         save(dropped)

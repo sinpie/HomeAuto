@@ -36,19 +36,28 @@ class LancapLink(private val net: NetworkInfo) {
         const val RETRY_MS = 5000L    // after a failed or dropped connection
         const val SETUP_RETRY_MS = 2000L   // over the Wi-Fi setup network (the user is waiting)
         const val READ_MS = 1000      // read wait (commands go out from the writer thread, not between reads)
+        const val EVENT_WAIT_MS = 5000L   // the UI is that far behind (stopped): the line is dropped and counted
         private val BEACON = Regex("""LANCAP\|1\|(\d{1,5})""")
 
         fun lancapEvent(s: String) = s == "PING" || s == "ELEVERR" || s == "OFFICEERR" ||
             s.startsWith("ELEV|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") || s.startsWith("WIFI|") ||
             s.startsWith("DOOR|") || s.startsWith("CAR|") ||   // lobby door calls and car arrivals (receive only)
             s.startsWith("SET|") ||   // shared settings relayed by LANcap from another panel
-            s.startsWith("RES|ANSWER|") || s.startsWith("RES|OPEN|")   // replies to this panel's intercom relay commands
+            s.startsWith("RES|ANSWER|") || s.startsWith("RES|OPEN|") ||   // replies to this panel's intercom relay commands
+            s.startsWith("CAPS|") || s.startsWith("STAT|") ||   // LANcap's features (after PING) and its own state
+            s.startsWith("CALLER|") || s.startsWith("HIST|") ||   // a call's caller address; the stored history (HIST|<since>)
+            s.startsWith("ELOG|") || s.startsWith("EDAY|") || s.startsWith("ENERGY|") ||   // energy page (readings, day starts, months)
+            s.startsWith("NOTICE|")   // complex notices (list, title and body pieces, NEW)
 
         // Intercom relay commands (LANcap stage 2, LANcap/ebyte/INTERCOM_RELAY.md section 9). Approved by the user
         // 2026-12-08: answer a lobby call ringing on this panel, open that lobby door, hang up. Sent only from here.
         fun answerCommand(station: String): String? =
             station.takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) }?.let { "ANSWER|$it" }
         const val OPEN_COMMAND = "OPEN"
+        // Complex server notices, read only (approved 2026-12-10: GETs when the pad asks; no delete or other change).
+        const val NOTICE_LIST_COMMAND = "NOTICE|LIST"
+        fun noticeGetCommand(kind: String, id: String): String? =
+            if ((kind == "all" || kind == "own") && id.length in 1..12 && id.all { it in '0'..'9' }) "NOTICE|GET|$kind|$id" else null
         const val HANGUP_COMMAND = "HANGUP"
 
         // Wi-Fi profile for LANcap (LANcap/ebyte/WIFI_SETUP.md section 2.1): a line holds at most 63 bytes, so the
@@ -76,7 +85,12 @@ class LancapLink(private val net: NetworkInfo) {
 
         fun hmac(key: ByteArray, data: ByteArray): ByteArray =
             Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(key, "HmacSHA256")); doFinal(data) }
-        fun toHex(b: ByteArray, n: Int = b.size) = buildString { for (i in 0 until n) append("%02x".format(b[i].toInt() and 0xFF)) }
+        private const val HEX = "0123456789abcdef"
+        fun toHex(b: ByteArray, n: Int = b.size): String {
+            val c = CharArray(2 * n)
+            for (i in 0 until n) { val v = b[i].toInt() and 0xFF; c[2 * i] = HEX[v shr 4]; c[2 * i + 1] = HEX[v and 15] }
+            return String(c)
+        }
         fun fromHex(s: String): ByteArray? {
             if (s.length % 2 != 0) return null
             val out = ByteArray(s.length / 2)
@@ -94,7 +108,7 @@ class LancapLink(private val net: NetworkInfo) {
         }
         fun be(v: Long) = byteArrayOf((v shr 24).toByte(), (v shr 16).toByte(), (v shr 8).toByte(), v.toByte())
 
-        /** E|<seq>|<ct>|<tag> -> plaintext, null: wrong seq, bad tag, malformed or not printable. */
+        /** E|<seq>|<ct>|<tag> -> plaintext, null: wrong seq, bad tag, malformed, not UTF-8 or with control characters. */
         fun openFrame(line: String, seq: Long, kenc: ByteArray, kmac: ByteArray): String? {
             if (!line.startsWith("E|")) return null
             val bar1 = line.indexOf('|', 2)
@@ -110,15 +124,19 @@ class LancapLink(private val net: NetworkInfo) {
             val tag = fromHex(line.substring(bar2 + 1)) ?: return null
             val mac = hmac(kmac, "L2P|".toByteArray() + be(seq) + ct)
             if (!sameBytes(mac, tag, 16)) return null   // checked before decrypting
-            val out = CharArray(n)
+            val out = ByteArray(n)
             var b = 0
             while (b * 32 < n) {
                 val ks = hmac(kenc, be(seq) + be(b.toLong()))
-                for (i in b * 32 until minOf(n, b * 32 + 32)) out[i] = ((ct[i].toInt() xor ks[i - b * 32].toInt()) and 0xFF).toChar()
+                for (i in b * 32 until minOf(n, b * 32 + 32)) out[i] = (ct[i].toInt() xor ks[i - b * 32].toInt()).toByte()
                 b++
             }
-            if (out.any { it.code < 0x20 || it.code > 0x7e }) return null
-            return String(out)
+            // Printable ASCII, or valid UTF-8 (notice titles and bodies, 2026-12-10); never control characters.
+            if (out.any { val v = it.toInt() and 0xFF; v < 0x20 || v == 0x7f }) return null
+            return try {
+                Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(out)).toString().takeIf { t -> t.none { it in '\u0080'..'\u009f' || it == '\u2028' || it == '\u2029' } }
+            } catch (_: java.nio.charset.CharacterCodingException) { null }
         }
         /** One pad -> LANcap command frame (without the newline). */
         fun commandFrame(text: String, seq: Long, kenc: ByteArray, kmac: ByteArray): String {
@@ -141,7 +159,9 @@ class LancapLink(private val net: NetworkInfo) {
     private var beaconPort = 8892
     @Volatile private var redialFlag = false
     @Volatile private var configGen = 0
-    private val events = ArrayBlockingQueue<String>(16)
+    // LANcap -> UI. The UI takes up to 32 lines a tick (250 ms); when it falls behind the reader waits (the lines stay
+    // in TCP) instead of dropping one: a lost DOOR|end or RES would leave a call on screen.
+    private val events = ArrayBlockingQueue<String>(64)
     private val commands = ArrayBlockingQueue<String>(12)  // UI -> link, small and flushed on every connect
     private var thread: Thread? = null
     private val random = SecureRandom()
@@ -314,7 +334,7 @@ class LancapLink(private val net: NetworkInfo) {
                         if (text == null) { count(false); break }   // gap, replay, forgery
                         ++seq
                         if (!lancapEvent(text)) { count(false); continue }
-                        count(events.offer(text))
+                        count(events.offer(text, EVENT_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS))
                     }
                     if ((rt != null || net.up()) && !redialFlag && gen == configGen) again = from to port   // dropped, not redialled
                 } catch (_: Exception) {

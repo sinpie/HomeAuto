@@ -42,7 +42,7 @@ import kotlin.math.roundToLong
 // so the screen is recomposed only then.
 // Unknown values are shown as unknown; no command is assumed to succeed.
 
-enum class Page(val title: String) { HOME("홈"), WEATHER("날씨"), BOILER("보일러"), CONTROL("제어"), CALLS("방문 호출"), SETTINGS("설정") }
+enum class Page(val title: String) { HOME("홈"), WEATHER("날씨"), BOILER("보일러"), CONTROL("제어"), ENERGY("에너지"), CALLS("방문 호출"), SETTINGS("설정") }
 
 // 0..2 = the panels' RING|<n> doors; 3 = a lobby station LANcap has no index for (INTERCOM_DOORS)
 val DOOR_NAMES = listOf("현관", "1층 현관", "지하주차장 문", "공동현관")
@@ -87,6 +87,8 @@ interface PanelHost {
 class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val weatherSvc: Weather, val sky: SkyCache,
                       val config: Config, private val host: PanelHost, val calls: CallLog, val video: VideoLink) {
     companion object {
+        const val NOTICE_RAW_MAX = 80
+        const val ENERGY_REFRESH_MS = 30 * 60_000L
         const val IDLE_DIM_MS = 60_000L
         const val GHOST_MS = 3_000L
         const val DIM_SHADE = 0.88f     // black over the picture while dark
@@ -99,6 +101,9 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         const val LINK_LOST_MS = 6000L           // LANcap holds the call 5 s for a reconnect
         const val REJOIN_WAIT_MS = 3000L         // after a reconnect during a call: RES|ANSWER|OK within this, else it is over
         const val VIDEO_RETRY_MS = 2000L
+        const val ANSWER_VIDEO_MS = 3000L        // ANSWER waits for the video link (it carries the voice) this long
+        const val HIST_SAME_MS = 90_000L         // a HIST visit this close to one seen here (same station) is that call
+        private val CALLER_ADDR = Regex("""[0-9A-Fa-f.:]{2,39}""")
         const val CAPTURE_WAIT_MS = 20000L       // after the popup is closed the video runs on only for the photo
         const val DEMO_HOME_FLOOR = 12
         const val SNAPSHOT_FRESH_MS = 30000L
@@ -165,6 +170,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     var ringVideo = false; private set          // LANcap video was asked for this call
     var ringPhoto = false; private set          // the call's entry has its picture
     private var ringEntry: CallEntry? = null    // history entry of the call on screen (or of the video still running)
+    private var ringFromLancap = false          // the call on screen came from LANcap (RING|n or DOOR|ring)
     private var clipFor = 0L                    // the entry (at) whose call is or was recorded (one clip per call)
     private var seenClip = 0
     private var videoEntry: CallEntry? = null   // the entry the running video's first picture goes to
@@ -207,6 +213,14 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     private fun commandBusy() = notice("월패드 명령을 보낼 수 없습니다 · 연결 끊김 또는 대기 명령이 많음")
     fun noticeVisible() = noticeAt != 0L
 
+    /** When door last rang (epoch ms, 0 = never), from the call history, so it survives a restart of the app. */
+    fun lastRingEpoch(door: Int): Long = callEntries().firstOrNull { !it.car && it.door == door }?.at ?: 0L
+    /** "방금" / "n분 전" / "n시간 전" / "n일 전" for an epoch ms time (0: "기록 없음"). */
+    fun formatAgoEpoch(at: Long): String {
+        if (at == 0L) return "기록 없음"
+        val s = maxOf(0L, (System.currentTimeMillis() - at) / 1000)
+        return when { s < 60 -> "방금"; s < 3600 -> "${s / 60}분 전"; s < 86400 -> "${s / 3600}시간 전"; else -> "${s / 86400}일 전" }
+    }
     fun formatAgo(at: Long): String {
         if (at == 0L) return "기록 없음"
         val s = (nowMs() - at) / 1000
@@ -220,6 +234,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         // the call history while in demo is the demo's own: restored afterwards
         if (on && !demo) { saved = Triple(rings.toList(), lastRingAt.copyOf(), totalRings to seenRings); demoCalls.clear() }
         if (on != demo) { stopCallVideo(); ringEntry = null; activeRing = -1; ringStation = "" }
+        if (!on && demo) lancap.redial()   // LANcap's lines were dropped meanwhile (CAPS, readings, a call): a new link sends its state again
         if (!on && demo) saved?.let { rings.clear(); rings.addAll(it.first); it.second.copyInto(lastRingAt); totalRings = it.third.first; seenRings = it.third.second }
         demo = on; bridge = false; lancapLive = false; clearLiveState()
         if (demo) { elev.floor = 1; demoDevices = demoSample(); demoRooms.clear(); demoRooms.addAll(listOf(RoomView(true, true, 24, 22), RoomView(true, false, 18, 25), RoomView(true, false, 23, 23), RoomView(true, true, 27, 23))) }
@@ -237,9 +252,19 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         entrance = EntranceState(true, 1, 0, 0, 1))
     fun devices(): WallpadSnapshot = if (demo) demoDevices else wallpad
 
-    fun addRing(door: Int, station: String = "") {
-        stopCallVideo()
+    fun addRing(door: Int, station: String = "", fromLancap: Boolean = false) {
         val e = CallEntry(false, System.currentTimeMillis(), door, station)
+        if (talk != Talk.NONE) {
+            // This panel is in a call (its video link carries the voice): another bell (the home door on the bus, a
+            // second lobby call) is only written down, the call on screen stays.
+            if (demo) demoCalls.add(0, e) else calls.add(e)
+            rings.add(0, Ring(door, nowMs())); while (rings.size > 8) rings.removeAt(rings.size - 1)
+            ++totalRings; lastRingAt[door] = nowMs()
+            notice("${DOOR_NAMES[door]} 호출 · 통화 중이라 기록만 남깁니다"); dirty = true
+            return
+        }
+        stopCallVideo()
+        ringFromLancap = fromLancap
         if (demo) demoCalls.add(0, e) else calls.add(e)
         ringEntry = e; ringStation = station; ringVideo = false; ringPhoto = false; ringSilenced = false
         rings.add(0, Ring(door, nowMs()))
@@ -253,7 +278,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     }
     fun dismissRing() {
         activeRing = -1; ringStation = ""; ringEntry = null
-        talk = Talk.NONE; hangupAt = 0L; openPending = false; talkError = ""
+        talk = Talk.NONE; hangupAt = 0L; openPending = false; talkError = ""; answerQueuedAt = 0L
         lastTouchAt = nowMs(); if (!dimmed) host.setBrightness(brightness); dirty = true
         // else it runs on until the first picture (the photo) and the clip's end
         if ((video.capture != null || videoEntry == null) && !video.recording()) stopCallVideo()
@@ -285,16 +310,24 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     /** The visit entry of the lobby call from station st: the one ringing, else its latest within 10 min. */
     private fun stationEntry(st: String): CallEntry? = if (ringStation == st) ringEntry
         else calls.entries.firstOrNull { !it.car && it.station == st && System.currentTimeMillis() - it.at < 600000 }
+    /** Station field of a DOOR line: LANcap's station number, or "?" when it could not read the caller's number. */
+    private fun stationOf(s: String?) = s?.takeIf { it == "?" || (it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit)) }
     private fun doorLine(l: String) {
         val f = l.split('|')
-        val st = f.getOrNull(2)?.takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) } ?: return
+        if (l == "DOOR|idle") {   // sent once after connecting when LANcap has no call: close a lobby call left from before
+            if (talk != Talk.NONE || (activeRing >= 0 && ringFromLancap)) { dismissRing(); rejoinAt = 0L; linkLostAt = 0L }
+            return
+        }
+        val st = stationOf(f.getOrNull(2)) ?: return
         val by = f.getOrNull(3) ?: ""
         when (f[1]) {
             "ring" -> {
-                // LANcap sends RING|<n> (a listed station) just before DOOR|ring: that call gets the station
-                if (activeRing >= 0 && ringStation.isEmpty() && nowMs() - activeRingAt < 3000 && ringEntry?.car == false) {
+                // LANcap sends RING|<n> (a listed station) just before DOOR|ring: that call gets the station.
+                // Only a RING from LANcap: a home-door bell from the bus a moment earlier is another call.
+                if (activeRing >= 0 && ringFromLancap && ringStation.isEmpty() && nowMs() - activeRingAt < 3000 && ringEntry?.car == false) {
                     ringStation = st; updateEntry(ringEntry) { it.copy(station = st) }
-                } else if (!(activeRing >= 0 && ringStation == st)) addRing(3, st)
+                } else if (talk != Talk.NONE) { if (ringStation != st) addRing(3, st, true); return }
+                else if (!(activeRing >= 0 && ringStation == st)) addRing(3, st, true)
                 startCallVideo()
             }
             "talk", "open" -> {
@@ -335,15 +368,143 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
 
     /** Seconds left before the automatic hang up, -1 = none. */
     fun hangupSecondsLeft(): Long = if (hangupAt == 0L) -1 else maxOf(0L, (hangupAt - nowMs() + 999) / 1000)
-    fun canOpenDoor() = talk == Talk.TALKING && !openPending && nowMs() - openSentAt >= OPEN_GAP_MS
+    /** Only a lobby door with a RING number (1F, parking) opens; other callers (e.g. the guard room) only talk. */
+    fun doorOpenable() = activeRing == 1 || activeRing == 2
+    fun canOpenDoor() = talk == Talk.TALKING && doorOpenable() && !openPending && nowMs() - openSentAt >= OPEN_GAP_MS
+    /** The call on screen can be answered here: a known station, and LANcap relays calls (CAPS, when it says). */
+    fun canAnswer() = activeRing >= 0 && LancapLink.answerCommand(ringStation) != null && lancapCaps?.contains("relay") != false
+    var lancapCaps: Set<String>? = null; private set   // CAPS|1|<list> of this link, null = not told (older LANcap)
+    var lancapStat = ""; private set                    // STAT|<uptime_s>|<wallpad>|<broker> as it came, "" = none
+    var histAdded = 0; private set                      // entries learned from HIST on this run
+    private var histAsked = -1L                         // the session HIST was asked in
+    private var answerQueuedAt = 0L                     // answer pressed, waiting for the video link
+    // ---------- real-time energy (ELOG from LANcap, CAPS elog) ----------
+    val elog = EnergyLog()
+    private val noticeRaw = ArrayDeque<String>()       // NOTICE lines as received (debug: NOTICES), until the notice page
+    private val demoElog by lazy { demoEnergy() }
+    fun energyLog() = if (demo) demoElog else elog
+    var elogState = ""; private set                     // "" not asked, wait, ok, fail:<why>
+    private var elogAsked = -1L
+    fun elogSupported() = demo || lancapCaps?.let { "elog" in it || "eday" in it || "energy" in it } == true
+    var energySel = 0                                   // the meter on the energy page (0 electricity .. 4 heating)
+        set(v) { field = v.coerceIn(0, EnergyItems.COUNT - 1); dirty = true }
+    private val energyAsk = ArrayDeque<String>()        // ENERGY requests, one at a time (LANcap asks the server once per 10 s)
+    private var energyWaiting = ""; private var energySentAt = 0L; private var energyBusyRetry = false
+    private var energyRetried = false                   // the request waiting was already sent again after FAIL|busy
+    private var energyRefreshAt = 0L                    // nowMs() of the last check for missing day starts and months, 0 = due
+    /** On a new link (CAPS): the readings since the newest held, the day starts, this and last month's figures. */
+    private fun askElog() {
+        if (demo || elogAsked == lancap.sessions) return
+        val caps = lancapCaps ?: return
+        elogAsked = lancap.sessions
+        if ("elog" in caps && lancap.send("ELOG|${elog.newest()}")) elogState = "wait"
+        energyAsk.clear(); energyWaiting = ""; energyBusyRetry = false; energyRetried = false
+        energyRefreshAt = 0L   // the day starts and the month figures: at the next tick
+        if (page == Page.ENERGY) dirty = true
+    }
+    /** What the month chart lacks, asked on a new link and every ENERGY_REFRESH_MS after (the link stays up for days:
+     *  LANcap sends new readings by itself, but not a new day's start or a new month's figures). */
+    private fun energyRefresh(now: Long) {
+        val caps = lancapCaps ?: return
+        if (demo || !SkyCache.clockReady() || (energyRefreshAt != 0L && now - energyRefreshAt < ENERGY_REFRESH_MS)) return
+        energyRefreshAt = now
+        val c = Calendar.getInstance()
+        val today = c.get(Calendar.YEAR) * 10000 + (c.get(Calendar.MONTH) + 1) * 100 + c.get(Calendar.DAY_OF_MONTH)
+        if ("eday" in caps && elog.newestDay() < today) lancap.send("EDAY|${elog.newestDay()}")
+        if ("energy" in caps && energyAsk.isEmpty() && energyWaiting.isEmpty()) {
+            fun ask() { val ym = c.get(Calendar.YEAR) * 100 + c.get(Calendar.MONTH) + 1
+                if (elog.needsMonth(ym, System.currentTimeMillis())) energyAsk += "ENERGY|${ym / 100}|${"%02d".format(ym % 100)}" }
+            ask(); c.add(Calendar.MONTH, -1); ask()
+        }
+    }
+    /** Test: the check for missing day starts and months is due now. */
+    fun energyRefreshDue() { energyRefreshAt = 0L }
+    /** Every tick: the next ENERGY request once the one before answered (END/FAIL) or after 15 s. */
+    private fun energyTick() {
+        val now = nowMs()
+        energyRefresh(now)
+        if (energyWaiting.isNotEmpty() && now - energySentAt < (if (energyBusyRetry) 10_000L else 15_000L)) return
+        if (energyWaiting.isNotEmpty() && energyBusyRetry) { energyBusyRetry = false; energyRetried = true; if (lancap.send(energyWaiting)) { energySentAt = now; return } }
+        energyWaiting = ""; energyRetried = false
+        val next = energyAsk.removeFirstOrNull() ?: return
+        if (lancap.send(next)) { energyWaiting = next; energySentAt = now }
+    }
+    private fun energyLine(l: String) {
+        val f = l.split('|')
+        val want = energyWaiting.split('|').let { if (it.size == 3) (it[1] + it[2]).toIntOrNull() else null }
+        if (want == null || f.getOrNull(1)?.toIntOrNull() != want) return   // not the month asked for (a late answer)
+        when (f.getOrNull(2)) {
+            "END" -> energyWaiting = ""
+            // busy: once more after 10 s, then the next refresh
+            "FAIL" -> if (f.getOrNull(3) == "busy" && !energyRetried) { energyBusyRetry = true; energySentAt = nowMs() } else energyWaiting = ""
+            else -> {
+                val m = EnergyLines.month(l) ?: return
+                elog.setMonth(m.ym, m.item, m.use, m.read)
+            }
+        }
+        if (page == Page.ENERGY) dirty = true
+    }
+    /** ELOG|S|.. a reading (also pushed live), ELOG|END|<n>, ELOG|FAIL|<why>. */
+    private fun elogLine(l: String) {
+        when {
+            l.startsWith("ELOG|S|") -> { val s = EnergyItems.parse(l, System.currentTimeMillis() / 1000) ?: return; if (elog.add(s) && page == Page.ENERGY) dirty = true }
+            l.startsWith("ELOG|END|") -> { elogState = "ok"; dirty = true }
+            l.startsWith("ELOG|FAIL|") -> { elogState = "fail:" + l.substring(10).filter { it.isLetterOrDigit() }.take(16); dirty = true }
+        }
+    }
+    /** Demo: 36 h of 10-minute readings; the "server" updates electricity hourly, water hourly, hot water every 2 h,
+     *  gas every 3 h, heating once a day. */
+    private fun demoEnergy(): EnergyLog {
+        val log = EnergyLog()
+        val now = System.currentTimeMillis() / 1000 / 600 * 600
+        val v = doubleArrayOf(65900.0, 91.0, 2195.0, 1480.0, 13.6)
+        for (t in (now - 36 * 3600)..now step 600) {
+            val hour = ((t + 9 * 3600) / 3600 % 24).toInt()
+            if (t % 3600 == 0L) {
+                v[0] += when (hour) { in 0..5 -> 0.25; in 6..8 -> 0.9; in 18..22 -> 1.4; else -> 0.55 }
+                v[2] += if (hour in 6..23) 0.08 else 0.0
+            }
+            if (t % 7200 == 0L) v[3] += if (hour in 6..23) 0.06 else 0.0
+            if (t % 10800 == 0L) v[1] += 0.12
+            if (t % 86400 == 0L) v[4] += 0.04
+            log.add(EnergySample(t, v.map { Math.round(it * 100) / 100.0 }.toDoubleArray()))
+        }
+        // day starts back to the 1st (about 13 kWh, 0.3 m3 gas, 1.3 m3 water, 0.5 m3 hot water a day) and month figures
+        val c = Calendar.getInstance()
+        val today = c.get(Calendar.DAY_OF_MONTH); val ym = c.get(Calendar.YEAR) * 100 + c.get(Calendar.MONTH) + 1
+        val perDay = doubleArrayOf(13.0, 0.3, 1.3, 0.5, 0.04)
+        // day starts rise by about perDay (varying), ending just below today's newest reading
+        val cum = Array(5) { k -> DoubleArray(today) }
+        for (k in 0 until 5) for (d in 1 until today) cum[k][d] = cum[k][d - 1] + perDay[k] * (0.8 + 0.4 * ((d * 7 + k) % 5) / 4)
+        val newest = log.samples.last().v
+        val start = DoubleArray(5) { newest[it] - perDay[it] * 0.5 - cum[it][today - 1] }
+        for (d in 1..today) log.addDay(ym * 100 + d, DoubleArray(5) { Math.round((start[it] + cum[it][d - 1]) * 100) / 100.0 })
+        for (k in 0 until 5) {
+            log.setMonth(ym, k, log.samples.last().v[k] - start[k], log.samples.last().v[k])
+            c.add(Calendar.MONTH, -1); log.setMonth(c.get(Calendar.YEAR) * 100 + c.get(Calendar.MONTH) + 1, k, perDay[k] * 30.5, start[k]); c.add(Calendar.MONTH, 1)
+        }
+        return log
+    }
 
     fun answerCall() {
         if (demo || talk != Talk.NONE || activeRing < 0) return
         ringSilenced = true
-        val cmd = LancapLink.answerCommand(ringStation) ?: return
-        if (!lancap.send(cmd)) { talkError = "LANcap에 연결되지 않았습니다"; dirty = true; return }
-        talk = Talk.ANSWERING; answerSentAt = nowMs(); talkError = ""; linkLostAt = 0L; talkSession = lancap.sessions; rejoinAt = 0L
+        LancapLink.answerCommand(ringStation) ?: run { talkError = "이 호출은 국번을 몰라 받을 수 없습니다"; dirty = true; return }
+        if (lancapCaps?.contains("relay") == false) { talkError = "LANcap 통화 중계가 꺼져 있습니다"; dirty = true; return }
+        if (!lancapStatus.connected && !lancap.status().connected) { talkError = "LANcap에 연결되지 않았습니다"; dirty = true; return }
+        // The voice goes over the video link: LANcap refuses an answer without one (FAIL|novideo), so ANSWER goes out
+        // once that link is up (checkTalk), within ANSWER_VIDEO_MS.
+        talk = Talk.ANSWERING; answerSentAt = 0L; answerQueuedAt = nowMs(); talkError = ""; linkLostAt = 0L; talkSession = lancap.sessions; rejoinAt = 0L
+        if (!video.active()) startCallVideo()
+        sendQueuedAnswer()
         lastTouchAt = nowMs(); dirty = true
+    }
+    private fun sendQueuedAnswer() {
+        if (answerQueuedAt == 0L || video.state != VideoLink.State.LIVE) return
+        answerQueuedAt = 0L
+        val cmd = LancapLink.answerCommand(ringStation)
+        if (cmd == null || !lancap.send(cmd)) { endTalk("LANcap에 연결되지 않았습니다"); return }
+        answerSentAt = nowMs(); talkSession = lancap.sessions
     }
     fun openDoor() {
         if (!canOpenDoor()) return
@@ -352,7 +513,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     }
     /** Ends this panel's call (if any) and closes the popup. */
     fun hangUp() {
-        if (talk != Talk.NONE) lancap.send(LancapLink.HANGUP_COMMAND)
+        if (talk != Talk.NONE && answerQueuedAt == 0L) lancap.send(LancapLink.HANGUP_COMMAND)   // nothing was sent yet: nothing to end
         dismissRing()
     }
     private fun resLine(l: String) {
@@ -388,7 +549,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         dirty = true
     }
     private fun callLost() { dismissRing(); notice("연결이 끊겨 통화가 끝났습니다") }
-    private fun endTalk(error: String) { talk = Talk.NONE; hangupAt = 0L; openPending = false; talkError = error; dirty = true }
+    private fun endTalk(error: String) { talk = Talk.NONE; hangupAt = 0L; openPending = false; answerQueuedAt = 0L; talkError = error; dirty = true }
     private fun answerFailText(why: String) = when (why) {
         "off" -> "LANcap 통화 중계가 꺼져 있습니다"
         "nocall", "gone" -> "호출이 이미 끝났습니다"
@@ -399,7 +560,16 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     }
     private fun checkTalk() {
         val now = nowMs()
-        if (talk == Talk.ANSWERING && now - answerSentAt > ANSWER_WAIT_MS) endTalk("LANcap 응답이 없습니다")
+        if (answerQueuedAt != 0L) {
+            sendQueuedAnswer()
+            if (answerQueuedAt != 0L && now - answerQueuedAt > ANSWER_VIDEO_MS) endTalk("영상 연결이 안 되어 받을 수 없습니다")
+        }
+        if (talk == Talk.ANSWERING && answerSentAt != 0L && now - answerSentAt > ANSWER_WAIT_MS) {
+            // A late RES|ANSWER|OK would leave the caller connected to nobody: tell LANcap this panel gave up
+            // (HANGUP from a panel without the call is ignored there).
+            lancap.send(LancapLink.HANGUP_COMMAND)
+            endTalk("LANcap 응답이 없습니다")
+        }
         if (openPending && now - openSentAt > ANSWER_WAIT_MS) { openPending = false; talkError = "문 열기 응답이 없습니다"; dirty = true }
         if (talk != Talk.NONE) {
             // LANcap keeps the call when the link comes back within 5 s (and repeats RES|ANSWER|OK); after that it is gone
@@ -422,6 +592,59 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         }
     }
 
+    /** CALLER|<station>|<address>: who called (right after DOOR|ring, also when LANcap repeats a call on connect). */
+    private fun callerLine(l: String) {
+        val f = l.split('|')
+        val st = stationOf(f.getOrNull(1)) ?: return
+        val ip = f.getOrNull(2)?.takeIf { CALLER_ADDR.matches(it) } ?: return
+        updateEntry(stationEntry(st)?.takeIf { it.caller.isEmpty() }) { it.copy(caller = ip) }
+        dirty = true
+    }
+    /** HIST|<since epoch s> once per link, when LANcap keeps a history (CAPS hist): calls while this panel was off. */
+    private fun askHistory() {
+        if (demo || lancapCaps?.contains("hist") != true || histAsked == lancap.sessions || !SkyCache.clockReady()) return
+        val newest = calls.entries.firstOrNull()?.at ?: 0L
+        val since = if (newest == 0L) 0L else maxOf(0L, newest / 1000 - 600)
+        if (lancap.send("HIST|$since")) histAsked = lancap.sessions
+    }
+    /** HIST|V|<epoch>|<station>|<miss|talk|open>|<by>|<address>, HIST|C|<epoch>|<in|?>|<4 digits>, HIST|END|<n>.
+     *  An entry this panel already has (same call) only gets what it lacks; epoch 0 (LANcap's clock was not set) is
+     *  skipped, as its time is not known. */
+    private fun histLine(l: String) {
+        if (demo) return
+        val f = l.split('|')
+        val at = (f.getOrNull(2)?.toLongOrNull() ?: return) * 1000
+        if (at <= 0L || at > System.currentTimeMillis() + 600_000) return
+        when (f.getOrNull(1)) {
+            "V" -> {
+                if (f.size != 7) return
+                val st = stationOf(f[3]) ?: return
+                val ip = f[6].takeIf { CALLER_ADDR.matches(it) } ?: ""
+                val outcome = when (f[4]) {
+                    "miss" -> "miss"
+                    "talk", "open" -> f[4] + when (f[5]) { "wallpad" -> ""; else -> "@other" }
+                    else -> ""
+                }
+                val same = calls.entries.firstOrNull { !it.car && it.station == st && kotlin.math.abs(it.at - at) < HIST_SAME_MS }
+                if (same != null) {
+                    if ((same.caller.isEmpty() && ip.isNotEmpty()) || (same.outcome.isEmpty() && outcome.isNotEmpty()))
+                        calls.replace(same, same.copy(caller = same.caller.ifEmpty { ip }, outcome = same.outcome.ifEmpty { outcome }))
+                    return
+                }
+                val door = calls.entries.firstOrNull { !it.car && it.station == st }?.door ?: 3
+                calls.insert(CallEntry(false, at, door, st, outcome, caller = ip))
+            }
+            "C" -> {
+                if (f.size != 5 || (f[3] != "in" && f[3] != "?") || !(f[4].length == 4 && f[4].all(Char::isDigit))) return
+                if (calls.entries.any { it.car && it.plate == f[4] && kotlin.math.abs(it.at - at) < 180_000 }) return
+                val c = Calendar.getInstance().apply { timeInMillis = at }
+                val hm = "%02d:%02d".format(c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE))
+                calls.insert(CallEntry(true, at, time = hm, plate = f[4], kind = f[3]))
+            }
+            else -> return   // END and anything newer
+        }
+        ++histAdded; ++totalRings; dirty = true
+    }
     private fun carLine(l: String) {
         val m = CAR_LINE.matchEntire(l) ?: return
         calls.add(CallEntry(true, System.currentTimeMillis(), time = m.groupValues[2], plate = m.groupValues[3], kind = m.groupValues[1]))
@@ -872,9 +1095,23 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 office.calling = on; if (on) office.pending = false
             }
             l == "OFFICEERR" -> { office.pending = false; office.failedAt = nowMs() }
-            l.length == 6 && l.startsWith("RING|") && l[5] in '0'..'2' -> { addRing(l[5] - '0'); return }
+            l.length == 6 && l.startsWith("RING|") && l[5] in '0'..'2' -> { addRing(l[5] - '0', fromLancap = fromLancap); return }
             l.startsWith("DOOR|") -> { doorLine(l); return }
             fromLancap && l.startsWith("RES|") -> { resLine(l); return }
+            fromLancap && l.startsWith("CALLER|") -> { callerLine(l); return }
+            fromLancap && l.startsWith("ELOG|") -> { elogLine(l); return }
+            fromLancap && l.startsWith("EDAY|") -> {
+                EnergyLines.day(l)?.let { (d, v) -> if (elog.addDay(d, v) && page == Page.ENERGY) dirty = true }
+                return
+            }
+            fromLancap && l.startsWith("ENERGY|") -> { energyLine(l); return }
+            fromLancap && l.startsWith("HIST|") -> { histLine(l); return }
+            fromLancap && l.startsWith("NOTICE|") -> { noticeRaw.addLast(l); while (noticeRaw.size > NOTICE_RAW_MAX) noticeRaw.removeFirst(); return }
+            fromLancap && l.startsWith("CAPS|") -> {   // CAPS|<version>|<feature>,<feature>..
+                lancapCaps = l.split('|').getOrNull(2)?.split(',')?.filter { it.isNotEmpty() }?.toSet() ?: emptySet(); dirty = true
+                askHistory(); askElog(); return
+            }
+            fromLancap && l.startsWith("STAT|") -> { val v = l.substring(5).take(40); if (v != lancapStat) { lancapStat = v; if (page == Page.SETTINGS) dirty = true }; return }
             l.startsWith("CAR|") -> { carLine(l); return }
             else -> return
         }
@@ -962,9 +1199,11 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             if (lcSig != shareLink) shareTry()   // new link (or none): queue it again
             else if (lcSig.isNotEmpty() && lcs.lastAt - shareQueuedAt > 1000) { pendingShare = null; shareLink = "" }   // LANcap spoke after it
         }
-        if (lcSig != lancapShown) { lancapShown = lcSig; wallpadAddr = ""; lancapRssi = 0; if (page == Page.SETTINGS) dirty = true }   // new or lost link: an old address no longer holds
+        if (lcSig != lancapShown) { lancapShown = lcSig; wallpadAddr = ""; lancapRssi = 0; lancapCaps = null; lancapStat = ""; elogState = ""; energyAsk.clear(); energyWaiting = ""; energyBusyRetry = false; if (page == Page.SETTINGS) dirty = true }   // new or lost link: an old address no longer holds
         // Lines still queued from a link that is gone are dropped too (they would mark LANcap live again).
-        repeat(8) { val l = lancap.pop() ?: return@repeat; if (lcs.connected) bridgeLine(l, true) }
+        // Up to 32 lines a tick (128/s): LANcap may send a burst (connect: PING, WALLPAD, WIFI, settings; a call).
+        if (lcs.connected) energyTick()
+        repeat(32) { val l = lancap.pop() ?: return@repeat; if (lcs.connected) bridgeLine(l, true) }
         if (!demo && !lcs.connected && lancapLive) {   // link gone: everything from it shows "-" at once
             lancapLive = false; wallpadAddr = ""; lancapRssi = 0
             if (!usbBridge()) {
@@ -1041,7 +1280,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             line == "NET" -> {
                 val lc = lancap.status()
                 out += "NET|mode|android"
-                out += "NET|lancap|enabled|${if (lc.enabled) 1 else 0}|beacon|${config.beaconPort}|connected|${if (lc.connected) 1 else 0}|peer|${lc.peer.ifEmpty { "0.0.0.0" }}|lines|${lc.lines}|rejected|${lc.rejected}|ago_ms|${if (lc.lastAt != 0L) nowMs() - lc.lastAt else 0}|sessions|${lancap.sessions}"
+                out += "NET|lancap|enabled|${if (lc.enabled) 1 else 0}|beacon|${config.beaconPort}|connected|${if (lc.connected) 1 else 0}|peer|${lc.peer.ifEmpty { "0.0.0.0" }}|lines|${lc.lines}|rejected|${lc.rejected}|ago_ms|${if (lc.lastAt != 0L) nowMs() - lc.lastAt else 0}|sessions|${lancap.sessions}|caps|${lancapCaps?.sorted()?.joinToString(",") ?: "-"}|stat|${lancapStat.ifEmpty { "-" }}|hist_added|$histAdded"
                 out += "NET|state|${wallpad.state.ordinal}|${wallpad.state}|packets|${wallpad.packets}|bad|${wallpad.badBytes}"
                 out += "NET|ip|${wallpad.ip}|rssi|${wallpad.rssi}|ew11|${config.ew11Host}:${config.ew11Port}"
                 out += "NET|done"
@@ -1062,6 +1301,12 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 out += "DEV|done"
             }
             line == "ASSETS" -> out += "ASSETS|ok"
+            line.startsWith("DEMO|") -> { setDemo(line.substring(5).trim() == "1"); out += "DEMO|${if (demo) 1 else 0}" }   // debug: the settings page's demo switch
+            line == "NOTICE|LIST" -> out += if (lancap.send(LancapLink.NOTICE_LIST_COMMAND)) "SENT" else "NOT_SENT"   // debug until the notice page exists
+            line.startsWith("NOTICE|GET|") -> { val f = line.split('|'); val cmd = if (f.size == 4) LancapLink.noticeGetCommand(f[2], f[3]) else null
+                out += if (cmd != null && lancap.send(cmd)) "SENT" else "NOT_SENT" }
+            line == "NOTICES" -> { out += noticeRaw; out += "NOTICES|${noticeRaw.size}" }   // the raw NOTICE lines received, newest last
+            line == "ELOG" -> out += "ELOG|state|${elogState.ifEmpty { "-" }}|samples|${elog.samples.size}|newest|${elog.newest()}|days|${elog.days.size}|supported|${elogSupported()}"
             line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|lancap_rssi|$lancapRssi|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches|ring_station|${ringStation.ifEmpty { "-" }}|video|${video.state}|frames|${video.frames}|photo|$ringPhoto|calls|${callEntries().size}|ringtone|$ringing|talk|$talk|hangup_s|${hangupSecondsLeft()}|talk_error|${talkError.ifEmpty { "-" }}|wifi_lock|$wifiAwake"
             line.startsWith("LANCAPHOST|") -> {   // test only: LANcap at host:port (a fake one over adb reverse), empty = beacons
                 val v = line.substring(11).trim().split(':')

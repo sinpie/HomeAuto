@@ -9,6 +9,7 @@ import com.homepanel.tab.core.CallEntry
 import com.homepanel.tab.core.CardKind
 import com.homepanel.tab.core.ControlCard
 import com.homepanel.tab.core.DOOR_NAMES
+import com.homepanel.tab.core.EnergyItems
 import com.homepanel.tab.core.Page
 import com.homepanel.tab.core.PanelController
 import com.homepanel.tab.core.ROOM_NAMES
@@ -48,7 +49,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     private val noteY get() = if (portrait) 880f else 554f
 
     private val pageIcons = mapOf(Page.HOME to IconId.HOME, Page.WEATHER to IconId.CLOUD_SUN, Page.BOILER to IconId.FLAME,
-        Page.CONTROL to IconId.POWER, Page.CALLS to IconId.BELL, Page.SETTINGS to IconId.GEAR)
+        Page.CONTROL to IconId.POWER, Page.ENERGY to IconId.WX_BOLT, Page.CALLS to IconId.BELL, Page.SETTINGS to IconId.GEAR)
     private val doorIcons = listOf(IconId.DOOR, IconId.BUILDING, IconId.PARKING, IconId.BUILDING)
     // calls page: which page of the history, and the photo shown large ("" = none)
     private var callsPage = 0
@@ -88,7 +89,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         DrawStats.time("page_" + c.page.name.lowercase()) {
             when (c.page) {
                 Page.HOME -> drawHome(); Page.WEATHER -> drawWeather(); Page.BOILER -> drawBoiler()
-                Page.CONTROL -> drawControl(); Page.CALLS -> drawCalls(); Page.SETTINGS -> drawSettings()
+                Page.CONTROL -> drawControl(); Page.ENERGY -> drawEnergy(); Page.CALLS -> drawCalls(); Page.SETTINGS -> drawSettings()
             }
         }
         drawNotice()
@@ -111,14 +112,17 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         p.circle(46, 52, 22, ACCENT)
         p.iconCenter(IconId.HOME, S24, 46, 51, ON_ACCENT)
         p.text(80, 34, "우리집", TEXT, Font.TITLE)
-        c.navPages().forEachIndexed { k, pg ->
-            val y = 112 + k * 66
+        val pages = c.navPages()
+        val pitch = if (pages.size > 6) 61 else 66   // seven pages still end above the date
+        pages.forEachIndexed { k, pg ->
+            val y = 112 + k * pitch
             val on = c.page == pg
             if (on) { p.shape(24, y, 160, 54, 16, WHITE, 30); p.shape(24, y + 15, 4, 24, 2, ACCENT) }
-            p.icon(pageIcons.getValue(pg), S24, 42, y + 15, if (on) ACCENT else FAINT)
+            if (pg == Page.ENERGY) p.iconCenter(IconId.WX_BOLT, 40, 54, y + 27, if (on) ACCENT else FAINT)   // the bolt is drawn small in its box
+            else p.icon(pageIcons.getValue(pg), S24, 42, y + 15, if (on) ACCENT else FAINT)
             p.text(78, y + (54 - Font.BODY.height) / 2, pg.title, if (on) TEXT else MUTED)
             if (pg == Page.CALLS && c.totalRings != c.seenRings && c.page != Page.CALLS) p.circle(168, y + 27, 5, WARN)
-            p.hit(0, y, 196, 66, flash = false) { _, _ -> c.go(pg) }
+            p.hit(0, y, 196, pitch, flash = false) { _, _ -> c.go(pg) }
         }
         p.text(36, 548, dateText(), FAINT, Font.CAPTION)
     }
@@ -145,7 +149,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             val x = 24 + k * iw
             val on = c.page == pg
             if (on) p.shape(x + 4, 928, iw - 8, 76, 16, WHITE, 30)
-            p.iconCenter(pageIcons.getValue(pg), S24, x + iw / 2, 950, if (on) ACCENT else FAINT)
+            p.iconCenter(pageIcons.getValue(pg), if (pg == Page.ENERGY) 40 else S24, x + iw / 2, 950, if (on) ACCENT else FAINT)
             p.centerText(x, 970, iw, pg.title, if (on) TEXT else MUTED, Font.CAPTION)
             if (pg == Page.CALLS && c.totalRings != c.seenRings && c.page != Page.CALLS) p.circle(x + iw / 2 + 20, 940, 5, WARN)
             p.hit(x, 920, iw, 92, flash = false) { _, _ -> c.go(pg) }
@@ -340,12 +344,17 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         p.icon(IconId.BELL, S24, x + 24, y + 20, MUTED)
         p.text(x + 58, y + 18, "방문 호출", TEXT)
         p.icon(IconId.CHEVRON, S24, x + w - 48, y + 20, FAINT)
-        for (i in 0..2) {
-            val ry = y + 62 + i * 38
-            val fresh = c.recent(c.lastRingAt[i], 10 * 60000L)
+        // the doors of RING|<n>, and 3 (a lobby station LANcap has no RING index for: INTERCOM_DOORS) only if it rang
+        val at3 = c.lastRingEpoch(3)
+        val rows = if (at3 != 0L) 4 else 3
+        val pitch = if (rows == 4) (h - 72) / 4 else 38f
+        for (i in 0 until rows) {
+            val ry = y + (if (rows == 4) 58 else 62) + i * pitch
+            val at = if (i == 3) at3 else c.lastRingEpoch(i)
+            val fresh = at != 0L && System.currentTimeMillis() - at < 10 * 60000L
             p.icon(doorIcons[i], S24, x + 24, ry, if (fresh) WARN else MUTED)
             p.text(x + 58, ry - 2, DOOR_NAMES[i], TEXT, Font.CAPTION)
-            p.rightText(x + w - 24, ry - 2, c.formatAgo(c.lastRingAt[i]), if (fresh) WARN else FAINT, Font.CAPTION)
+            p.rightText(x + w - 24, ry - 2, c.formatAgoEpoch(at), if (fresh) WARN else FAINT, Font.CAPTION)
         }
     }
     private fun drawHome() {
@@ -778,7 +787,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         val today = t.get(Calendar.YEAR) == now.get(Calendar.YEAR) && t.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
         return if (today) hm else "${t.get(Calendar.MONTH) + 1}/${t.get(Calendar.DAY_OF_MONTH)} $hm"
     }
-    private fun outcomeText(e: CallEntry) = when {
+    private fun outcomeText(e: CallEntry) = outcomeOnly(e).let { o -> if (e.car || e.caller.isEmpty()) o else if (o.isEmpty()) "발신 ${e.caller}" else "$o · 발신 ${e.caller}" }
+    private fun outcomeOnly(e: CallEntry) = when {
         e.car -> if (e.kind == "in") "번호 끝 ${e.plate}" else "번호 끝 ${e.plate} · 알 수 없는 알림"
         e.outcome == "miss" -> "받지 않음"
         e.outcome.isEmpty() -> ""
@@ -840,6 +850,115 @@ class Screens(private val p: Painter, private val c: PanelController, private va
                 p.hit(x + 32, y + 1, w - 64, 64, flash = false) { _, _ -> photoOpen = name }
             }
         }
+    }
+
+    // ---------- energy (LANcap ELOG / EDAY / ENERGY) ----------
+    /** v with dec decimals and thousands commas, "—" for NaN (no String.format in the draw path). */
+    private fun num(v: Double, dec: Int): String {
+        if (v.isNaN() || v.isInfinite()) return "—"
+        var scale = 1L; repeat(dec) { scale *= 10 }
+        val r = Math.round(abs(v) * scale)
+        val ip = (r / scale).toString(); val fp = (r % scale).toString().padStart(dec, '0')
+        val sb = StringBuilder(if (v < 0 && r != 0L) "-" else "")
+        for (i in ip.indices) { if (i > 0 && (ip.length - i) % 3 == 0) sb.append(','); sb.append(ip[i]) }
+        if (dec > 0) sb.append('.').append(fp)
+        return sb.toString()
+    }
+    private fun hm(epochS: Long): String {
+        val c = Calendar.getInstance().apply { timeInMillis = epochS * 1000 }
+        val today = Calendar.getInstance()
+        val t = two(c.get(Calendar.HOUR_OF_DAY).toLong()) + ":" + two(c.get(Calendar.MINUTE).toLong())
+        return if (c.get(Calendar.DAY_OF_YEAR) == today.get(Calendar.DAY_OF_YEAR) && c.get(Calendar.YEAR) == today.get(Calendar.YEAR)) t
+            else "${c.get(Calendar.MONTH) + 1}/${c.get(Calendar.DAY_OF_MONTH)} $t"
+    }
+    private fun drawEnergy() {
+        val x = contentX; val w = contentW
+        val y1 = if (portrait) 216f else 126f; val h1 = if (portrait) 200f else 172f
+        val y2 = y1 + h1 + 12; val h2 = if (portrait) 868f - y2 else 546f - y2
+        val log = c.energyLog()
+        val k = c.energySel
+        val unit = EnergyItems.UNITS[k] + if (EnergyItems.UNIT_SURE[k]) "" else "?"
+        val dec = if (k == 0) 1 else 2
+        // meters
+        p.glass(x, y1, w, h1, 26)
+        val cw = (w - 48 - 4 * 8) / 5
+        for (i in 0 until EnergyItems.COUNT) {
+            val bx = x + 24 + i * (cw + 8); val on = i == k
+            p.shape(bx, y1 + 14, cw, 48, 16, if (on) ACCENT else WHITE, if (on) 256 else 24)
+            p.centerText(bx, y1 + 14 + (48 - Font.BODY.height) / 2, cw, EnergyItems.NAMES[i], if (on) ON_ACCENT else MUTED)
+            p.hit(bx, y1 + 14, cw, 48) { _, _ -> c.energySel = i }
+        }
+        val midnight = SkyCache.localMidnight(System.currentTimeMillis() / 1000)
+        val todayKey = java.util.Calendar.getInstance().let { it.get(java.util.Calendar.YEAR) * 10000 + (it.get(java.util.Calendar.MONTH) + 1) * 100 + it.get(java.util.Calendar.DAY_OF_MONTH) }
+        val v = log.view(k, midnight, log.days[todayKey]?.get(k) ?: Double.NaN)
+        val colW = (w - 48) / 3; val sy = y1 + 76
+        val labels = listOf("오늘 사용", "최근 속도 · 서버 갱신 기준", "검침값")
+        val values: List<Pair<String, Int>>
+        val notes: List<String>
+        if (v == null) {
+            values = List(3) { "—" to FAINT }
+            notes = listOf("", "", when {
+                !c.lancapLive -> "LANcap 연결 없음"
+                !c.elogSupported() -> "LANcap이 아직 보내지 않음"
+                c.elogState.startsWith("fail:") -> "받지 못함 (${c.elogState.substring(5)})"
+                else -> "자료 기다리는 중"
+            })
+        } else {
+            val rate = if (v.lastDelta.isNaN() || v.lastSpan <= 0) Double.NaN else v.lastDelta * 3600 / v.lastSpan
+            values = listOf(
+                (if (v.today.isNaN()) "—" else "${num(v.today, dec)} $unit") to TEXT,
+                (if (v.noUpdate && rate.isNaN()) "갱신 없음" else if (rate.isNaN()) "—" else "${num(rate, dec + 1)} $unit/시") to (if (v.noUpdate) MUTED else TEXT),
+                "${num(v.latest, dec)} $unit" to TEXT)
+            val sign = if (v.lastDelta < 0) "" else "+"
+            val span = if (v.lastSpan <= 0) "" else if (v.lastSpan < 5400) "${v.lastSpan / 60}분 동안 $sign${num(v.lastDelta, dec)}" else "${num(v.lastSpan / 3600.0, 1)}시간 동안 $sign${num(v.lastDelta, dec)}"
+            notes = listOf(if (v.today.isNaN()) "오늘 자료 없음" else if (v.todaySince == 0L) "자정 이후" else "${hm(v.todaySince)} 이후 (기록 시작)",
+                if (span.isEmpty()) (if (v.noUpdate) "서버 값이 아직 그대로" else "")
+                else (if (v.noUpdate) "갱신 없음 · " else "") + span + (if (!v.spanExact) " (추정)" else ""),
+                (if (v.updateKnown) "갱신 " else "확인 ") + hm(v.updatedAt))
+        }
+        for (i in 0..2) {
+            val cx = x + 24 + i * colW
+            p.text(cx, sy, labels[i], FAINT, Font.CAPTION)
+            p.text(cx, sy + 26, values[i].first, values[i].second, if (portrait) Font.BODY else Font.TITLE)
+            p.fitText(cx, sy + (if (portrait) 56 else 64), colW - 8, notes[i], MUTED, Font.CAPTION)
+        }
+        // month: running use, the forecast to the month's end, last month
+        p.glass(x, y2, w, h2, 26)
+        p.text(x + 24, y2 + 18, "이번 달 누적 · ${EnergyItems.NAMES[k]}", TEXT)
+        val ch = log.month(k, System.currentTimeMillis())
+        if (ch == null) { p.centerText(x, y2 + h2 / 2 - 12, w, "이번 달 자료가 없습니다", FAINT); return }
+        val now = ch.ys.last()
+        val summary = "이번 달 ${num(now, dec)} · 월말 예상 " + (if (ch.forecast.isNaN()) "자료 부족" else num(ch.forecast, dec)) +
+            (if (ch.lastMonth.isNaN()) "" else " · 지난달 ${num(ch.lastMonth, dec)}") + " $unit"
+        p.rightText(x + w - 24, y2 + 22, summary, MUTED, Font.CAPTION)
+        val gx = x + 72; val gw = w - 72 - 28; val gy = y2 + 62; val gh = h2 - 62 - 72
+        var top = maxOf(now, if (ch.forecast.isNaN()) 0.0 else ch.forecast, if (ch.lastMonth.isNaN()) 0.0 else ch.lastMonth)
+        if (top <= 0) top = 1.0
+        top *= 1.1
+        fun gxOf(d: Float) = gx + gw * d / ch.days
+        fun gyOf(u: Double) = (gy + gh - gh * (u.coerceIn(0.0, top) / top)).toFloat()   // a reading below the start (meter changed) stays on the axis
+        p.span(gx, gy + gh, gw, WHITE, 60)
+        for (f in listOf(0.5, 1.0)) { p.span(gx, gyOf(top / 1.1 * f), gw, WHITE, 18); p.rightText(gx - 8, gyOf(top / 1.1 * f) - 12, num(top / 1.1 * f, if (top > 100) 0 else 1), FAINT, Font.SMALL) }
+        for (d in listOf(1, 10, 20, ch.days)) p.centerText(gxOf(d - 0.5f) - 20, gy + gh + 6, 40, "${d}일", FAINT, Font.SMALL)
+        if (!ch.lastMonth.isNaN()) {
+            val ly = gyOf(ch.lastMonth)
+            p.polyline(floatArrayOf(gx, ly, gx + gw, ly), 2, MUTED, 120, 1.5f, 6f)
+            p.text(gx + 6, ly - 20, "지난달", MUTED, Font.SMALL)
+        }
+        val n = ch.xs.size
+        val pts = FloatArray(2 * n) { if (it % 2 == 0) gxOf(ch.xs[it / 2]) else gyOf(ch.ys[it / 2]) }
+        val est = ch.xs.indexOfFirst { it >= ch.estimatedTo }.coerceAtLeast(0)   // points up to here only join the start
+        if (est > 0) p.polyline(pts, est + 1, FAINT, 256, 2.5f, 5f)
+        p.polyline(pts.copyOfRange(2 * est, 2 * n), n - est, ACCENT, 256, 3f)
+        for (i in est until n) p.circle(pts[2 * i], pts[2 * i + 1], 3.5f, ACCENT)
+        if (!ch.forecast.isNaN()) {
+            val fx = gxOf(ch.days.toFloat()); val fy = gyOf(ch.forecast)
+            p.polyline(floatArrayOf(pts[2 * n - 2], pts[2 * n - 1], fx, fy), 2, WARN, 256, 2.5f, 7f)
+            p.circle(fx, fy, 5f, WARN)
+        }
+        val legend = (if (est > 0) "점선(회색): 1일~첫 기록 추정 · " else "") + (if (!ch.startKnown) "첫 기록부터 · " else "") +
+            "주황 점선: 최근 7일 평균 ${num(ch.dailyAvg, dec)} $unit/일로 연장"
+        p.fitText(x + 24, y2 + h2 - 34, w - 48, if (ch.dailyAvg.isNaN()) "월말 예상: 자료 부족 (최근 7일 중 2일 이상 필요)" else legend, FAINT, Font.CAPTION)
     }
 
     // ---------- settings ----------
@@ -1089,16 +1208,17 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         val b1x = if (portrait) x + 24 else ix + 24; val b1y = if (portrait) y + ph - 24 - bh else y + ph - 24 - bh * 2 - gap
         val b2x = if (portrait) b1x + bw + gap else b1x; val b2y = y + ph - 24 - bh
         when (c.talk) {
-            PanelController.Talk.NONE -> {
-                p.button(b1x, b1y, bw, bh, "통화", ACCENT, 256, ON_ACCENT, IconId.HEADSET)
-                p.hit(b1x, b1y, bw, bh) { _, _ -> c.answerCall() }
-            }
+            PanelController.Talk.NONE ->
+                if (c.canAnswer()) {
+                    p.button(b1x, b1y, bw, bh, "통화", ACCENT, 256, ON_ACCENT, IconId.HEADSET)
+                    p.hit(b1x, b1y, bw, bh) { _, _ -> c.answerCall() }
+                } else p.button(b1x, b1y, bw, bh, "통화 불가", WHITE, 20, FAINT, IconId.HEADSET)
             PanelController.Talk.ANSWERING -> p.button(b1x, b1y, bw, bh, "연결 중", WHITE, 20, FAINT, IconId.HEADSET)
             PanelController.Talk.TALKING ->
                 if (c.canOpenDoor()) {
                     p.button(b1x, b1y, bw, bh, if (left >= 0) "다시 열기" else "문 열기", ACCENT, 256, ON_ACCENT, IconId.DOOR)
                     p.hit(b1x, b1y, bw, bh) { _, _ -> c.openDoor() }
-                } else p.button(b1x, b1y, bw, bh, "문 열기", WHITE, 20, FAINT, IconId.DOOR)
+                } else p.button(b1x, b1y, bw, bh, if (c.doorOpenable()) "문 열기" else "통화 중", WHITE, 20, FAINT, IconId.DOOR)
         }
         if (c.talk == PanelController.Talk.NONE) {
             p.button(b2x, b2y, bw, bh, "닫기", WHITE, 34, TEXT, IconId.CHECK)

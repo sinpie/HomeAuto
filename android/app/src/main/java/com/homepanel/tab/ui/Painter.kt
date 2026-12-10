@@ -155,6 +155,15 @@ class Painter(res: Resources, val measurer: TextMeasurer, val moon: MoonRender) 
             cap = androidx.compose.ui.graphics.StrokeCap.Round)
     }
 
+    /** A line through n design points (x, y pairs), optionally dashed (dash design px). */
+    fun polyline(xy: FloatArray, n: Int, c: Int, alpha: Int = 256, width: Float = 2.5f, dash: Float = 0f) {
+        if (n < 2) return
+        val path = Path().apply { moveTo(px(xy[0]), py(xy[1])); for (i in 1 until n) lineTo(px(xy[2 * i]), py(xy[2 * i + 1])) }
+        d.drawPath(path, color(c, alpha), style = Stroke(width * u, cap = androidx.compose.ui.graphics.StrokeCap.Round,
+            join = androidx.compose.ui.graphics.StrokeJoin.Round,
+            pathEffect = if (dash > 0) androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(dash * u, dash * u)) else null))
+    }
+
     // ---- text ----
     private fun style(f: Font): TextStyle = styles.getOrPut(f to u) {
         TextStyle(fontSize = TextUnit(f.px * u / d.density / d.fontScale, TextUnitType.Sp), fontWeight = FontWeight(f.weight))

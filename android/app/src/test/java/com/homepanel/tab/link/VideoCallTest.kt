@@ -85,6 +85,9 @@ class VideoCallTest {
         val v = CallEntry(false, 1765100000000, 3, "8004", "miss", "v1765100000000.jpg", clip = "c1765100000000.mp4")
         assertEquals(v, CallFormat.parse(CallFormat.line(v)))
         assertEquals("", CallFormat.parse("V\t1765100000000\t3\t8004\topen\tv1765100000000.jpg")?.clip)   // before clips
+        val withCaller = v.copy(caller = "10.0.0.9")
+        assertEquals(withCaller, CallFormat.parse(CallFormat.line(withCaller)))
+        assertEquals("", CallFormat.parse(CallFormat.line(v.copy(caller = ""))).let { it?.caller })
     }
     @Test fun oldestClipsGoFirstOverTheLimit() {
         val sizes = mapOf("c300.mp4" to 400L, "c100.mp4" to 400L, "c200.mp4" to 400L)

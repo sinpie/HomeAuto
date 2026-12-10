@@ -147,8 +147,8 @@ class LancapTest {
 
     // LANcap side, written from the protocol text (lancap-events header): keystream block b = HMAC(kenc, seq b),
     // tag = HMAC(kmac, "L2P|" seq ct) cut to 16 bytes.
-    private fun seal(text: String, seq: Long): String {
-        val pt = text.toByteArray()
+    private fun seal(text: String, seq: Long): String = sealBytes(text.toByteArray(), seq)
+    private fun sealBytes(pt: ByteArray, seq: Long): String {
         val ct = ByteArray(pt.size)
         for (i in pt.indices) {
             val ks = LancapLink.hmac(kenc, LancapLink.be(seq) + LancapLink.be((i / 32).toLong()))
@@ -169,6 +169,14 @@ class LancapTest {
         val f = seal("PING", 1)
         val forged = f.dropLast(1) + (if (f.last() == '0') '1' else '0')
         assertNull(LancapLink.openFrame(forged, 1, kenc, kmac))
+    }
+
+    @Test fun utf8LinesOpenButBrokenUtf8OrControlsDoNot() {
+        val t = "NOTICE|T|12|0|엘리베이터 점검 안내"
+        assertEquals(t, LancapLink.openFrame(seal(t, 1), 1, kenc, kmac))
+        assertNull(LancapLink.openFrame(sealBytes(byteArrayOf(0x41, 0xEC.toByte(), 0x41), 1), 1, kenc, kmac))   // cut UTF-8
+        assertNull(LancapLink.openFrame(sealBytes(byteArrayOf(0x41, 0xC2.toByte(), 0x85.toByte()), 1), 1, kenc, kmac))   // U+0085
+        assertNull(LancapLink.openFrame(seal("A	B", 1), 1, kenc, kmac))
     }
 
     @Test fun commandFrameMatchesSpec() {
