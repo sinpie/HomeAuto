@@ -99,6 +99,21 @@ class Painter(res: Resources, val measurer: TextMeasurer, val moon: MoonRender) 
         val c = cx.toFloat(); val e = cy.toFloat(); val rr = r.toFloat(); val f = flashR.toFloat()
         hits += Hit(Rect(c - rr, e - rr, c + rr, e + rr), true, Rect(c - f, e - f, c + f, e + f), f, action)
     }
+    /** The targets added since index `from` belong to a scrolled pane showing top..bottom: those outside it are
+     *  dropped, the others are cut to it. */
+    fun clipHits(from: Int, top: Float, bottom: Float) {
+        var i = from
+        while (i < hits.size) {
+            val hh = hits[i]; val r = hh.rect
+            val gone = if (hh.circle) r.center.y < top || r.center.y > bottom else minOf(r.bottom, bottom) - maxOf(r.top, top) < 16
+            if (gone) { hits.removeAt(i); continue }
+            if (!hh.circle && (r.top < top || r.bottom > bottom)) {
+                val f = hh.flash?.let { Rect(it.left, maxOf(it.top, top), it.right, maxOf(minOf(it.bottom, bottom), maxOf(it.top, top) + 1)) }
+                hits[i] = Hit(Rect(r.left, maxOf(r.top, top), r.right, minOf(r.bottom, bottom)), false, f, hh.flashR, hh.action)
+            }
+            i++
+        }
+    }
     /** An overlay: taps outside its own targets do nothing. */
     fun modal() { hits.clear(); hits += Hit(Rect(-1e5f, -1e5f, 1e5f, 1e5f), false, null, 0f) { _, _ -> } }
     fun tap(x: Float, y: Float): Boolean {

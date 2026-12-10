@@ -97,7 +97,9 @@ class MainActivity : ComponentActivity(), PanelHost {
         // screen has no time for a permission dialog
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
-        controller = PanelController(WallpadLink(net), LancapLink(net), weather, SkyCache(), config, this, calls, video)
+        controller = PanelController(WallpadLink(net), LancapLink(net), weather, SkyCache(), config, this, calls, video, java.io.File(filesDir, "energy_months.txt"))
+        chime.tune = config.chimeTune; chime.volume = config.chimeVolume
+        com.homepanel.tab.link.VideoLink.talkGain = (config.talkVolume / 100f).let { it * it }
         debug = DebugServer { line -> debugLine(line) }
         debug.start()
         controller.start()
@@ -131,6 +133,7 @@ class MainActivity : ComponentActivity(), PanelHost {
     override fun bridgeOut(line: String) = debug.broadcast(line)
     private val chime = Chime { resources.openRawResource(R.raw.ring).use { it.readBytes() } }
     override fun ringtone(on: Boolean) = chime.set(on)
+    override fun chimeSetup(tune: Int, volume: Int, preview: Boolean) { chime.tune = tune; chime.volume = volume; if (preview) chime.preview() }
 
     // LANcap's Wi-Fi setup network, joined for this app alone (Android 10+: no internet, the user confirms in a system
     // dialog; the tablet leaves its home Wi-Fi meanwhile and goes back to it when this request is released). Only the

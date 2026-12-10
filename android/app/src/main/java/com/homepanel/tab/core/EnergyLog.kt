@@ -116,6 +116,13 @@ class EnergyLog(private val max: Int = 600) {
         monthRead.getOrPut(ym) { DoubleArray(EnergyItems.COUNT) { Double.NaN } }[k] = read
         changes++
     }
+    fun monthReceivedAt(ym: Int): Long = monthAt[ym] ?: 0L
+    /** The server had nothing for month ym (before the meters' history begins): kept so it is not asked again. */
+    fun setMonthEmpty(ym: Int, atMs: Long = System.currentTimeMillis()) {
+        monthAt[ym] = atMs
+        monthUse.getOrPut(ym) { DoubleArray(EnergyItems.COUNT) { Double.NaN } }
+        monthRead.getOrPut(ym) { DoubleArray(EnergyItems.COUNT) { Double.NaN } }
+    }
     /** Month ym has to be asked for: nothing held, or its figures were received before it ended (then they are the
      *  use up to that day, not the month's: "last month" would stay at the day this month's figures were asked). */
     fun needsMonth(ym: Int, nowMs: Long): Boolean {

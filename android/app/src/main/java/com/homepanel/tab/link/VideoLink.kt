@@ -43,6 +43,8 @@ import com.homepanel.tab.link.LancapLink.Companion.toHex
 // app's G.723.1 codec both ways (Android has none).
 class VideoLink(private val micAllowed: () -> Boolean = { false }, private val onFrame: () -> Unit) {
     companion object {
+        /** The caller's voice level, 0..1 (settings: call volume). */
+        @Volatile var talkGain = 1f
         const val PORT = 8893
         const val MAX_RECORD = 70000          // the reference viewer's limit for one record
         const val STEP_MS = 5000              // HELLO and OK must each arrive within this
@@ -369,6 +371,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
     /** The caller's voice: G.723.1 frames -> 8 kHz speaker output. Writes never block the receive thread: a full buffer
      *  (over 0.3 s behind) drops the frame. */
     private class VoicePlayer {
+        private var shown = -1f
         private val dec = G723Decoder()
         private val track: AudioTrack
         init {
@@ -385,9 +388,11 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
             } catch (e: Exception) { dec.close(); throw e }
             track.play()
         }
+        private fun level() { val g = talkGain; if (g != shown) { shown = g; try { track.setVolume(g) } catch (_: Exception) {} } }
         /** Plays the frames in payload[off..] (and gives them to rec); returns how many. */
         fun play(payload: ByteArray, off: Int, rec: CallRecorder?): Int {
             var p = off; var n = 0
+            level()
             while (p < payload.size) {
                 val used = dec.decode(payload, p, payload.size - p)
                 if (used <= 0) break

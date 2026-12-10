@@ -78,6 +78,7 @@ interface PanelHost {
     fun setBrightness(percent: Int)       // window brightness; 100 also wakes the screen (visitor call)
     fun bridgeOut(line: String)           // to the USB-bridge equivalent (debug port client), e.g. "CMD|E|call"
     fun ringtone(on: Boolean)             // visitor-call chime; called every tick, acts on a change
+    fun chimeSetup(tune: Int, volume: Int, preview: Boolean) {}   // which ringtone, how loud (10..100), play it once
     fun joinSetupWifi(ssid: String, psk: String)   // LANcap's setup network for the app alone: answer with wifi.setupNetwork()
     fun leaveSetupWifi()
     fun pickerClosed() {}                 // the location map is off the screen: its tiles can go
@@ -86,10 +87,13 @@ interface PanelHost {
 }
 
 class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val weatherSvc: Weather, val sky: SkyCache,
-                      val config: Config, private val host: PanelHost, val calls: CallLog, val video: VideoLink) {
+                      val config: Config, private val host: PanelHost, val calls: CallLog, val video: VideoLink,
+                      private val energyFile: java.io.File? = null) {
     companion object {
         const val NOTICE_RAW_MAX = 80
         const val ENERGY_REFRESH_MS = 30 * 60_000L
+        const val ENERGY_HISTORY_MONTHS = 36     // month figures asked for and kept (yearly and seasonal views)
+        const val ENERGY_GAP_MS = 11_000L        // between two ENERGY requests (LANcap asks the server once per 10 s)
         const val IDLE_DIM_MS = 60_000L
         const val GHOST_MS = 3_000L
         const val DIM_SHADE = 0.88f     // black over the picture while dark
@@ -151,7 +155,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     }
     private fun checkIdle() {
         if (dimmed || activeRing >= 0) return
-        if (nowMs() - lastTouchAt > IDLE_DIM_MS) { dimmed = true; host.setBrightness(config.dimLevel); dirty = true }
+        if (nowMs() - lastTouchAt > config.idleSec * 1000L) {
+            dimmed = true; host.setBrightness(config.dimLevel); dirty = true
+            if (config.homeOnIdle && !pickerOpen && !wifi.open && !gasConfirm && talk == Talk.NONE) page = Page.HOME
+        }
     }
     fun invalidate() { dirty = true }
     /** After a touch (main thread): redraw now, not at the next tick. */
@@ -295,7 +302,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val port = if (videoHost.isNotEmpty()) override.getOrNull(1)?.toIntOrNull() ?: VideoLink.PORT else VideoLink.PORT
         if (host.isEmpty() || config.lancapKey.length != 64) return
         // the call's first 30 s as a clip, once per call (a link made again during the call does not record again)
-        val clipTo = if (!demo && clipFor != e.at && e.clip.isEmpty()) calls.clipTarget(e.at)?.also { clipFor = e.at } else null
+        val clipTo = if (!demo && config.recordOn && clipFor != e.at && e.clip.isEmpty()) calls.clipTarget(e.at)?.also { clipFor = e.at } else null
         video.start(host, port, config.lancapKey, clipTo)
         videoEntry = e; videoStartedAt = nowMs(); seenCapture = video.captureSerial; ringVideo = true; dirty = true
     }
@@ -380,7 +387,20 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     private var histAsked = -1L                         // the session HIST was asked in
     private var answerQueuedAt = 0L                     // answer pressed, waiting for the video link
     // ---------- real-time energy (ELOG from LANcap, CAPS elog) ----------
-    val elog = EnergyLog()
+    val elog = EnergyLog().also { log -> try { energyFile?.takeIf { it.exists() }?.let { EnergyStats.loadMonths(log, it.readText()) } } catch (e: Exception) { android.util.Log.w("HomePanel", "energy months: $e") } }
+    var energyView = 2                                  // the report's view (monthly first, user request): 0 summary, 1 daily, 2 monthly, 3 yearly and seasons
+        set(v) { field = v.coerceIn(0, 3); dirty = true }
+    private var energyNextAt = 0L                       // no ENERGY request before this (nowMs)
+    private var energyEmptyRun = 0                      // history months in a row the server had nothing for
+    private val energyTried = HashSet<Int>()            // months asked in this session (a failed one waits for the next)
+    private val energySaver = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "energy").apply { isDaemon = true } }
+    private fun saveEnergyMonths() {
+        val f = energyFile ?: return
+        val text = EnergyStats.monthsText(elog)
+        energySaver.execute { try { val tmp = java.io.File(f.path + ".tmp"); tmp.writeText(text); tmp.renameTo(f) } catch (e: Exception) { android.util.Log.w("HomePanel", "energy months: $e") } }
+    }
+    /** How far the month history is: months held of ENERGY_HISTORY_MONTHS, and whether more are being asked. */
+    fun energyHistory(): Pair<Int, Boolean> = elog.monthUse.count { e -> e.value.any { !it.isNaN() } } to (energyAsk.isNotEmpty() || energyWaiting.isNotEmpty())
     private val noticeRaw = ArrayDeque<String>()       // NOTICE lines as received (debug: NOTICES), until the notice page
     private val demoElog by lazy { demoEnergy() }
     fun energyLog() = if (demo) demoElog else elog
@@ -415,10 +435,22 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val c = Calendar.getInstance()
         val today = c.get(Calendar.YEAR) * 10000 + (c.get(Calendar.MONTH) + 1) * 100 + c.get(Calendar.DAY_OF_MONTH)
         if ("eday" in caps && elog.newestDay() < today) lancap.send("EDAY|${elog.newestDay()}")
-        if ("energy" in caps && energyAsk.isEmpty() && energyWaiting.isEmpty()) {
-            fun ask() { val ym = c.get(Calendar.YEAR) * 100 + c.get(Calendar.MONTH) + 1
-                if (elog.needsMonth(ym, System.currentTimeMillis())) energyAsk += "ENERGY|${ym / 100}|${"%02d".format(ym % 100)}" }
-            ask(); c.add(Calendar.MONTH, -1); ask()
+        if ("energy" in caps) {
+            // this month and last month first, then the history, newest first, each month once (kept on the tablet):
+            // it stops where the server has nothing
+            fun ym() = c.get(Calendar.YEAR) * 100 + c.get(Calendar.MONTH) + 1
+            fun line(ym: Int) = "ENERGY|${ym / 100}|${"%02d".format(ym % 100)}"
+            fun wanted(ym: Int) = elog.needsMonth(ym, System.currentTimeMillis()) && line(ym) != energyWaiting && line(ym) !in energyAsk
+            val front = ArrayList<String>()
+            if (wanted(ym())) front += line(ym())
+            c.add(Calendar.MONTH, -1)
+            if (wanted(ym())) front += line(ym())
+            energyAsk.addAll(0, front)
+            energyEmptyRun = 0
+            for (i in 2..ENERGY_HISTORY_MONTHS) {
+                c.add(Calendar.MONTH, -1)
+                if (ym() !in energyTried && wanted(ym())) energyAsk += line(ym())
+            }
         }
     }
     /** Test: the check for missing day starts and months is due now. */
@@ -430,23 +462,43 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         if (energyWaiting.isNotEmpty() && now - energySentAt < (if (energyBusyRetry) 10_000L else 15_000L)) return
         if (energyWaiting.isNotEmpty() && energyBusyRetry) { energyBusyRetry = false; energyRetried = true; if (lancap.send(energyWaiting)) { energySentAt = now; return } }
         energyWaiting = ""; energyRetried = false
-        val next = energyAsk.removeFirstOrNull() ?: return
-        if (lancap.send(next)) { energyWaiting = next; energySentAt = now }
+        val next = energyAsk.firstOrNull() ?: return
+        // the history is asked slowly (this month and last month at once, as before)
+        val cal = Calendar.getInstance(); val lastYm = EnergyStats.prevMonth(cal.get(Calendar.YEAR) * 100 + cal.get(Calendar.MONTH) + 1)
+        if (now < energyNextAt && (next.split('|').let { (it[1] + it[2]).toIntOrNull() } ?: 0) < lastYm) return
+        energyAsk.removeFirst()
+        if (lancap.send(next)) { energyWaiting = next; energySentAt = now; energyNextAt = now + ENERGY_GAP_MS }
     }
     private fun energyLine(l: String) {
         val f = l.split('|')
         val want = energyWaiting.split('|').let { if (it.size == 3) (it[1] + it[2]).toIntOrNull() else null }
         if (want == null || f.getOrNull(1)?.toIntOrNull() != want) return   // not the month asked for (a late answer)
         when (f.getOrNull(2)) {
-            "END" -> energyWaiting = ""
+            "END" -> { energyWaiting = ""; energyMonthDone(want, true) }
             // busy: once more after 10 s, then the next refresh
-            "FAIL" -> if (f.getOrNull(3) == "busy" && !energyRetried) { energyBusyRetry = true; energySentAt = nowMs() } else energyWaiting = ""
+            "FAIL" -> if (f.getOrNull(3) == "busy" && !energyRetried) { energyBusyRetry = true; energySentAt = nowMs() } else { energyWaiting = ""; energyMonthDone(want, false) }
             else -> {
                 val m = EnergyLines.month(l) ?: return
                 elog.setMonth(m.ym, m.item, m.use, m.read)
             }
         }
         if (page == Page.ENERGY) dirty = true
+    }
+    /** A month's answer is over. A past month the server had nothing for (no item, or every reading 0) is kept as
+     *  empty; after two such months, or two failures, in a row the older ones are not asked (empty ones for good). */
+    private fun energyMonthDone(ym: Int, answered: Boolean) {
+        energyTried += ym
+        val c = Calendar.getInstance(); val cur = c.get(Calendar.YEAR) * 100 + c.get(Calendar.MONTH) + 1
+        val read = elog.monthRead[ym]
+        val has = answered && read != null && read.any { !it.isNaN() && it != 0.0 }
+        if (ym >= EnergyStats.prevMonth(cur)) { if (has) saveEnergyMonths(); return }
+        if (has) { energyEmptyRun = 0; saveEnergyMonths(); return }
+        if (answered) elog.setMonthEmpty(ym)
+        if (++energyEmptyRun >= 2) {
+            if (answered) for (q in energyAsk) q.split('|').let { f -> (f[1] + f[2]).toIntOrNull()?.let { elog.setMonthEmpty(it) } }
+            energyAsk.clear()
+        }
+        if (answered) saveEnergyMonths()
     }
     /** ELOG|S|.. a reading (also pushed live), ELOG|END|<n>, ELOG|FAIL|<why>. */
     private fun elogLine(l: String) {
@@ -473,19 +525,40 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             if (t % 86400 == 0L) v[4] += 0.04
             log.add(EnergySample(t, v.map { Math.round(it * 100) / 100.0 }.toDoubleArray()))
         }
-        // day starts back to the 1st (about 13 kWh, 0.3 m3 gas, 1.3 m3 water, 0.5 m3 hot water a day) and month figures
-        val c = Calendar.getInstance()
-        val today = c.get(Calendar.DAY_OF_MONTH); val ym = c.get(Calendar.YEAR) * 100 + c.get(Calendar.MONTH) + 1
+        // day starts for the last 45 days (about 13 kWh, 0.3 m3 gas, 1.3 m3 water, 0.5 m3 hot water a day; weekends a
+        // little more) and 30 months of month figures with the seasons in them
         val perDay = doubleArrayOf(13.0, 0.3, 1.3, 0.5, 0.04)
-        // day starts rise by about perDay (varying), ending just below today's newest reading
-        val cum = Array(5) { k -> DoubleArray(today) }
-        for (k in 0 until 5) for (d in 1 until today) cum[k][d] = cum[k][d - 1] + perDay[k] * (0.8 + 0.4 * ((d * 7 + k) % 5) / 4)
         val newest = log.samples.last().v
-        val start = DoubleArray(5) { newest[it] - perDay[it] * 0.5 - cum[it][today - 1] }
-        for (d in 1..today) log.addDay(ym * 100 + d, DoubleArray(5) { Math.round((start[it] + cum[it][d - 1]) * 100) / 100.0 })
-        for (k in 0 until 5) {
-            log.setMonth(ym, k, log.samples.last().v[k] - start[k], log.samples.last().v[k])
-            c.add(Calendar.MONTH, -1); log.setMonth(c.get(Calendar.YEAR) * 100 + c.get(Calendar.MONTH) + 1, k, perDay[k] * 30.5, start[k]); c.add(Calendar.MONTH, 1)
+        val c = Calendar.getInstance()
+        val ym = c.get(Calendar.YEAR) * 100 + c.get(Calendar.MONTH) + 1
+        val start = DoubleArray(5) { newest[it] - perDay[it] * 0.5 }   // today's start
+        var monthStart = start.copyOf()
+        for (i in 0 until 45) {
+            val key = c.get(Calendar.YEAR) * 10000 + (c.get(Calendar.MONTH) + 1) * 100 + c.get(Calendar.DAY_OF_MONTH)
+            log.addDay(key, DoubleArray(5) { Math.round(start[it] * 100) / 100.0 })
+            if (key / 100 == ym) monthStart = start.copyOf()
+            c.add(Calendar.DAY_OF_MONTH, -1)
+            val wd = c.get(Calendar.DAY_OF_WEEK); val weekend = wd == Calendar.SATURDAY || wd == Calendar.SUNDAY
+            for (k in 0 until 5) start[k] -= perDay[k] * (0.8 + 0.4 * ((i * 7 + k) % 5) / 4) * (if (weekend) 1.25 else 1.0)
+        }
+        // month m's share of a year for each meter: electricity peaks in August and January, gas, hot water and
+        // heating in winter, water stays level
+        fun season(k: Int, m: Int): Double = when (k) {
+            0 -> doubleArrayOf(1.15, 1.05, 0.9, 0.85, 0.85, 0.95, 1.2, 1.35, 1.0, 0.85, 0.9, 1.1)[m - 1]
+            2 -> doubleArrayOf(0.95, 0.95, 1.0, 1.0, 1.05, 1.05, 1.1, 1.1, 1.0, 1.0, 0.95, 0.95)[m - 1]
+            3 -> doubleArrayOf(1.4, 1.3, 1.1, 0.9, 0.8, 0.7, 0.6, 0.6, 0.8, 1.0, 1.2, 1.4)[m - 1]
+            else -> doubleArrayOf(2.4, 2.1, 1.5, 0.7, 0.3, 0.15, 0.1, 0.1, 0.2, 0.7, 1.5, 2.2)[m - 1]
+        }
+        val read = monthStart.copyOf()   // the reading at this month's start, going back month by month
+        for (k in 0 until 5) log.setMonth(ym, k, newest[k] - monthStart[k], newest[k])
+        var m = ym
+        for (i in 1..30) {
+            m = EnergyStats.prevMonth(m)
+            for (k in 0 until 5) {
+                val use = Math.round(perDay[k] * 30.4 * season(k, m % 100) * (1.0 - 0.03 * (i / 12)) * 100) / 100.0
+                log.setMonth(m, k, use, Math.round(read[k] * 100) / 100.0)
+                read[k] -= use
+            }
         }
         return log
     }
@@ -881,6 +954,24 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     }
 
     // ---------- settings ----------
+    fun setChime(tune: Int, volume: Int) {
+        val n = com.homepanel.tab.Chime.NAMES.size
+        config.chimeTune = ((tune % n) + n) % n; config.chimeVolume = volume
+        host.chimeSetup(config.chimeTune, config.chimeVolume, config.chimeOn && activeRing < 0)
+        dirty = true
+    }
+    fun setTalkVolume(v: Int) { config.talkVolume = v; VideoLink.talkGain = (config.talkVolume / 100f).let { it * it }; dirty = true }
+    /** Meter k is posted once a day just after midnight, so what shows as today's use is yesterday's. Learned from
+     *  the readings and kept; until a day has shown it, from today's readings so far. */
+    fun energyPosted(k: Int): Boolean {
+        if (demo) return false
+        val now = System.currentTimeMillis() / 1000
+        val seen = EnergyStats.postedDaily(elog, k, SkyCache.localMidnight(now), now)
+        if (seen.second) config.setEnergyPosted(k, seen.first)
+        return when (config.energyPosted(k)) { 1 -> true; 0 -> false; else -> seen.first }
+    }
+    fun setDimLevel(v: Int) { config.dimLevel = v.coerceIn(0, 50); dirty = true }
+    fun energyGoal(k: Int): Int = if (k in 0..3) config.energyGoal(k) else 0
     fun setBrightnessLevel(v: Int) {
         val b = v.coerceIn(10, 100)
         if (b != brightness) { brightness = b; config.brightness = b; if (activeRing < 0 && !dimmed) host.setBrightness(b); dirty = true }
@@ -1176,7 +1267,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         checkCallVideo()
         checkTalk()
         ringing = activeRing >= 0 && !ringSilenced   // rings until answer / open pressed, closed or ended
-        host.ringtone(ringing)
+        host.ringtone(ringing && config.chimeOn)
         if (noticeAt != 0L && now - noticeAt > 3000) { noticeAt = 0; dirty = true }
         if ((bridge || lancapLive) && !online()) { bridge = false; lancapLive = false; clearLiveState(); dirty = true }
         else {
@@ -1336,6 +1427,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             line.startsWith("NOTICE|GET|") -> { val f = line.split('|'); val cmd = if (f.size == 4) LancapLink.noticeGetCommand(f[2], f[3]) else null
                 out += if (cmd != null && lancap.send(cmd)) "SENT" else "NOT_SENT" }
             line == "NOTICES" -> { out += noticeRaw; out += "NOTICES|${noticeRaw.size}" }   // the raw NOTICE lines received, newest last
+            line == "EMONTHS" -> {   // the month figures held (the report's history), newest first
+                for (ym in elog.monthRead.keys.sortedDescending()) out += "EMONTHS|$ym|" + (0 until EnergyItems.COUNT).joinToString("|") { k -> elog.monthUse[ym]?.get(k)?.takeIf { !it.isNaN() }?.toString() ?: "-" }
+                out += "EMONTHS|held|${energyHistory().first}|asking|${energyAsk.size}|waiting|${energyWaiting.ifEmpty { "-" }}"
+            }
             line == "ELOG" -> out += "ELOG|state|${elogState.ifEmpty { "-" }}|samples|${elog.samples.size}|newest|${elog.newest()}|days|${elog.days.size}|supported|${elogSupported()}"
             line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|lancap_rssi|$lancapRssi|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches|ring_station|${ringStation.ifEmpty { "-" }}|video|${video.state}|frames|${video.frames}|photo|$ringPhoto|calls|${callEntries().size}|ringtone|$ringing|talk|$talk|hangup_s|${hangupSecondsLeft()}|talk_error|${talkError.ifEmpty { "-" }}|wifi_lock|$wifiAwake"
             line.startsWith("LANCAPHOST|") -> {   // test only: LANcap at host:port (a fake one over adb reverse), empty = beacons

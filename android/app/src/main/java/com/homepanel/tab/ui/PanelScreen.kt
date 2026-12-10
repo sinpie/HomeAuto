@@ -79,6 +79,7 @@ fun PanelScreen(c: PanelController, painter: Painter, screens: Screens, map: Map
                 val slop = 12 * painter.u
                 val pickerDrag = c.pickerOpen && !map.searchOpen && start.y > (if (screens.portrait) 142f else 100f)
                 val listDrag = screens.wifiListRect?.contains(start) == true   // LANcap Wi-Fi pick list
+                val paneDrag = !listDrag && !c.pickerOpen && screens.scrollRect?.contains(start) == true   // settings rows, control cards
                 var moved = false; var pinched = false; var pinchStart = 0f
                 var last = down.position
                 while (true) {
@@ -101,6 +102,7 @@ fun PanelScreen(c: PanelController, painter: Painter, screens: Screens, map: Map
                     val p = pressed[0].position
                     if (!moved && abs(p.x - down.position.x) + abs(p.y - down.position.y) > slop) moved = true
                     if (moved && pickerDrag) { map.drag(p.x - last.x, p.y - last.y); c.refresh() }
+                    if (moved && paneDrag) { screens.scrollBy(-(p.y - last.y) / painter.u); c.refresh() }
                     if (moved && listDrag) { screens.scrollWifiList(-(p.y - last.y) / painter.u); c.refresh() }
                     last = p
                     pressed[0].consume()

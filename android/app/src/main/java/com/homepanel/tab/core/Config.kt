@@ -14,6 +14,21 @@ class Config(private val p: SharedPreferences) : LocationStore {
     var brightness: Int get() = p.getInt("brightness", 80); set(v) { p.edit().putInt("brightness", v).apply() }
     // Idle brightness in percent; 0 = the backlight's minimum (the screen stays on). The screen is never turned off.
     var dimLevel: Int get() = p.getInt("dim_level", 0); set(v) { p.edit().putInt("dim_level", v.coerceIn(0, 100)).apply() }
+    // Settings page: seconds without a touch before the screen goes dark, back to the home page then, the visitor
+    // chime, recording of lobby calls, and a monthly goal per meter (0 = none; kWh for electricity, m3 for the others)
+    var idleSec: Int get() = p.getInt("idle_sec", 60).coerceIn(15, 3600); set(v) { p.edit().putInt("idle_sec", v.coerceIn(15, 3600)).apply() }
+    var homeOnIdle: Boolean get() = p.getBoolean("home_on_idle", false); set(v) { p.edit().putBoolean("home_on_idle", v).apply() }
+    var chimeOn: Boolean get() = p.getBoolean("chime_on", true); set(v) { p.edit().putBoolean("chime_on", v).apply() }
+    var recordOn: Boolean get() = p.getBoolean("record_on", true); set(v) { p.edit().putBoolean("record_on", v).apply() }
+    // Ringtone (index of Chime.NAMES), its level and the caller's voice level in percent of the tablet's own volume
+    var chimeTune: Int get() = p.getInt("chime_tune", 0); set(v) { p.edit().putInt("chime_tune", v).apply() }
+    var chimeVolume: Int get() = p.getInt("chime_volume", 100).coerceIn(10, 100); set(v) { p.edit().putInt("chime_volume", v.coerceIn(10, 100)).apply() }
+    var talkVolume: Int get() = p.getInt("talk_volume", 100).coerceIn(10, 100); set(v) { p.edit().putInt("talk_volume", v.coerceIn(10, 100)).apply() }
+    // Meter k's readings come once a day just after midnight (then "today" is yesterday's use): 1 yes, 0 no, -1 not seen yet
+    fun energyPosted(k: Int): Int = p.getInt("energy_posted_$k", -1)
+    fun setEnergyPosted(k: Int, v: Boolean) { if (energyPosted(k) != (if (v) 1 else 0)) p.edit().putInt("energy_posted_$k", if (v) 1 else 0).apply() }
+    fun energyGoal(k: Int): Int = p.getInt("energy_goal_$k", 0)
+    fun setEnergyGoal(k: Int, v: Int) { p.edit().putInt("energy_goal_$k", v.coerceIn(0, 9999)).apply() }
     // LANcap's Wi-Fi setup network password (LANcap SETUP_PSK, pushed by android_panel.py config) and the home Wi-Fi
     // name LANcap last reported (fills in the setup form; the tablet cannot read its own saved Wi-Fi password)
     var setupPsk: String get() = p.getString("setup_psk", "") ?: ""; set(v) { p.edit().putString("setup_psk", v).apply() }
