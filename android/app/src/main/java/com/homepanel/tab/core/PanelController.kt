@@ -798,6 +798,11 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         if (c.state == CommandState.SENDING || (c.state == CommandState.DONE && nowMs() - c.at < 10000)) return c.value
         return null
     }
+    /** Why the last device command failed, for the card (LANcap says why; the EW11 path knows less). */
+    fun commandFailText() = when (wallpad.command.reason) {
+        "link", "replaced" -> "연결 끊김"; "tx", "off", "down" -> "명령 꺼짐"; "busy", "full" -> "버스 혼잡"; "form" -> "허용 안 됨"
+        else -> "응답 없음"
+    }
     private fun sent(ok: Boolean) { if (!ok) commandBusy(); wallpad = wallpadLink.snapshot(); dirty = true }
     fun ventRequested(v0: VentState): VentState {
         val code = requested(CommandKind.VENT, 0) ?: return v0

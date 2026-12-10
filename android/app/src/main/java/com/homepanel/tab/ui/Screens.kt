@@ -610,7 +610,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     // ---------- boiler ----------
     private fun commandStatus(st: CommandState, done: String?): Pair<String, Int>? = when {
         st == CommandState.SENDING -> "요청 중" to WARN
-        st == CommandState.FAILED -> "응답 없음" to DANGER
+        st == CommandState.FAILED -> c.commandFailText() to DANGER
         st == CommandState.DONE && done != null -> done to ACCENT
         else -> null
     }

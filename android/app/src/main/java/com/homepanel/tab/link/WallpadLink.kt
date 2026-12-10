@@ -46,7 +46,8 @@ enum class CommandKind { NONE, GAS_CLOSE, HEAT_POWER, HEAT_SET, LIGHT, OUTLET, V
 // value: what was asked (on/off, set temperature, vent code). Vent commands use target 0.
 data class CommandStatus(val state: CommandState = CommandState.IDLE, val kind: CommandKind = CommandKind.NONE,
                          val target: Int = 0, val attempts: Int = 0, val at: Long = 0, val value: Int = 0,
-                         val reason: String = "")   // why it failed, when LANcap said (RS|R|..|fail|<reason>) or "timeout"/"link"
+                         val reason: String = "")   // why it failed: LANcap's word (RS|R|..|fail|<reason>), or ours in the same words:
+                                                    // "link" (path lost or changed), "busy" (no free bus slot), "noreply", "timeout" (no RS|R)
 data class QueuedCommand(val kind: CommandKind, val target: Int, val value: Int)
 
 data class WallpadSnapshot(
@@ -400,8 +401,8 @@ class WallpadLink(private val net: NetworkInfo) {
         if (rsLive) return@synchronized   // the EW11 path's state is not shown while the bus comes through LANcap
         if (shared.state != state || shared.ip != ip) shared = shared.copy(state = state, ip = ip, rssi = if (state < LinkState.NO_IP) 0 else shared.rssi)
     }
-    private fun failPending() = synchronized(lock) {
-        if (shared.command.state == CommandState.SENDING) shared = shared.copy(command = shared.command.copy(state = CommandState.FAILED, at = nowMs()))
+    private fun failPending(reason: String = "link") = synchronized(lock) {
+        if (shared.command.state == CommandState.SENDING) shared = shared.copy(command = shared.command.copy(state = CommandState.FAILED, at = nowMs(), reason = reason))
         cmdRequested = false
         shared = shared.copy(queue = emptyList()); queuedPackets.clear()   // nothing waits across a link drop
     }
@@ -452,7 +453,7 @@ class WallpadLink(private val net: NetworkInfo) {
                         if (!waiting) cmdRequested = false   // answered (done) by the parser
                         if (waiting && (c.attempts == 0 || nowMs() - cmdSentAt > CMD_REPLY_MS)) {
                             if (c.attempts >= CMD_MAX_ATTEMPTS || nowMs() - c.at > CMD_TOTAL_MS) {
-                                shared = shared.copy(command = c.copy(state = CommandState.FAILED, at = nowMs()))
+                                shared = shared.copy(command = c.copy(state = CommandState.FAILED, at = nowMs(), reason = if (c.attempts == 0) "busy" else "noreply"))
                                 cmdRequested = false
                             } else if (sendSlot && len == 0 && nowMs() - lastByte >= 30) {
                                 toSend = ByteArray(cmdPacket.size) { cmdPacket[it].toByte() }

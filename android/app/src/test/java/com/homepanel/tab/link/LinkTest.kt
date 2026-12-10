@@ -128,7 +128,7 @@ class WallpadLinkTest {
         assertEquals(1, sent.size)
         link.rsLink(false)
         val s = link.snapshot()
-        assertEquals(CommandState.FAILED, s.command.state); assertTrue(s.queue.isEmpty())
+        assertEquals(CommandState.FAILED, s.command.state); assertEquals("link", s.command.reason); assertTrue(s.queue.isEmpty())
         assertFalse(s.rsLive); assertEquals(LinkState.NOT_CONFIGURED, s.state)
         assertFalse(link.light(1, false))
         link.rsLine("RS|R|1|ok|" + hex(withChecksum(0xB0, 0x7A, 0x01, 0x01)))   // from the old session: ignored
