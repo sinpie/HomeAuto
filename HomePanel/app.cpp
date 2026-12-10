@@ -73,6 +73,8 @@ bool recPlayCall(uint64_t clip);
 bool recHas(uint64_t clip);
 bool controlVisible();
 bool energyVisible();
+bool energyHomeText(char* out, size_t n);
+bool homeEnergyLine = false;   // the home page's bottom line is the energy line (a tap opens the summary)
 uint32_t deviceSignature();
 struct Office { bool calling=false, pending=false; uint32_t requestedAt=0, startedAt=0, failedAt=0; } office;
 struct Ring { uint8_t door; uint64_t at; char note[40]; uint64_t clip; };   // clip: its recording's id (0: none)
@@ -85,11 +87,46 @@ uint32_t totalRings = 0, seenRings = 0;   // all calls ever / calls the calls pa
 uint64_t activeRingAt = 0, lastRingAt[3] = {};
 
 int page = HOME, brightness = 80;
-// Idle screen (power): no touch for SCREEN_DIM_MS -> dimmed, for SCREEN_OFF_MS -> backlight off. A touch on a dimmed or
+// Settings kept on the panel (NVS "panel"; the settings tab changes them).
+struct PanelConfig {
+  uint8_t dimPercent = 10;       // idle screen brightness
+  uint8_t dimStep = 1;           // index of DIM_STEPS: idle time until the screen dims
+  uint8_t offStep = 1;           // index of OFF_STEPS: until the backlight goes off (0: it stays dimmed)
+  uint8_t tune = 0, ringVolume = 100;
+  bool homeOnIdle = false, ringOn = true, record = true;
+  uint16_t goal[4] = {0, 0, 0, 0};   // month goals: electricity kWh, gas / water / hot water m3 (0: none)
+} cfg;
+constexpr uint32_t DIM_STEPS[] = {30, 60, 120, 300, 600, 1800};   // seconds
+constexpr uint32_t OFF_STEPS[] = {0, 300, 600, 1800, 3600};
+void cfgLoad() {
+  Preferences p;
+  if(!p.begin("panel", true)) return;
+  brightness = std::min(100, std::max(10, int(p.getUChar("bright", 80))));
+  cfg.dimPercent = uint8_t(std::min(50, std::max(5, int(p.getUChar("dimp", 10)))));
+  cfg.dimStep = uint8_t(std::min(int(sizeof(DIM_STEPS) / sizeof(DIM_STEPS[0])) - 1, int(p.getUChar("dims", 1))));
+  cfg.offStep = uint8_t(std::min(int(sizeof(OFF_STEPS) / sizeof(OFF_STEPS[0])) - 1, int(p.getUChar("offs", 1))));
+  cfg.tune = uint8_t(std::min(SOUND_TUNES - 1, int(p.getUChar("tune", 0))));
+  cfg.ringVolume = uint8_t(std::min(100, std::max(10, int(p.getUChar("rvol", 100)))));
+  cfg.homeOnIdle = p.getBool("homei", false); cfg.ringOn = p.getBool("ring", true); cfg.record = p.getBool("rec", true);
+  static const char* const GOAL_KEYS[4] = {"goal0", "goal1", "goal2", "goal3"};
+  for(int k = 0; k < 4; ++k) cfg.goal[k] = uint16_t(std::min(2000, int(p.getUShort(GOAL_KEYS[k], 0))));
+  p.end();
+}
+void cfgSave() {
+  Preferences p;
+  if(!p.begin("panel", false)) return;
+  p.putUChar("dimp", cfg.dimPercent); p.putUChar("dims", cfg.dimStep); p.putUChar("offs", cfg.offStep);
+  p.putUChar("tune", cfg.tune); p.putUChar("rvol", cfg.ringVolume);
+  p.putBool("homei", cfg.homeOnIdle); p.putBool("ring", cfg.ringOn); p.putBool("rec", cfg.record);
+  static const char* const GOAL_KEYS[4] = {"goal0", "goal1", "goal2", "goal3"};
+  for(int k = 0; k < 4; ++k) p.putUShort(GOAL_KEYS[k], cfg.goal[k]);
+  p.end();
+}
+bool idleHomePending = false;   // the screen dimmed with "home when idle" on: the loop goes to the home page
+bool soundPreviewPending = false;   // a ringtone was chosen: one cycle of it once it is made
+// Idle screen (power): no touch for DIM_STEPS[cfg.dimStep] -> dimmed, for OFF_STEPS[cfg.offStep] -> backlight off. A touch on a dimmed or
 // dark screen only wakes it (no button is pressed by it); a visitor call wakes it and keeps it awake while it shows.
 enum ScreenPower : uint8_t { SCREEN_AWAKE, SCREEN_DIM, SCREEN_OFF };
-constexpr uint32_t SCREEN_DIM_MS = 60000, SCREEN_OFF_MS = 300000;
-constexpr int SCREEN_DIM_PERCENT = 10;
 ScreenPower screenPower = SCREEN_AWAKE;
 uint32_t lastActivity = 0;
 bool backlightPending = false;   // woken from dark: the backlight comes on after the next render
@@ -102,6 +139,7 @@ bool screenWake() {
   screenPower = SCREEN_AWAKE;
   // Dark: nothing was drawn meanwhile (render() skips), so the light comes on after the next render (render() does
   // it), not over the old picture (an old time) for a frame.
+  idleHomePending = false;
   if(wasDark) { dirty = true; backlightPending = true; }
   else panelBrightness(activeRing >= 0 ? 100 : brightness);
   return true;
@@ -109,9 +147,14 @@ bool screenWake() {
 void screenIdle() {
   if(activeRing >= 0) { lastActivity = millis(); return; }   // a call's popup stays lit
   const uint32_t idle = millis() - lastActivity;
-  if(idle >= SCREEN_OFF_MS && screenPower != SCREEN_OFF) { screenPower = SCREEN_OFF; panelBrightness(0); }
-  else if(idle >= SCREEN_DIM_MS && screenPower == SCREEN_AWAKE) {
-    screenPower = SCREEN_DIM; panelBrightness(std::min(brightness, SCREEN_DIM_PERCENT));
+  const uint32_t dimMs = DIM_STEPS[cfg.dimStep] * 1000, offMs = OFF_STEPS[cfg.offStep] * 1000;
+  if(offMs && idle >= std::max(offMs, dimMs) && screenPower != SCREEN_OFF) {
+    if(screenPower == SCREEN_AWAKE) idleHomePending = cfg.homeOnIdle;   // straight to dark (off no later than dim)
+    screenPower = SCREEN_OFF; panelBrightness(0);
+  }
+  else if(idle >= dimMs && screenPower == SCREEN_AWAKE) {
+    screenPower = SCREEN_DIM; panelBrightness(std::min(brightness, int(cfg.dimPercent)));
+    idleHomePending = cfg.homeOnIdle;
   }
 }
 bool gasConfirm = false;           // "close the gas valve?" popup
@@ -143,7 +186,7 @@ bool online() { return usbBridge() || (lancapLive && millis()-lastLancap < 30000
 char pendingShare[64] = "";   // not confirmed sent yet
 uint32_t shareQueuedAt = 0, shareLink = 0;   // when it was queued, and on which link (peer | 1), 0 = not queued
 constexpr uint32_t SHARE_SETTLE_MS = 1000;
-uint32_t lancapLinkSig() { const LancapStatus s = lancapStatus(); return s.connected ? s.peer | 1u : 0; }
+uint32_t lancapLinkSig() { const LancapStatus s = lancapStatus(); return s.connected ? (s.sessions << 1 | 1u) : 0; }
 void shareTry() {   // queue the pending share on the current link
   if(!*pendingShare) return;
   const uint32_t link = lancapLinkSig();
@@ -263,6 +306,7 @@ void dismissRing() {
 // that popup is this call. Only the device that answers keeps the call, so the popup closes when it is answered
 // elsewhere or ends; the log entry notes what happened.
 char doorStation[12] = "";   // station of the LANcap door call in progress
+uint32_t lancapSessionAt = 0;   // millis() of the LANcap session's start (its repeated DOOR|ring comes right after)
 uint64_t doorCallAt = 0;     // its log entry (by time: newer entries may come in during the call)
 Ring* doorCallEntry() {
   for(int i = 0; i < ringCount; ++i) if(rings[i].at == doorCallAt && rings[i].door <= DOOR_LOBBY_OTHER) return &rings[i];
@@ -284,6 +328,10 @@ void lancapDoor(const char* s) {
     // entry and recording; only bring the camera back if the link drop took it.
     // (The video link is its own connection and retries by itself; restarting it would end the recording.)
     if(activeRing >= 0 && activeFromLancap && !strcmp(st, doorStation)) { if(!videoStatus().on) videoStart(); return; }
+    // The same call after its popup was closed here (닫기, 60 s): it stays closed. LANcap ends an unanswered call
+    // after 3 minutes (DOOR|end clears doorStation), so an entry older than that is another call.
+    if(activeRing < 0 && *doorStation && !strcmp(st, doorStation) && doorCallEntry() && nowMs() - doorCallAt < 200000 &&
+       millis() - lancapSessionAt < 10000) return;   // (a lost DOOR|end must not hide a new call for minutes)
     snprintf(doorStation, sizeof(doorStation), "%s", st);
     // The popup of the RING|n LANcap sent just before (or the bus's common-door bell) is this call; any other
     // popup (home door, ...) is a different visitor, so this one gets its own entry.
@@ -291,7 +339,7 @@ void lancapDoor(const char* s) {
     if(!same) addRing(DOOR_LOBBY_OTHER);   // no RING index for it
     activeFromLancap = true; doorCallAt = activeRingAt;
     videoStart();   // the door station's camera, while it rings
-    if(clockReady()) {   // its first 30 s go to the SD card (clip.cpp); the file name is the time it rang
+    if(clockReady() && cfg.record) {   // its first 30 s go to the SD card (clip.cpp); the file name is the time it rang
       struct timeval tv; gettimeofday(&tv, nullptr);
       const uint64_t id = uint64_t(tv.tv_sec) * 1000 + uint64_t(tv.tv_usec / 1000);
       clipArm(id);
@@ -348,6 +396,7 @@ void lancapRes(const char* s) {
       if(!strcmp(res, "LOST")) snprintf(doorStatus, sizeof(doorStatus), "%s에서 먼저 받았습니다",
                                         strcmp(why, "wallpad") ? "다른 패널" : "월패드");
       else snprintf(doorStatus, sizeof(doorStatus), "받을 수 없음: %s", doorReason(why));
+      if(nowMs() - activeRingAt > RING_SHOW_MS - 5000) activeRingAt = nowMs() - (RING_SHOW_MS - 5000);   // 5 s more
     } else return;
   } else if(!strcmp(what, "OPEN") && doorTalk == TALK_ON) {
     doorOpenAt = 0;
@@ -765,7 +814,7 @@ const char* wallpadStatusText() {
   if(demo) return "체험 모드";
   if(wallpad.viaLancap && wallpad.state != WALLPAD_CONNECTED) return "LANcap 버스 응답 대기";
   switch(wallpad.state) {
-    case WALLPAD_NOT_CONFIGURED: return "EW11 주소 설정 필요";
+    case WALLPAD_NOT_CONFIGURED: return "LANcap 버스 대기";   // no EW11 address: the bus comes through LANcap only
     case WALLPAD_NO_ETHERNET: return "이더넷 장치 오류";
     case WALLPAD_NO_CABLE: return "LAN 케이블 연결 필요";
     case WALLPAD_NO_WIFI: return "WiFi 연결 중";
@@ -912,11 +961,18 @@ void drawHome() {
     char ago[24]; formatAgo(ago, sizeof(ago), rings[i].at);
     rightText(976, y-2, ago, fresh ? WARN : FAINT, FONT_CAPTION);
   }
-  text(224, 554, demo ? "체험 모드: 실제 기기와 연결되지 않은 화면입니다"
-                       : (!weather.valid ? "" : (*weatherError() && millis() - weather.fetchedAt > 3UL * 3600 * 1000
-                                                ? "날씨 갱신 실패 · 표시 중인 날씨는 3시간 이상 지난 정보입니다"
-                                                : "날씨: Open-Meteo · 위치는 설정 탭에서 바꿀 수 있습니다")),
-       demo ? WARN : FAINT, FONT_CAPTION);
+  // The bottom line: demo, a weather problem, else electricity today / this month / the month's end (a tap opens
+  // the energy summary), else where the weather comes from.
+  char eline[128];
+  const bool weatherOld = weather.valid && *weatherError() && millis() - weather.fetchedAt > 3UL * 3600 * 1000;
+  homeEnergyLine = false;
+  if(demo) text(224, 554, "체험 모드: 실제 기기와 연결되지 않은 화면입니다", WARN, FONT_CAPTION);
+  else if(weatherOld) text(224, 554, "날씨 갱신 실패 · 표시 중인 날씨는 3시간 이상 지난 정보입니다", FAINT, FONT_CAPTION);
+  else if(energyHomeText(eline, sizeof(eline))) {
+    homeEnergyLine = true;
+    text(224, 554, eline, MUTED, FONT_CAPTION);
+    icon(ICON_CHEVRON, S24, 224 + textWidth(eline, FONT_CAPTION) + 6, 554 + FONT_CAPTION.height / 2 - 12, FAINT);
+  } else if(weather.valid) text(224, 554, "날씨: Open-Meteo · 위치는 설정 탭에서 바꿀 수 있습니다", FAINT, FONT_CAPTION);
 }
 
 // ---------- weather tab ----------
@@ -2194,6 +2250,26 @@ EnergyStore* energy = nullptr;   // PSRAM, from the first energy line on
 EnergyRequests energyReq = {};
 EnergyCaps energyCaps = {};
 int energyKind = 0;
+int energyMode = 2;              // 0 요약, 1 일별, 2 월별 (shown first), 3 연간·계절
+EnergyHist energyHist;           // past months, kept in NVS ("ehist")
+EnergyHistReq energyHistReq = {};
+uint32_t energyHistDirtyAt = 0;  // millis() | 1 of the first change not saved yet
+uint8_t energyPostedKnown = 0, energyPostedYes = 0;   // per meter: posted once a day (settled, NVS "epost")
+void energyLoad() {
+  energyHistClear(energyHist);
+  Preferences p;
+  if(!p.begin("panel", true)) return;
+  EnergyHist* h = static_cast<EnergyHist*>(heap_caps_malloc(sizeof(EnergyHist), MALLOC_CAP_SPIRAM));
+  if(h && p.getBytesLength("ehist") == sizeof(EnergyHist) && p.getBytes("ehist", h, sizeof(EnergyHist)) == sizeof(EnergyHist) &&
+     energyHistValid(*h)) {
+    // Months the server had nothing for are asked again after a restart (a passing server fault is not kept for good).
+    for(int i = 0; i < h->n; ++i) if(h->m[i].state == HIST_DATA) energyHist.m[energyHist.n++] = h->m[i];
+  }
+  heap_caps_free(h);
+  const uint16_t posted = p.getUShort("epost", 0);
+  energyPostedKnown = uint8_t(posted & 0x1f); energyPostedYes = uint8_t(posted >> 8) & energyPostedKnown;
+  p.end();
+}
 const char* const ENERGY_NAMES[ENERGY_KINDS] = {"전기", "가스", "수도", "온수", "난방"};
 EnergyStore* energyStore() {
   if(!energy) {
@@ -2218,6 +2294,7 @@ void energySetCaps(const char* s) {
     else if(!strcmp(t, "energy")) energyCaps.energy = true;
   }
   if(energyCaps.elog || energyCaps.eday || energyCaps.energy) energyStart(energyReq); else energyReq = EnergyRequests{};
+  energyHistReset(energyHistReq);
   if(energyVisible() != before) dirty = true;
 }
 void energyOnLine(const char* l) {
@@ -2225,15 +2302,45 @@ void energyOnLine(const char* l) {
   const bool before = energyVisible();
   const EnergyEvent e = energyLine(*energy, l);
   energyAnswer(energyReq, e, millis());
-  if((e.changed && page == ENERGY) || energyVisible() != before) dirty = true;
+  energyHistAnswer(energyHistReq, e);
+  bool kept = false;   // a finished month (not the one under way): into the months kept here
+  if(e.done == DONE_ENERGY && !e.fail && clockReady()) kept = energyHistCommit(energyHist, *energy, e.ym, uint32_t(time(nullptr)));
+  if(kept && !energyHistDirtyAt) energyHistDirtyAt = millis() | 1;
+  if(((e.changed || kept) && (page == ENERGY || page == HOME)) || energyVisible() != before) dirty = true;
+}
+// Every 250 ms, connected or not: the kept months to NVS (20 s after the first change, so a run of answers is one
+// write), and which meters are posted once a day.
+void energyKeep() {
+  if(energyHistDirtyAt && millis() - energyHistDirtyAt > 20000) {
+    energyHistDirtyAt = 0;
+    Preferences p; if(p.begin("panel", false)) { p.putBytes("ehist", &energyHist, sizeof(energyHist)); p.end(); }
+  }
+  static uint32_t postedAt = 0;
+  if(!energy || !clockReady() || millis() - postedAt < 60000) return;
+  postedAt = millis();
+  const uint8_t known = energyPostedKnown, yes = energyPostedYes;
+  for(int k = 0; k < ENERGY_KINDS; ++k) {
+    bool posted, settled; energyPosted(*energy, k, uint32_t(time(nullptr)), posted, settled);
+    if(!settled) continue;
+    energyPostedKnown |= uint8_t(1 << k);
+    if(posted) energyPostedYes |= uint8_t(1 << k); else energyPostedYes &= uint8_t(~(1 << k));
+  }
+  if(known != energyPostedKnown || yes != energyPostedYes) {
+    Preferences p; if(p.begin("panel", false)) { p.putUShort("epost", uint16_t(energyPostedKnown | energyPostedYes << 8)); p.end(); }
+    if(page == ENERGY || page == HOME) dirty = true;
+  }
 }
 // Called every 250 ms: the next request, and the requests again each new day (after 01:05, when LANcap has the
 // day's first sample) and month.
 void energyTick(bool connected) {
+  energyKeep();
   if(!connected || !clockReady() || !energyStore()) return;
   const uint32_t now = uint32_t(time(nullptr));
   char cmd[40];
   if(energyNext(energyReq, *energy, energyCaps, millis(), now, cmd, sizeof(cmd)) && lancapSend(cmd)) energySent(energyReq, millis());
+  // Past months for the report, one at a time, when the round above is done (read-only, as approved 2026-12-10).
+  else if(!energyReq.active && energyCaps.energy && energyHistNext(energyHistReq, energyHist, millis(), now, cmd, sizeof(cmd)) &&
+          lancapSend(cmd)) energyHistSent(energyHistReq, millis());
   if(!(energyCaps.elog || energyCaps.eday || energyCaps.energy)) return;
   // All of it again on a new day (from 01:05) and at once on a new month (last month's figure was read while that
   // month still ran). A round still running: after it.
@@ -2244,6 +2351,7 @@ void energyTick(bool connected) {
   if((key != dayKey || month != monthKey) && !energyReq.active) {
     if(month != monthKey) energyMonthTurned(*energy, now);
     energyStart(energyReq); dayKey = key; monthKey = month; missingAt = millis(); missingRounds = 0;
+    energyHistReset(energyHistReq);
   }
   // The link stays up for days: what did not arrive (no EDAY for today, a month that failed) is asked again every
   // 30 min, only that.
@@ -2276,7 +2384,339 @@ void energyLine2(float x0, float y0, float x1, float y1, uint16_t c, float r, fl
   const int n = std::max(1, int(len / step));
   for(int i = 0; i <= n; ++i) disc(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n, r, c, alpha);
 }
-constexpr int EN_CHIP_X = 224, EN_CHIP_Y = 126, EN_CHIP_W = 96, EN_CHIP_H = 48, EN_CHIP_GAP = 10;
+// The report (user request 2026-12-11, the same views as the tab app): the five meters on the left of the top row,
+// four views on its right (요약 / 일별 / 월별 / 연간·계절; 월별 is shown first). One glass panel for every view, so
+// the page's glass cache stays valid when the view changes. A value that is not known is drawn as "—".
+constexpr int EN_CHIP_X = 224, EN_CHIP_Y = 126, EN_CHIP_W = 84, EN_CHIP_H = 48, EN_CHIP_GAP = 8;
+constexpr int EN_TAB_X[5] = {696, 760, 824, 888, 1000};   // the views' edges
+const char* const EN_TABS[4] = {"요약", "일별", "월별", "연간·계절"};
+const char* const EN_SEASONS[4] = {"봄", "여름", "가을", "겨울"};
+const char* const EN_WEEKDAYS[7] = {"월", "화", "수", "목", "금", "토", "일"};
+constexpr int EN_L = 248, EN_R = 976;   // the panel's inner edges
+
+// A number as the report shows it: no unit, thousands separated; "—" when not known.
+void energyAmount(char* out, size_t n, double v) {
+  if(isnan(v)) { snprintf(out, n, "—"); return; }
+  const double a = fabs(v);
+  if(a < 1000) { snprintf(out, n, a == 0 ? "0" : a < 10 ? "%.2f" : a < 100 ? "%.1f" : "%.0f", v); return; }
+  char digits[20]; snprintf(digits, sizeof(digits), "%.0f", a);
+  const int len = int(strlen(digits));
+  size_t o = 0;
+  if(v < 0 && o + 1 < n) out[o++] = '-';
+  for(int i = 0; i < len && o + 2 < n; ++i) {
+    out[o++] = digits[i];
+    if((len - 1 - i) % 3 == 0 && i != len - 1) out[o++] = ',';
+  }
+  out[o] = 0;
+}
+void energyAmountUnit(char* out, size_t n, double v, const char* unit) {
+  char a[24]; energyAmount(a, sizeof(a), v);
+  if(isnan(v)) snprintf(out, n, "%s", a); else snprintf(out, n, "%s %s", a, energyUnit(unit));
+}
+// A change against something earlier: "▲15%" (more, in the warning colour) or "▼8%" (less). Empty when not known.
+uint16_t energyDelta(char* out, size_t n, double ratio) {
+  if(isnan(ratio)) { out[0] = 0; return FAINT; }
+  const int pct = int(lround(fabs(ratio) * 100));
+  if(pct == 0) { snprintf(out, n, "0%%"); return MUTED; }
+  snprintf(out, n, "%s%d%%", ratio > 0 ? "▲" : "▼", pct);
+  return ratio > 0 ? WARN : ACCENT;
+}
+void energyBar(float x, int base, int w, double value, double top, int height, uint16_t c, unsigned alpha = 256) {
+  if(isnan(value) || top <= 0) return;
+  const int h = std::max(2, int(lround(height * std::min(1.0, value / top))));
+  shape(int(x), base - h, w, h, std::min(3, w / 2), c, alpha);
+}
+bool energyPostedFor(int k) {   // settled and kept, else what today's samples say so far
+  if(energyPostedKnown >> k & 1) return energyPostedYes >> k & 1;
+  if(!energy || !clockReady()) return false;
+  bool posted, settled; energyPosted(*energy, k, uint32_t(time(nullptr)), posted, settled);
+  return posted;
+}
+void energyStatRow(int x, int y, int w, const char* label, const char* value, uint16_t ink = TEXT) {
+  text(x, y, label, MUTED, FONT_CAPTION);
+  rightText(x + w, y, value, ink, FONT_CAPTION);
+}
+
+EnergyDaily enDaily;   // the UI loop's scratch (too large for its stack to carry twice)
+EnergyMonthly enMonthly;
+
+void energySummary(const EnergyView& v, const EnergyEstimate& est, uint32_t now, bool posted) {
+  const int k = energyKind;
+  energyDaily(*energy, k, now, 3, posted, v.today, enDaily);
+  const uint32_t ym = energyYmd(now) / 100;
+  const double last = energyHistUse(energyHist, *energy, k, energyAddMonths(ym, -1));
+  const double goal = k < 4 ? cfg.goal[k] : 0;
+  struct Tile { const char* label; char value[24]; char sub[48]; uint16_t ink, subInk; } t[4] = {};
+  char a[24], d[16];
+  // 1: today (a meter posted once a day shows yesterday's use here)
+  t[0].label = posted ? "어제" : "오늘"; energyAmount(t[0].value, sizeof(t[0].value), v.today); t[0].ink = TEXT;
+  energyAmount(a, sizeof(a), enDaily.d[posted ? 0 : 1].use);
+  snprintf(t[0].sub, sizeof(t[0].sub), "%s %s", posted ? "그제" : "어제", a); t[0].subInk = FAINT;
+  if(v.todayReset) { snprintf(t[0].sub, sizeof(t[0].sub), "계량기 초기화"); t[0].subInk = WARN; }
+  // 2: this month
+  t[1].label = "이번 달"; energyAmount(t[1].value, sizeof(t[1].value), est.soFar); t[1].ink = TEXT;
+  energyAmount(a, sizeof(a), v.dailyAvg); snprintf(t[1].sub, sizeof(t[1].sub), "하루 평균 %s", a); t[1].subInk = FAINT;
+  // 3: the month's end
+  t[2].label = est.simple && !isnan(est.estimate) ? "월말 예상 · 단순" : "월말 예상";
+  energyAmount(t[2].value, sizeof(t[2].value), est.estimate); t[2].ink = isnan(est.estimate) ? FAINT : WARN;
+  if(isnan(est.estimate)) { snprintf(t[2].sub, sizeof(t[2].sub), "자료 부족"); t[2].subInk = FAINT; }
+  else if(goal > 0) {
+    const int pct = int(lround(est.estimate / goal * 100));
+    snprintf(t[2].sub, sizeof(t[2].sub), "목표의 %d%%", pct); t[2].subInk = pct > 100 ? WARN : ACCENT;
+  } else {
+    t[2].subInk = energyDelta(d, sizeof(d), last > 0 ? est.estimate / last - 1 : NAN);
+    if(*d) snprintf(t[2].sub, sizeof(t[2].sub), "지난달 대비 %s", d);
+  }
+  // 4: last month
+  t[3].label = "지난달"; energyAmount(t[3].value, sizeof(t[3].value), last); t[3].ink = TEXT;
+  const double yearBefore = energyHistUse(energyHist, *energy, k, energyAddMonths(ym, -13));
+  t[3].subInk = energyDelta(d, sizeof(d), !isnan(last) && yearBefore > 0 ? last / yearBefore - 1 : NAN);
+  if(*d) snprintf(t[3].sub, sizeof(t[3].sub), "전년 같은 달 %s", d);
+  for(int i = 0; i < 4; ++i) {
+    const int x = EN_L + i * 186;
+    shape(x - 10, 200, 180, 98, 18, WHITE, 14);
+    text(x + 4, 208, t[i].label, MUTED, FONT_CAPTION);
+    text(x + 4, 230, t[i].value, t[i].ink, FONT_TITLE);
+    if(strcmp(t[i].value, "—")) text(x + 10 + textWidth(t[i].value, FONT_TITLE), 230 + FONT_TITLE.height - FONT_CAPTION.height - 4, energyUnit(v.unit), FAINT, FONT_CAPTION);
+    if(*t[i].sub) text(x + 4, 272, t[i].sub, t[i].subInk, FONT_CAPTION);
+  }
+  // the month: use since day 1 (solid), on to the month's end (dotted), last month and the goal (level lines)
+  EnergyPoint pts[48];
+  const int n = energyGraph(*energy, k, now, v, pts, 48);
+  const int days = energyDaysIn(ym);
+  constexpr int GX0 = 264, GX1 = 960, GY0 = 338, GY1 = 484;
+  text(EN_L, 308, "이번 달 누적", MUTED, FONT_CAPTION);
+  if(n == 0) { centerText(EN_L, 400, EN_R - EN_L, "이번 달 기록이 아직 없습니다", FAINT); return; }
+  double top = isnan(est.estimate) ? 0 : est.estimate;
+  if(!isnan(last)) top = std::max(top, last);
+  top = std::max(top, goal);
+  for(int i = 0; i < n; ++i) top = std::max(top, double(pts[i].y));
+  top = top > 0 ? top * 1.12 : 1;
+  auto gx = [&](float dd) { return GX0 + (GX1 - GX0) * dd / days; };
+  auto gy = [&](double y) { return float(GY1 - (GY1 - GY0) * std::max(0.0, y) / top); };
+  divider(GX0, GY1, GX1 - GX0);
+  for(int dd : {1, 10, 20, days}) {
+    char s[8]; snprintf(s, sizeof(s), "%d", dd);
+    centerText(int(gx(float(dd - 1))) - 20, GY1 + 6, 40, s, FAINT, FONT_CAPTION);
+  }
+  const float nowX = gx(float(double(now - energyEpochOf(ym * 100 + 1)) / 86400.0));
+  for(int y = GY0; y < GY1; y += 6) plot(int(nowX), y, WHITE, 90);   // now
+  char s[48];
+  if(!isnan(last) && last > 0) {
+    const float y = gy(last);
+    energyLine2(GX0, y, GX1, y, MUTED, 1.0f, 5);
+    energyAmount(a, sizeof(a), last); snprintf(s, sizeof(s), "지난달 %s", a);
+    text(GX0 + 4, int(y) - FONT_CAPTION.height - 2, s, MUTED, FONT_CAPTION);
+  }
+  if(goal > 0) {
+    const float y = gy(goal);
+    energyLine2(GX0, y, GX1, y, ACCENT, 1.0f, 9, 180);
+    energyAmount(a, sizeof(a), goal); snprintf(s, sizeof(s), "목표 %s", a);
+    centerText(GX0, int(y) - FONT_CAPTION.height - 2, GX1 - GX0, s, ACCENT, FONT_CAPTION);
+  }
+  for(int i = 1; i < n; ++i)
+    energyLine2(gx(pts[i - 1].x), gy(pts[i - 1].y), gx(pts[i].x), gy(pts[i].y), pts[i].estimate ? FAINT : ACCENT,
+                pts[i].estimate ? 1.6f : 2.0f, pts[i].estimate ? 6 : 0);
+  const EnergyPoint& end = pts[n - 1];
+  disc(gx(end.x), gy(end.y), 4.5f, ACCENT);
+  if(!isnan(est.estimate)) {
+    // from the newest point; when the line starts from the first record (not from day 1), the graph's own height
+    const double endY = v.fromFirst ? double(end.y) + (est.estimate - (isnan(est.soFar) ? est.estimate : est.soFar)) : est.estimate;
+    const float ex = gx(float(days)), ey = gy(endY);
+    energyLine2(gx(end.x), gy(end.y), ex, ey, WARN, 1.8f, 7, 220);
+    disc(ex, ey, 4.5f, WARN);
+    energyAmount(a, sizeof(a), est.estimate);
+    rightText(GX1, std::max(GY0 - 26, int(ey) - FONT_CAPTION.height - 8), a, WARN, FONT_CAPTION);
+  }
+}
+
+void energyDailyView(const EnergyView& v, uint32_t now, bool posted) {
+  const int k = energyKind;
+  energyDaily(*energy, k, now, ENERGY_DAYS_SHOWN, posted, v.today, enDaily);
+  const EnergyDaily& d = enDaily;
+  char s[64], a[24], b[24];
+  snprintf(s, sizeof(s), "최근 %d일 · %s%s", d.n, energyUnit(v.unit), posted ? " · 하루 한 번 올라오는 계량기" : "");
+  text(EN_L, 208, s, MUTED, FONT_CAPTION);
+  constexpr int CX0 = 250, CX1 = 740, CY0 = 250, CY1 = 468;
+  double top = isnan(d.avg) ? 0 : d.avg;
+  int known = 0;
+  for(int i = 0; i < d.n; ++i) if(!isnan(d.d[i].use)) { top = std::max(top, d.d[i].use); ++known; }
+  divider(CX0, CY1, CX1 - CX0);
+  const float pitch = float(CX1 - CX0) / d.n;
+  if(!known) centerText(CX0, 340, CX1 - CX0, "날마다의 기록을 모으는 중입니다", FAINT);
+  top = top > 0 ? top * 1.1 : 1;
+  for(int i = 0; i < d.n; ++i) {
+    const float x = CX0 + i * pitch + 2;
+    if(isnan(d.d[i].use)) disc(x + 5.5f, CY1 - 5, 1.6f, FAINT, d.d[i].partial ? 0 : 200);
+    else energyBar(x, CY1, 11, d.d[i].use, top, CY1 - CY0, d.d[i].partial ? WARN : ACCENT, d.d[i].partial || i == d.maxI ? 256 : 190);
+    if((d.n - 1 - i) % 7 == 0) {
+      snprintf(s, sizeof(s), "%lu/%lu", (unsigned long)(d.d[i].ymd / 100 % 100), (unsigned long)(d.d[i].ymd % 100));
+      centerText(int(x) - 24, CY1 + 6, 60, s, d.d[i].partial ? WARN : FAINT, FONT_CAPTION);
+    }
+  }
+  if(!isnan(d.avg)) {
+    const float y = CY1 - float((CY1 - CY0) * d.avg / top);
+    energyLine2(CX0, y, CX1, y, WHITE, 1.0f, 6, 150);
+    energyAmount(a, sizeof(a), d.avg); snprintf(s, sizeof(s), "평균 %s", a);
+    rightText(CX1, 226, s, MUTED, FONT_CAPTION);
+  }
+  // the figures
+  constexpr int SX = 772, SW = EN_R - SX;
+  shape(SX - 16, 206, 1, 300, 0, WHITE, 30);
+  energyAmount(a, sizeof(a), d.avg); energyStatRow(SX, 208, SW, "하루 평균", a);
+  auto dayOf = [&](int i, char* out, size_t n) {
+    if(i < 0) { snprintf(out, n, "—"); return; }
+    energyAmount(b, sizeof(b), d.d[i].use);
+    snprintf(out, n, "%lu/%lu · %s", (unsigned long)(d.d[i].ymd / 100 % 100), (unsigned long)(d.d[i].ymd % 100), b);
+  };
+  dayOf(d.maxI, s, sizeof(s)); energyStatRow(SX, 242, SW, "최대", s, d.maxI >= 0 ? WARN : TEXT);
+  dayOf(d.minI, s, sizeof(s)); energyStatRow(SX, 276, SW, "최소", s, d.minI >= 0 ? ACCENT : TEXT);
+  energyAmount(a, sizeof(a), d.weekdayAvg); energyStatRow(SX, 310, SW, "평일 평균", a);
+  energyAmount(a, sizeof(a), d.weekendAvg); energyStatRow(SX, 344, SW, "주말 평균", a);
+  // by weekday
+  double wtop = 0;
+  for(double w : d.byWeekday) if(!isnan(w)) wtop = std::max(wtop, w);
+  text(SX, 384, "요일별 평균", MUTED, FONT_CAPTION);
+  for(int i = 0; i < 7; ++i) {
+    const int x = SX + i * 29;
+    if(wtop > 0) energyBar(float(x + 4), 486, 16, d.byWeekday[i], wtop, 70, i >= 5 ? WARN : ACCENT, 200);
+    centerText(x, 490, 24, EN_WEEKDAYS[i], i >= 5 ? MUTED : FAINT, FONT_CAPTION);
+  }
+}
+
+void energyMonthlyView(const EnergyView& v, const EnergyEstimate& est, uint32_t now) {
+  const int k = energyKind;
+  energyMonthly(energyHist, *energy, k, now, est.soFar, ENERGY_MONTHS_SHOWN, enMonthly);
+  const EnergyMonthly& m = enMonthly;
+  char s[64], a[24], dl[16];
+  snprintf(s, sizeof(s), "최근 %d개월 · %s", m.n, energyUnit(v.unit));
+  text(EN_L, 208, s, MUTED, FONT_CAPTION);
+  constexpr int CX0 = 250, CX1 = 740, CY0 = 250, CY1 = 446;
+  double top = isnan(est.estimate) ? 0 : est.estimate;
+  if(!isnan(m.avg12)) top = std::max(top, m.avg12);
+  int known = 0;
+  for(int i = 0; i < m.n; ++i) {
+    if(!isnan(m.m[i].use)) { top = std::max(top, m.m[i].use); ++known; }
+    if(!isnan(m.prevYear[i])) top = std::max(top, m.prevYear[i]);
+  }
+  top = top > 0 ? top * 1.1 : 1;
+  divider(CX0, CY1, CX1 - CX0);
+  if(!known) centerText(CX0, 330, CX1 - CX0, "달마다의 기록을 받아 오는 중입니다", FAINT);
+  const float pitch = float(CX1 - CX0) / m.n;
+  for(int i = 0; i < m.n; ++i) {
+    const float x = CX0 + i * pitch + 10;
+    energyBar(x - 7, CY1, 18, m.prevYear[i], top, CY1 - CY0, WHITE, 46);                 // the same month a year before
+    if(m.m[i].partial) {
+      if(!isnan(est.estimate) && top > 0) {   // the month's end: an outline up to it
+        const int h = std::max(2, int(lround((CY1 - CY0) * std::min(1.0, est.estimate / top))));
+        shape(int(x), CY1 - h, 18, h, 3, WARN, 220, 1.6f);
+      }
+      energyBar(x, CY1, 18, m.m[i].use, top, CY1 - CY0, WARN);
+    } else if(isnan(m.m[i].use)) disc(x + 9, CY1 - 5, 1.6f, FAINT, 200);
+    else energyBar(x, CY1, 18, m.m[i].use, top, CY1 - CY0, ACCENT, i == m.maxI ? 256 : 200);
+    snprintf(s, sizeof(s), "%lu", (unsigned long)(m.m[i].ym % 100));
+    centerText(int(x) - 11, CY1 + 6, 40, s, m.m[i].partial ? WARN : FAINT, FONT_CAPTION);
+    if(i == 0 || m.m[i].ym % 100 == 1) {
+      snprintf(s, sizeof(s), "'%02lu", (unsigned long)(m.m[i].ym / 100 % 100));
+      centerText(int(x) - 11, CY1 + 6 + FONT_CAPTION.height, 40, s, FAINT, FONT_CAPTION);
+    }
+  }
+  if(!isnan(m.avg12)) {
+    const float y = CY1 - float((CY1 - CY0) * m.avg12 / top);
+    energyLine2(CX0, y, CX1, y, WHITE, 1.0f, 6, 150);
+    energyAmount(a, sizeof(a), m.avg12); snprintf(s, sizeof(s), "평균 %s", a);
+    rightText(CX1, 226, s, MUTED, FONT_CAPTION);
+  }
+  // what the bars are
+  const int ly = 502;
+  shape(CX0, ly + 4, 12, 12, 3, ACCENT, 220); text(CX0 + 18, ly, "사용량", FAINT, FONT_CAPTION);
+  shape(CX0 + 96, ly + 4, 12, 12, 3, WHITE, 60); text(CX0 + 114, ly, "1년 전", FAINT, FONT_CAPTION);
+  shape(CX0 + 192, ly + 4, 12, 12, 3, WARN, 220, 1.6f); text(CX0 + 210, ly, "이번 달 · 월말 예상", FAINT, FONT_CAPTION);
+  // the figures
+  constexpr int SX = 772, SW = EN_R - SX;
+  shape(SX - 16, 206, 1, 300, 0, WHITE, 30);
+  energyAmount(a, sizeof(a), m.sum12); energyStatRow(SX, 208, SW, "12개월 합계", a);
+  energyAmount(a, sizeof(a), m.avg12); energyStatRow(SX, 242, SW, "월 평균", a);
+  auto monthOf = [&](int i, char* out, size_t n) {
+    if(i < 0) { snprintf(out, n, "—"); return; }
+    energyAmount(a, sizeof(a), m.m[i].use);
+    snprintf(out, n, "%lu월 · %s", (unsigned long)(m.m[i].ym % 100), a);
+  };
+  monthOf(m.maxI, s, sizeof(s)); energyStatRow(SX, 276, SW, "최대", s, m.maxI >= 0 ? WARN : TEXT);
+  monthOf(m.minI, s, sizeof(s)); energyStatRow(SX, 310, SW, "최소", s, m.minI >= 0 ? ACCENT : TEXT);
+  text(SX, 356, "지난달", MUTED, FONT_CAPTION);
+  energyAmount(a, sizeof(a), energyHistUse(energyHist, *energy, k, energyAddMonths(energyYmd(now) / 100, -1)));
+  rightText(SX + SW, 356, a, TEXT, FONT_CAPTION);
+  uint16_t ink = energyDelta(dl, sizeof(dl), m.vsLastMonth); energyStatRow(SX, 390, SW, "전월 대비", *dl ? dl : "—", *dl ? ink : TEXT);
+  ink = energyDelta(dl, sizeof(dl), m.vsLastYear); energyStatRow(SX, 424, SW, "전년 대비", *dl ? dl : "—", *dl ? ink : TEXT);
+  energyAmount(a, sizeof(a), est.estimate); energyStatRow(SX, 470, SW, est.simple ? "월말 예상(단순)" : "월말 예상", a, isnan(est.estimate) ? TEXT : WARN);
+}
+
+void energyYearlyView(const EnergyView& v, const EnergyEstimate& est, uint32_t now) {
+  const int k = energyKind;
+  char s[96], a[24], b[24], dl[16];
+  constexpr int CY0 = 262, CY1 = 430;
+  // years
+  EnergyYearUse years[ENERGY_YEARS_SHOWN];
+  const int yn = energyYearly(energyHist, *energy, k, now, est.soFar, ENERGY_YEARS_SHOWN, years);
+  snprintf(s, sizeof(s), "연도별 · %s", energyUnit(v.unit));
+  text(EN_L, 208, s, MUTED, FONT_CAPTION);
+  const int thisYear = int(energyYmd(now) / 10000);
+  double top = 0;
+  for(int i = 0; i < yn; ++i) top = std::max(top, years[i].use);
+  divider(EN_L, CY1, 316);
+  if(!yn) centerText(EN_L, 330, 316, "기록을 받아 오는 중입니다", FAINT, FONT_CAPTION);
+  for(int i = 0; i < yn; ++i) {
+    const int x = EN_L + 14 + i * 78;
+    const bool cur = years[i].year == thisYear;
+    energyBar(float(x), CY1, 46, years[i].use, top * 1.05, CY1 - CY0, cur ? WARN : ACCENT, cur ? 256 : 200);
+    energyAmount(a, sizeof(a), years[i].use);
+    const int h = top > 0 ? int(lround((CY1 - CY0) * years[i].use / (top * 1.05))) : 0;
+    centerText(x - 16, CY1 - h - FONT_CAPTION.height - 4, 78, a, cur ? WARN : TEXT, FONT_CAPTION);
+    snprintf(s, sizeof(s), "%d", years[i].year);
+    centerText(x - 16, CY1 + 6, 78, s, cur ? WARN : MUTED, FONT_CAPTION);
+    if(years[i].partial) {
+      snprintf(s, sizeof(s), "(%d개월)", years[i].months);
+      centerText(x - 16, CY1 + 6 + FONT_CAPTION.height, 78, s, FAINT, FONT_CAPTION);
+    }
+  }
+  // seasons
+  shape(586, 206, 1, 270, 0, WHITE, 30);
+  text(608, 208, "계절별 · 흐린 막대는 1년 전", MUTED, FONT_CAPTION);
+  EnergySeasonUse q[ENERGY_SEASONS_SHOWN];
+  energySeasons(energyHist, *energy, k, now, est.soFar, ENERGY_SEASONS_SHOWN, q);
+  top = 0;
+  for(const EnergySeasonUse& x : q) { if(!isnan(x.use)) top = std::max(top, x.use); if(!isnan(x.prev)) top = std::max(top, x.prev); }
+  divider(608, CY1, EN_R - 608);
+  for(int i = 0; i < ENERGY_SEASONS_SHOWN; ++i) {
+    const int x = 608 + 8 + i * 92;
+    const bool cur = i == ENERGY_SEASONS_SHOWN - 1;
+    energyBar(float(x), CY1, 30, q[i].prev, top * 1.05, CY1 - CY0, WHITE, 46);
+    if(isnan(q[i].use)) disc(x + 37, CY1 - 5, 1.6f, FAINT, 200);
+    else energyBar(float(x + 22), CY1, 30, q[i].use, top * 1.05, CY1 - CY0, cur ? WARN : ACCENT, cur ? 256 : 200);
+    energyAmount(a, sizeof(a), q[i].use);
+    const int h = top > 0 && !isnan(q[i].use) ? int(lround((CY1 - CY0) * q[i].use / (top * 1.05))) : 0;
+    centerText(x - 8, CY1 - h - FONT_CAPTION.height - 4, 92, a, cur ? WARN : TEXT, FONT_CAPTION);
+    snprintf(s, sizeof(s), "'%02d %s", q[i].year % 100, EN_SEASONS[q[i].season]);
+    centerText(x - 8, CY1 + 6, 92, s, cur ? WARN : MUTED, FONT_CAPTION);
+    if(q[i].months > 0 && q[i].months < 3) {
+      snprintf(s, sizeof(s), "(%d개월)", q[i].months);
+      centerText(x - 8, CY1 + 6 + FONT_CAPTION.height, 92, s, FAINT, FONT_CAPTION);
+    }
+  }
+  // this year against last, over the same finished months
+  double ytd, lastYtd; energyYearToLastMonth(energyHist, *energy, k, now, ytd, lastYtd);
+  const int lastMonth = int(energyYmd(now) / 100 % 100) - 1;
+  if(lastMonth >= 1) {
+    energyAmountUnit(a, sizeof(a), ytd, v.unit); energyAmount(b, sizeof(b), lastYtd);
+    const uint16_t ink = energyDelta(dl, sizeof(dl), !isnan(ytd) && lastYtd > 0 ? ytd / lastYtd - 1 : NAN);
+    if(lastMonth == 1) snprintf(s, sizeof(s), "1월 %s · 작년 같은 기간 %s", a, b);
+    else snprintf(s, sizeof(s), "1~%d월 %s · 작년 같은 기간 %s", lastMonth, a, b);
+    text(EN_L, 492, s, MUTED, FONT_CAPTION);
+    if(*dl) text(EN_L + textWidth(s, FONT_CAPTION) + 10, 492, dl, ink, FONT_CAPTION);
+  }
+}
+
 void drawEnergy() {
   for(int k = 0; k < ENERGY_KINDS; ++k) {
     const int x = EN_CHIP_X + k * (EN_CHIP_W + EN_CHIP_GAP);
@@ -2284,166 +2724,273 @@ void drawEnergy() {
     shape(x, EN_CHIP_Y, EN_CHIP_W, EN_CHIP_H, EN_CHIP_H / 2, on ? ACCENT : WHITE, on ? 256 : 30);
     centerText(x, EN_CHIP_Y + (EN_CHIP_H - FONT_BODY.height) / 2, EN_CHIP_W, ENERGY_NAMES[k], on ? ON_ACCENT : TEXT);
   }
-  glass(224, 190, 296, 342, 26);
-  glass(536, 190, 464, 342, 26);
-  text(224, 554, "단지 서버의 검침값 · LANcap이 10분마다 읽음 · 난방 단위는 확인 전", FAINT, FONT_CAPTION);
+  for(int i = 0; i < 4; ++i) {
+    const int x = EN_TAB_X[i], w = EN_TAB_X[i + 1] - x;
+    const bool on = i == energyMode;
+    centerText(x, EN_CHIP_Y + (EN_CHIP_H - FONT_CAPTION.height) / 2 - 2, w, EN_TABS[i], on ? TEXT : MUTED, FONT_CAPTION);
+    if(on) shape(x + 10, EN_CHIP_Y + EN_CHIP_H - 6, w - 20, 3, 1, ACCENT);
+  }
+  glass(224, 190, 776, 342, 26);
   if(!energy || !clockReady()) {
-    centerText(536, 350, 464, clockReady() ? "에너지 기록을 기다리는 중" : "시계 맞추는 중", FAINT);
+    centerText(224, 350, 776, clockReady() ? "에너지 기록을 기다리는 중" : "시계 맞추는 중", FAINT);
     return;
   }
   const uint32_t now = uint32_t(time(nullptr));
   EnergyView v; energyView(*energy, energyKind, now, v);
-  // status at the top right: when LANcap last read, when the server value last changed
-  char a[24], b[24], line[64];
-  if(v.latestAt) { energyClock(a, sizeof(a), v.latestAt); snprintf(line, sizeof(line), "읽음 %s", a); rightText(1000, 128, line, MUTED, FONT_CAPTION); }
-  if(v.changedAt) {
-    energyClock(b, sizeof(b), v.changedAt);
-    snprintf(line, sizeof(line), v.stale ? "갱신 없음 · 마지막 변화 %s" : "서버 갱신 %s", b);
-    rightText(1000, 150, line, FAINT, FONT_CAPTION);
-  }
-  // the numbers
-  struct Row { const char* label; char value[32]; const char* note; uint16_t noteInk; } rows[5] = {};
-  rows[0].label = "오늘 사용"; energyNumber(rows[0].value, sizeof(rows[0].value), v.today, v.unit);
-  if(v.todayReset) { rows[0].note = "계량기 초기화"; rows[0].noteInk = WARN; }
-  rows[1].label = "최근 속도";
-  if(isnan(v.rate)) snprintf(rows[1].value, sizeof(rows[1].value), "-");
-  else { char n[24]; energyNumber(n, sizeof(n), v.rate, v.unit); snprintf(rows[1].value, sizeof(rows[1].value), "%s/시간", n); }
-  if(v.stale) { rows[1].note = "갱신 없음"; rows[1].noteInk = FAINT; }
-  rows[2].label = "이번 달"; energyNumber(rows[2].value, sizeof(rows[2].value), v.monthUse, v.unit);
-  if(v.fromFirst) { rows[2].note = "첫 기록부터"; rows[2].noteInk = FAINT; }
-  rows[3].label = "월말 예상";
-  if(isnan(v.forecast)) snprintf(rows[3].value, sizeof(rows[3].value), "자료 부족");
-  else energyNumber(rows[3].value, sizeof(rows[3].value), v.forecast, v.unit);
-  rows[4].label = "지난달"; energyNumber(rows[4].value, sizeof(rows[4].value), v.lastMonth, v.unit);
-  for(int i = 0; i < 5; ++i) {
-    const int y = 206 + i * 64;
-    if(i) divider(248, y - 8, 248);
-    text(248, y, rows[i].label, MUTED, FONT_CAPTION);
-    if(rows[i].note) rightText(496, y, rows[i].note, rows[i].noteInk, FONT_CAPTION);
-    text(248, y + FONT_CAPTION.height + 2, rows[i].value, i == 3 && !isnan(v.forecast) ? ACCENT : TEXT);
-  }
-  // the month: use since day 1 (solid), on to the month's end (dotted), last month (a level line)
-  EnergyPoint pts[48];
-  const int n = energyGraph(*energy, energyKind, now, v, pts, 48);
-  const uint32_t ym = energyYmd(now) / 100;
-  const int days = energyDaysIn(ym);
-  constexpr int GX0 = 576, GX1 = 972, GY0 = 236, GY1 = 470;
-  text(560, 204, "이번 달 누적", MUTED, FONT_CAPTION);
-  if(n == 0) { centerText(536, 350, 464, "이번 달 기록이 아직 없습니다", FAINT); return; }
-  double top = isnan(v.forecast) ? 0 : v.forecast;
-  if(!isnan(v.lastMonth)) top = std::max(top, v.lastMonth);
-  for(int i = 0; i < n; ++i) top = std::max(top, double(pts[i].y));
-  top = top > 0 ? top * 1.1 : 1;
-  auto gx = [&](float d) { return GX0 + (GX1 - GX0) * d / days; };
-  auto gy = [&](double y) { return float(GY1 - (GY1 - GY0) * std::max(0.0, y) / top); };
-  divider(GX0, GY1, GX1 - GX0);
-  for(int d : {1, 10, 20, days}) {   // day labels
-    char t[8]; snprintf(t, sizeof(t), "%d", d);
-    centerText(int(gx(float(d - 1))) - 20, GY1 + 8, 40, t, FAINT, FONT_CAPTION);
-  }
-  const float nowX = gx(float(double(now - energyEpochOf(ym * 100 + 1)) / 86400.0));
-  for(int y = GY0; y < GY1; y += 6) plot(int(nowX), y, WHITE, 90);   // today
-  if(!isnan(v.lastMonth) && v.lastMonth > 0) {
-    const float y = gy(v.lastMonth);
-    energyLine2(GX0, y, GX1, y, MUTED, 1.0f, 5);
-    char t[40], val[24]; energyNumber(val, sizeof(val), v.lastMonth, v.unit); snprintf(t, sizeof(t), "지난달 %s", val);
-    text(GX0 + 4, int(y) - FONT_CAPTION.height - 2, t, MUTED, FONT_CAPTION);
-  }
-  for(int i = 1; i < n; ++i)
-    energyLine2(gx(pts[i - 1].x), gy(pts[i - 1].y), gx(pts[i].x), gy(pts[i].y), pts[i].estimate ? FAINT : ACCENT,
-                pts[i].estimate ? 1.6f : 2.0f, pts[i].estimate ? 6 : 0);
-  const EnergyPoint& last = pts[n - 1];
-  disc(gx(last.x), gy(last.y), 4.5f, ACCENT);
-  if(!isnan(v.forecast)) {
-    const float ex = gx(float(days)), ey = gy(v.forecast);
-    energyLine2(gx(last.x), gy(last.y), ex, ey, ACCENT, 1.8f, 7, 200);
-    disc(ex, ey, 4.5f, WHITE);
-    char t[24]; energyNumber(t, sizeof(t), v.forecast, v.unit);
-    rightText(GX1, int(ey) - FONT_CAPTION.height - 6, t, ACCENT, FONT_CAPTION);
-  } else rightText(984, 204, "예상: 자료 부족 (2일 이상 필요)", FAINT, FONT_CAPTION);   // the title's row: clear of the lines
+  const EnergyEstimate est = energyEstimate(*energy, energyKind, now, v);
+  const bool posted = energyPostedFor(energyKind);
+  if(energyMode == 0) energySummary(v, est, now, posted);
+  else if(energyMode == 1) energyDailyView(v, now, posted);
+  else if(energyMode == 2) energyMonthlyView(v, est, now);
+  else energyYearlyView(v, est, now);
+  // under the panel: the meter itself and how fresh it is
+  char line[160], a[24], b[24], c[32] = "";
+  energyAmountUnit(a, sizeof(a), v.latest, v.unit);
+  if(v.changedAt) energyClock(b, sizeof(b), v.changedAt); else snprintf(b, sizeof(b), "—");
+  if(!isnan(v.rate) && !v.stale) { char r[24]; energyAmountUnit(r, sizeof(r), v.rate, v.unit); snprintf(c, sizeof(c), " · 최근 %s/시간", r); }
+  snprintf(line, sizeof(line), "검침 %s · 서버 갱신 %s%s%s", a, b, c, energyKind == 4 ? " · 난방 단위는 확인 전" : "");
+  text(224, 554, line, FAINT, FONT_CAPTION);
 }
 bool energyTap(int x, int y) {
   for(int k = 0; k < ENERGY_KINDS; ++k) {
     const int cx = EN_CHIP_X + k * (EN_CHIP_W + EN_CHIP_GAP);
     if(inside(x, y, cx, EN_CHIP_Y, EN_CHIP_W, EN_CHIP_H)) { if(k != energyKind) { energyKind = k; dirty = true; } return true; }
   }
+  for(int i = 0; i < 4; ++i)
+    if(inside(x, y, EN_TAB_X[i], EN_CHIP_Y - 6, EN_TAB_X[i + 1] - EN_TAB_X[i], EN_CHIP_H + 12)) { if(i != energyMode) { energyMode = i; dirty = true; } return true; }
   return false;
 }
+// The home page's line: electricity today, this month and the month's end. false: nothing to show yet.
+bool energyHomeText(char* out, size_t n) {
+  if(!energy || !clockReady() || !energyVisible()) return false;
+  const uint32_t now = uint32_t(time(nullptr));
+  EnergyView v; energyView(*energy, 0, now, v);
+  const EnergyEstimate est = energyEstimate(*energy, 0, now, v);
+  if(isnan(v.today) && isnan(est.soFar)) return false;
+  char a[24], b[24], c[24];
+  energyAmount(a, sizeof(a), v.today); energyAmount(b, sizeof(b), est.soFar); energyAmount(c, sizeof(c), est.estimate);
+  snprintf(out, n, "전기 %s %s · 이번 달 %s · 월말 예상 %s kWh", energyPostedFor(0) ? "어제" : "오늘", a, b, c);
+  return true;
+}
 
+// Settings: one panel of rows; only the panel scrolls (a drag inside it), the rest of the screen stays. Rows outside
+// the panel are not drawn and take no touch (gfxClip). User request 2026-12-11.
+enum SetRow : uint8_t { SR_BRIGHT, SR_DIM, SR_DIMTIME, SR_OFFTIME, SR_HOME, SR_RING, SR_TUNE, SR_VOLUME, SR_RECORD,
+                        SR_GOAL_E, SR_GOAL_G, SR_GOAL_W, SR_GOAL_H, SR_PLACE, SR_TOUCH, SR_WALLPAD, SR_BUTTONS, SR_COUNT };
+constexpr int SET_X = 224, SET_Y = 126, SET_W = 776, SET_H = 420, SET_TOP = 132, SET_BOTTOM = 540;
+constexpr int SET_MINUS_X = 716, SET_PLUS_X = 940, SET_BTN_R = 24;
+int settingsScroll = 0;
+int setRowHeight(int r) { return r == SR_BRIGHT ? 124 : r == SR_BUTTONS ? 88 : 66; }
+int settingsMaxScroll() {
+  int total = 0;
+  for(int r = 0; r < SR_COUNT; ++r) total += setRowHeight(r);
+  return std::max(0, total - (SET_BOTTOM - SET_TOP));
+}
+void setDurationText(char* out, size_t n, uint32_t seconds) {
+  if(seconds < 60) snprintf(out, n, "%lu초", (unsigned long)seconds);
+  else if(seconds < 3600) snprintf(out, n, "%lu분", (unsigned long)(seconds / 60));
+  else snprintf(out, n, "%lu시간", (unsigned long)(seconds / 3600));
+}
+void setGoalText(char* out, size_t n, int k) {
+  if(!cfg.goal[k]) snprintf(out, n, "없음"); else snprintf(out, n, "%u %s", unsigned(cfg.goal[k]), k == 0 ? "kWh" : "㎥");
+}
+void setStepper(int cy, const char* label, const char* value, bool known = true) {
+  text(290, cy - FONT_BODY.height / 2, label, TEXT);
+  roundButton(SET_MINUS_X, cy, SET_BTN_R, ICON_MINUS);
+  centerText(SET_MINUS_X + 30, cy - FONT_BODY.height / 2, SET_PLUS_X - SET_MINUS_X - 60, value, known ? ACCENT : MUTED);
+  roundButton(SET_PLUS_X, cy, SET_BTN_R, ICON_PLUS);
+}
+void setToggle(int cy, const char* label, bool on, const char* note = nullptr) {
+  text(290, cy - FONT_BODY.height / 2, label, TEXT);
+  if(note) rightText(884, cy - FONT_CAPTION.height / 2, note, FAINT, FONT_CAPTION);
+  shape(904, cy - 17, 64, 34, 17, on ? ACCENT : WHITE, on ? 256 : 40);
+  circle(on ? 951 : 921, cy, 13, on ? ON_ACCENT : WHITE, on ? 256 : 200);
+}
+void drawSetRow(int r, int y0) {
+  const int cy = y0 + setRowHeight(r) / 2;
+  char v[40];
+  switch(r) {
+    case SR_BRIGHT: {
+      icon(ICON_SUN, S24, 256, y0 + 22, MUTED);
+      text(290, y0 + 20, "화면 밝기", TEXT);
+      snprintf(v, sizeof(v), "%d%%", brightness); rightText(968, y0 + 20, v, ACCENT);
+      const int by = y0 + 84;
+      roundButton(286, by, 28, ICON_MINUS);
+      shape(332, by - 4, 584, 8, 4, WHITE, 40);
+      const int fill = 584 * brightness / 100;
+      shape(332, by - 4, fill, 8, 4, ACCENT);
+      circle(332 + fill, by, 13, WHITE);
+      roundButton(938, by, 28, ICON_PLUS);
+      break;
+    }
+    case SR_DIM: icon(ICON_MOON, S24, 256, cy - 12, MUTED); snprintf(v, sizeof(v), "%d%%", cfg.dimPercent); setStepper(cy, "대기 화면 밝기", v); break;
+    case SR_DIMTIME: setDurationText(v, sizeof(v), DIM_STEPS[cfg.dimStep]); setStepper(cy, "대기 화면까지", v); break;
+    case SR_OFFTIME:
+      if(OFF_STEPS[cfg.offStep]) setDurationText(v, sizeof(v), OFF_STEPS[cfg.offStep]); else snprintf(v, sizeof(v), "끄지 않음");
+      setStepper(cy, "화면 끄기까지", v, OFF_STEPS[cfg.offStep] != 0);
+      break;
+    case SR_HOME: setToggle(cy, "대기 때 홈 화면으로", cfg.homeOnIdle); break;
+    case SR_RING: icon(ICON_BELL, S24, 256, cy - 12, MUTED); setToggle(cy, "벨소리", cfg.ringOn, soundStatus().codec ? nullptr : "스피커 응답 없음"); break;
+    case SR_TUNE: setStepper(cy, "벨소리 종류", SOUND_TUNE_NAMES[cfg.tune]); break;
+    case SR_VOLUME: snprintf(v, sizeof(v), "%d%%", cfg.ringVolume); setStepper(cy, "벨소리 크기", v); break;
+    case SR_RECORD: {
+      const ClipStatus cs = clipStatus();
+      icon(ICON_DOOR, S24, 256, cy - 12, MUTED);
+      setToggle(cy, "방문 녹화", cfg.record, cs.card ? nullptr : "SD 카드 없음");
+      break;
+    }
+    case SR_GOAL_E: case SR_GOAL_G: case SR_GOAL_W: case SR_GOAL_H: {
+      const int k = r - SR_GOAL_E;
+      char label[40]; snprintf(label, sizeof(label), "월 목표 · %s", ENERGY_NAMES[k]);
+      setGoalText(v, sizeof(v), k);
+      if(k == 0) icon(ICON_POWER, S24, 256, cy - 12, MUTED);
+      setStepper(cy, label, v, cfg.goal[k] != 0);
+      break;
+    }
+    case SR_PLACE: {
+      icon(ICON_HOME, S24, 256, cy - 12, MUTED);
+      text(290, cy - FONT_BODY.height / 2, "위치", TEXT);
+      float la, lo; char place[48];
+      weatherLocation(la, lo, place, sizeof(place));
+      const bool pending = weatherLocationPending();
+      const Font& pf = (pending || !*place) ? FONT_CAPTION : textFont();   // a looked-up place name: any Hangul syllable
+      rightText(852, cy - pf.height / 2, pending ? "위치 확인 중" : (*place ? place : "인터넷 주소로 추정"), pending ? WARN : MUTED, pf);
+      button(868, cy - 24, 100, 48, "변경", WHITE, 34, TEXT);
+      break;
+    }
+    case SR_TOUCH:
+      icon(ICON_CHECK, S24, 256, cy - 12, touchOk ? ACCENT : WARN);
+      text(290, cy - FONT_BODY.height / 2, "터치", TEXT);
+      rightText(968, cy - FONT_CAPTION.height / 2, touchOk ? "정상" : "확인 필요", touchOk ? ACCENT : WARN, FONT_CAPTION);
+      break;
+    case SR_WALLPAD: {
+      icon(ICON_BUILDING, S24, 256, cy - 12, wallpadLive() ? ACCENT : MUTED);
+      text(290, cy - FONT_BODY.height / 2, "월패드", TEXT);
+      // Three columns, right-aligned as a group: RS485 (EW11 or through LANcap), LANcap, the wallpad itself
+      // (-.-.-.- = not known yet). Under each link, in small type: its signal and packet count (modulo 10000).
+      const LancapStatus lc = lancapStatus();
+      const Font& small = FONT_SMALL.count ? FONT_SMALL : FONT_CAPTION;
+      char top[3][32], bottom[3][40];
+      uint16_t ink[3];
+      if(wallpad.viaLancap) snprintf(top[0], sizeof(top[0]), "RS485 LANcap");
+      else snprintf(top[0], sizeof(top[0]), "RS485 %s", *WALLPAD_HOST ? WALLPAD_HOST : "-.-.-.-");
+      if(wallpad.viaLancap && wallpad.state==WALLPAD_CONNECTED) {   // no link of its own: the panel's Wi-Fi signal says nothing here
+        snprintf(bottom[0], sizeof(bottom[0]), "LANcap 경유 · 패킷 %lu", (unsigned long)(wallpad.packets % 10000));
+      } else if(wallpad.state==WALLPAD_CONNECTED) {
+        char medium[16];
+        if(wallpad.wifi) snprintf(medium, sizeof(medium), "WiFi %ddBm", wallpad.rssi); else snprintf(medium, sizeof(medium), "유선");
+        snprintf(bottom[0], sizeof(bottom[0]), "%s · 패킷 %lu", medium, (unsigned long)(wallpad.packets % 10000));
+      } else snprintf(bottom[0], sizeof(bottom[0]), "%s", wallpadStatusText());
+      ink[0] = wallpadLive() ? ACCENT : MUTED;
+      if(lc.connected) {
+        snprintf(top[1], sizeof(top[1]), "LANcap %s", IPAddress(lc.peer).toString().c_str());
+        char sig[8] = "-";
+        if(lancapRssi) snprintf(sig, sizeof(sig), "%d", lancapRssi);
+        snprintf(bottom[1], sizeof(bottom[1]), "WiFi %sdBm · 패킷 %lu", sig, (unsigned long)(lc.lines % 10000));
+      } else {
+        snprintf(top[1], sizeof(top[1]), "LANcap -.-.-.-");
+        snprintf(bottom[1], sizeof(bottom[1]), "%s", lc.enabled ? "연결 대기" : "꺼짐");
+      }
+      ink[1] = lc.connected ? ACCENT : MUTED;
+      snprintf(top[2], sizeof(top[2]), "월패드 %s", *wallpadAddr ? wallpadAddr : "-.-.-.-");
+      bottom[2][0] = 0;
+      ink[2] = *wallpadAddr ? TEXT : FAINT;
+      constexpr int COL_GAP = 22;
+      int colW[3], total = 2 * COL_GAP;
+      for(int k = 0; k < 3; ++k) {
+        colW[k] = max(textWidth(top[k], FONT_CAPTION), textWidth(bottom[k], small));
+        total += colW[k];
+      }
+      const int y = cy - (FONT_CAPTION.height + small.height) / 2;
+      for(int k = 0, x = 968 - total; k < 3; x += colW[k] + COL_GAP, ++k) {
+        text(x, y, top[k], ink[k], FONT_CAPTION);
+        if(*bottom[k]) text(x, y + FONT_CAPTION.height, bottom[k], MUTED, small);
+      }
+      break;
+    }
+    case SR_BUTTONS:
+      button(256, y0 + 16, 256, 56, demo ? "체험 종료" : "체험 시작", demo ? WARN : WHITE, demo ? 256 : 34, demo ? ON_WARN : TEXT);
+      if(demo) button(528, y0 + 16, 256, 56, "방문 호출 시험", WHITE, 34, TEXT, ICON_BELL);
+      button(800, y0 + 16, 168, 56, "Wi-Fi", WHITE, 34, TEXT);
+      break;
+  }
+}
 void drawSettings() {
-  glass(224, 126, 776, 420, 26);
-  icon(ICON_SUN, S24, 256, 152, MUTED);
-  text(290, 150, "화면 밝기", TEXT);
-  char b[12]; snprintf(b, sizeof(b), "%d%%", brightness); rightText(968, 150, b, ACCENT);
-  roundButton(286, 212, 28, ICON_MINUS);
-  shape(332, 208, 584, 8, 4, WHITE, 40);
-  const int fill = 584*brightness/100;
-  shape(332, 208, fill, 8, 4, ACCENT);
-  circle(332+fill, 212, 13, WHITE);
-  roundButton(938, 212, 28, ICON_PLUS);
-  // rows: 256..322 location, 322..388 touch, 388..454 wallpad (centres 289, 355, 421)
-  divider(256, 256, 712);
-  icon(ICON_HOME, S24, 256, 289 - 12, MUTED);
-  text(290, 289 - FONT_BODY.height / 2, "위치", TEXT);
-  float la, lo; char place[48];
-  weatherLocation(la, lo, place, sizeof(place));
-  const bool pending = weatherLocationPending();
-  const Font& pf = (pending || !*place) ? FONT_CAPTION : textFont();   // a looked-up place name: any Hangul syllable
-  rightText(852, 289 - pf.height / 2, pending ? "위치 확인 중" : (*place ? place : "인터넷 주소로 추정"), pending ? WARN : MUTED, pf);
-  button(868, 265, 100, 48, "변경", WHITE, 34, TEXT);
-  divider(256, 322, 712);
-  icon(ICON_CHECK, S24, 256, 355 - 12, touchOk ? ACCENT : WARN);
-  text(290, 355 - FONT_BODY.height / 2, "터치", TEXT);
-  rightText(968, 355 - FONT_CAPTION.height / 2, touchOk ? "정상" : "확인 필요", touchOk ? ACCENT : WARN, FONT_CAPTION);
-  divider(256, 388, 712);
-  icon(ICON_BUILDING, S24, 256, 421 - 12, wallpadLive() ? ACCENT : MUTED);
-  text(290, 421 - FONT_BODY.height / 2, "월패드", TEXT);
-  // Three columns, right-aligned as a group: RS485 (EW11), LANcap, the wallpad itself (-.-.-.- = not known yet).
-  // Under each link's address, in small type: its signal and packet count (modulo 10000 so it stays short).
-  // LANcap's signal is its own Wi-Fi (its WIFI|<dBm> line; "-dBm" until one arrives); its count is the lines received.
-  const LancapStatus lc = lancapStatus();
-  const Font& small = FONT_SMALL.count ? FONT_SMALL : FONT_CAPTION;
-  char top[3][32], bottom[3][40];
-  uint16_t ink[3];
-  if(wallpad.viaLancap) snprintf(top[0], sizeof(top[0]), "RS485 LANcap");
-  else snprintf(top[0], sizeof(top[0]), "RS485 %s", *WALLPAD_HOST ? WALLPAD_HOST : "-.-.-.-");
-  if(wallpad.viaLancap && wallpad.state==WALLPAD_CONNECTED) {   // no link of its own: the panel's Wi-Fi signal says nothing here
-    snprintf(bottom[0], sizeof(bottom[0]), "LANcap 경유 · 패킷 %lu", (unsigned long)(wallpad.packets % 10000));
-  } else if(wallpad.state==WALLPAD_CONNECTED) {
-    char medium[16];
-    if(wallpad.wifi) snprintf(medium, sizeof(medium), "WiFi %ddBm", wallpad.rssi); else snprintf(medium, sizeof(medium), "유선");
-    snprintf(bottom[0], sizeof(bottom[0]), "%s · 패킷 %lu", medium, (unsigned long)(wallpad.packets % 10000));
-  } else snprintf(bottom[0], sizeof(bottom[0]), "%s", wallpadStatusText());
-  ink[0] = wallpadLive() ? ACCENT : MUTED;
-  if(lc.connected) {
-    snprintf(top[1], sizeof(top[1]), "LANcap %s", IPAddress(lc.peer).toString().c_str());
-    char sig[8] = "-";
-    if(lancapRssi) snprintf(sig, sizeof(sig), "%d", lancapRssi);
-    snprintf(bottom[1], sizeof(bottom[1]), "WiFi %sdBm · 패킷 %lu", sig, (unsigned long)(lc.lines % 10000));
-  } else {
-    snprintf(top[1], sizeof(top[1]), "LANcap -.-.-.-");
-    snprintf(bottom[1], sizeof(bottom[1]), "%s", lc.enabled ? "연결 대기" : "꺼짐");
+  glass(SET_X, SET_Y, SET_W, SET_H, 26);
+  settingsScroll = std::min(settingsMaxScroll(), std::max(0, settingsScroll));
+  gfxClip(SET_TOP, SET_BOTTOM);
+  int y = SET_TOP - settingsScroll;
+  for(int r = 0; r < SR_COUNT; ++r) {
+    const int h = setRowHeight(r);
+    if(y + h > SET_TOP && y < SET_BOTTOM) {
+      if(r) divider(256, y, 712);
+      drawSetRow(r, y);
+    }
+    y += h;
   }
-  ink[1] = lc.connected ? ACCENT : MUTED;
-  snprintf(top[2], sizeof(top[2]), "월패드 %s", *wallpadAddr ? wallpadAddr : "-.-.-.-");
-  bottom[2][0] = 0;
-  ink[2] = *wallpadAddr ? TEXT : FAINT;
-  constexpr int COL_GAP = 22;
-  int colW[3], total = 2 * COL_GAP;
-  for(int k = 0; k < 3; ++k) {
-    colW[k] = max(textWidth(top[k], FONT_CAPTION), textWidth(bottom[k], small));
-    total += colW[k];
+  gfxClip(0, SCREEN_H);
+  const int span = SET_BOTTOM - SET_TOP - 24, maxScroll = settingsMaxScroll();   // where the panel is in the list
+  if(maxScroll > 0) {
+    const int thumb = std::max(40, span * (SET_BOTTOM - SET_TOP) / (maxScroll + SET_BOTTOM - SET_TOP));
+    shape(986, SET_TOP + 12, 4, span, 2, WHITE, 24);
+    shape(986, SET_TOP + 12 + (span - thumb) * settingsScroll / maxScroll, 4, thumb, 2, WHITE, 120);
   }
-  const int y = 421 - (FONT_CAPTION.height + small.height) / 2;
-  for(int k = 0, x = 968 - total; k < 3; x += colW[k] + COL_GAP, ++k) {
-    text(x, y, top[k], ink[k], FONT_CAPTION);
-    if(*bottom[k]) text(x, y + FONT_CAPTION.height, bottom[k], MUTED, small);
+  text(224, 554, demo ? "체험 모드는 화면에서만 동작하며 실제 기기를 제어하지 않습니다" : "위아래로 밀어 더 많은 설정을 볼 수 있습니다", FAINT, FONT_CAPTION);
+}
+void settingsApplySound(bool preview) {
+  soundSet(cfg.tune, cfg.ringVolume);
+  soundTestAt = 0;
+  soundPreviewPending = preview && cfg.ringOn && activeRing < 0;   // one cycle of it, from when it is ready (the loop)
+}
+bool settingsFront();
+void settingsTap(int x, int y) {
+  if(!inside(x, y, SET_X, SET_TOP, SET_W, SET_BOTTOM - SET_TOP)) return;
+  int y0 = SET_TOP - settingsScroll, r = 0;
+  for(; r < SR_COUNT; ++r) { const int h = setRowHeight(r); if(y < y0 + h) break; y0 += h; }
+  if(r == SR_COUNT) return;
+  const int h = setRowHeight(r), cy = y0 + h / 2;
+  const bool minus = inside(x, y, SET_MINUS_X - 34, y0, 68, h), plus = inside(x, y, SET_PLUS_X - 34, y0, 70, h);
+  const bool toggle = inside(x, y, 868, y0, 108, h);
+  const int step = plus ? 1 : minus ? -1 : 0;
+  auto flashStep = [&]() { const int cx = plus ? SET_PLUS_X : SET_MINUS_X; flash(cx - SET_BTN_R, cy - SET_BTN_R, 2 * SET_BTN_R, 2 * SET_BTN_R, SET_BTN_R); };
+  const PanelConfig before = cfg;
+  switch(r) {
+    case SR_BRIGHT: {
+      const int was = brightness, by = y0 + 84;
+      if(insideCircle(x, y, 286, by, 36)) { flash(258, by - 28, 56, 56, 28); brightness = std::max(10, brightness - 10); }
+      else if(insideCircle(x, y, 938, by, 36)) { flash(910, by - 28, 56, 56, 28); brightness = std::min(100, brightness + 10); }
+      else if(inside(x, y, 332, by - 24, 584, 48)) brightness = std::min(100, std::max(10, ((x - 332) * 100 / 584 + 5) / 10 * 10));
+      if(brightness != was) {
+        panelBrightness(brightness);
+        Preferences p; if(p.begin("panel", false)) { p.putUChar("bright", uint8_t(brightness)); p.end(); }
+      }
+      break;
+    }
+    case SR_DIM: if(step) { flashStep(); cfg.dimPercent = uint8_t(std::min(50, std::max(5, int(cfg.dimPercent) + step * 5))); } break;
+    case SR_DIMTIME: if(step) { flashStep(); cfg.dimStep = uint8_t(std::min(int(sizeof(DIM_STEPS) / sizeof(DIM_STEPS[0])) - 1, std::max(0, int(cfg.dimStep) + step))); } break;
+    case SR_OFFTIME: if(step) { flashStep(); cfg.offStep = uint8_t(std::min(int(sizeof(OFF_STEPS) / sizeof(OFF_STEPS[0])) - 1, std::max(0, int(cfg.offStep) + step))); } break;
+    case SR_HOME: if(toggle) cfg.homeOnIdle = !cfg.homeOnIdle; break;
+    case SR_RING: if(toggle) { cfg.ringOn = !cfg.ringOn; if(!cfg.ringOn) soundTestAt = 0; } break;
+    case SR_TUNE: if(step) { flashStep(); cfg.tune = uint8_t((int(cfg.tune) + step + SOUND_TUNES) % SOUND_TUNES); settingsApplySound(true); } break;
+    case SR_VOLUME:
+      if(step) { flashStep(); cfg.ringVolume = uint8_t(std::min(100, std::max(10, int(cfg.ringVolume) + step * 10))); settingsApplySound(cfg.ringVolume != before.ringVolume); }
+      break;
+    case SR_RECORD: if(toggle) cfg.record = !cfg.record; break;
+    case SR_GOAL_E: case SR_GOAL_G: case SR_GOAL_W: case SR_GOAL_H:
+      if(step) {
+        const int k = r - SR_GOAL_E, unit = k == 0 ? 50 : 1, most = k == 0 ? 2000 : 200;
+        flashStep(); cfg.goal[k] = uint16_t(std::min(most, std::max(0, int(cfg.goal[k]) + step * unit)));
+      }
+      break;
+    case SR_PLACE: if(inside(x, y, 860, y0, 116, h)) { flash(868, cy - 24, 100, 48); openPicker(); } break;
+    case SR_BUTTONS:
+      if(inside(x, y, 256, y0 + 16, 256, 56)) { flash(256, y0 + 16, 256, 56); setDemo(!demo); }
+      else if(inside(x, y, 800, y0 + 16, 168, 56)) { flash(800, y0 + 16, 168, 56); wifiOpen(); }
+      else if(demo && inside(x, y, 528, y0 + 16, 256, 56)) addRing(int(totalRings % 3));
+      break;
+    default: break;
   }
-  divider(256, 454, 712);
-  button(256, 470, 256, 56, demo ? "체험 종료" : "체험 시작", demo ? WARN : WHITE, demo ? 256 : 34, demo ? ON_WARN : TEXT);
-  if(demo) button(528, 470, 256, 56, "방문 호출 시험", WHITE, 34, TEXT, ICON_BELL);
-  button(800, 470, 168, 56, "Wi-Fi", WHITE, 34, TEXT);
-  text(224, 554, "체험 모드는 화면에서만 동작하며 실제 기기를 제어하지 않습니다", FAINT, FONT_CAPTION);
+  if(memcmp(&before, &cfg, sizeof(cfg))) cfgSave();
 }
 
 int ringButtonY = 412;   // where drawRingOverlay put 확인 (taps use the same)
@@ -2534,15 +3081,23 @@ void recLoad() {
   if(!rv.count && rv.skip) { rv.skip = std::max(0, rv.skip - REC_ROWS); rv.count = clipList(rv.rows, REC_ROWS, rv.skip); }
 }
 void recOpen() { rv = RecScreen(); rv.open = true; recLoad(); rv.sig = recSignature(); }
-void recViewerClose() { if(rv.viewer) clipViewClose(); rv.viewer = false; }
+void recViewerClose() {
+  if(rv.viewer) clipViewClose();
+  rv.viewer = false;
+  if(rv.direct) { rv.direct = false; rv.open = false; }   // opened from the calls page: back to it, not to the list
+}
 void recClose() { recViewerClose(); rv.open = false; }
 // The viewer on entry `index` (newest = 0): the clip plays at once, a screenshot whose clip is gone is shown.
 void recShow(const ClipEntry& e, int index) {
   rv.shown = e; rv.index = index; rv.viewer = true; rv.viewSeq = 0;
+  flashUntil = 0;   // the tapped row's outline does not belong on the picture
   if(e.videoBytes) clipPlay(e.id); else clipShowPhoto(e.id);
 }
+int recFind(uint64_t clip, ClipEntry& out);
 bool recStep(int delta) {   // the viewer's 이전 (newer) / 다음 (older)
   ClipEntry e;
+  const int at = recFind(rv.shown.id, e);   // the list may have changed under the viewer (a new clip, a clean-up)
+  if(at >= 0) rv.index = at;
   if(rv.index + delta < 0 || clipList(&e, 1, rv.index + delta) < 1) return false;
   recShow(e, rv.index + delta);
   return true;
@@ -2793,6 +3348,7 @@ void tap(int x,int y) {
     if(inside(x,y,540,126,460,206)) page = WEATHER;
     else if(inside(x,y,224,348,384,184)) page = BOILER;
     else if(inside(x,y,624,348,376,184)) page = CALLS;
+    else if(homeEnergyLine && inside(x,y,224,538,776,54)) { page = ENERGY; energyMode = 0; energyKind = 0; }
   } else if(page==CALLS) {
     if(inside(x,y,820,134,160,48)) { flash(820,134,160,48); recOpen(); }
     else for(int i = 0; i < std::min(ringCount, 5); ++i) {   // a call with a recording: play it
@@ -2802,17 +3358,10 @@ void tap(int x,int y) {
   } else if(page==ENERGY) {
     energyTap(x, y);
   } else if(page==SETTINGS) {
-    const int before = brightness;
-    if(insideCircle(x,y,286,212,36)) { flash(258,184,56,56,28); brightness = std::max(10, brightness-10); panelBrightness(brightness); }
-    if(insideCircle(x,y,938,212,36)) { flash(910,184,56,56,28); brightness = std::min(100, brightness+10); panelBrightness(brightness); }
-    else if(inside(x,y,332,188,584,48)) { brightness = std::min(100, std::max(10, ((x-332)*100/584+5)/10*10)); panelBrightness(brightness); }
-    if(brightness != before) { Preferences p; if(p.begin("panel", false)) { p.putUChar("bright", uint8_t(brightness)); p.end(); } }
-    if(inside(x,y,860,258,116,64)) { flash(868,266,100,48); openPicker(); }
-    if(inside(x,y,256,470,256,56)) { flash(256,470,256,56); setDemo(!demo); }
-    if(inside(x,y,800,470,168,56)) { flash(800,470,168,56); wifiOpen(); }
-    if(demo && inside(x,y,528,470,256,56)) addRing(int(totalRings % 3));
+    settingsTap(x, y);
   }
 }
+bool settingsFront() { return page == SETTINGS && activeRing < 0 && !picker.open && !ws.open && !rv.open && !gasConfirm; }
 
 // ---------- serial: bridge protocol + debug ----------
 void sendScreenshot() {
@@ -2840,6 +3389,9 @@ void energyDiagnose() {
                 energyCaps.elog, energyCaps.eday, energyCaps.energy, energyReq.active, unsigned(energyReq.step),
                 energyReq.waiting, energy != nullptr, energy ? energy->logN : 0, energy ? energy->dayN : 0,
                 (unsigned long)(energy ? energy->version : 0));
+  Serial.printf("ENERGY|months|%d|asking|%lu|waiting|%d|fails|%u|posted_known|%u|posted|%u|view|%d\n", int(energyHist.n),
+                (unsigned long)energyHistReq.ym, energyHistReq.waiting, unsigned(energyHistReq.fails), unsigned(energyPostedKnown),
+                unsigned(energyPostedYes), energyMode);
   if(!energy || !clockReady()) return;
   const uint32_t now = uint32_t(time(nullptr));
   for(int k = 0; k < ENERGY_KINDS; ++k) {
@@ -2914,7 +3466,8 @@ void serialLine(const String& line) {
   }
   if(line.startsWith("CLIP TEST")) {
     const int s = line.length() > 10 ? std::max(2, std::min(40, int(line.substring(10).toInt()))) : 10;
-    Serial.println(clipSelfTest(s) ? "CLIP|test|started" : "CLIP|test|busy");
+    // never against a real call: both would record into the same buffers
+    Serial.println(activeRing < 0 && !videoStatus().on && clipSelfTest(s) ? "CLIP|test|started" : "CLIP|test|busy");
     return;
   }
   if(line.startsWith("CLIP PHOTO ") || line.startsWith("CLIP PLAY ")) {   // test: open the viewer on a recording
@@ -2933,6 +3486,8 @@ void serialLine(const String& line) {
     const SoundStatus st = soundStatus();
     Serial.printf("SOUND|codec|%s|playing|%d|starts|%u|loops|%u|ring|%u|%u|error|%s\n", st.codec ? "ok" : "none",
                   st.playing, unsigned(st.starts), unsigned(st.loops), unsigned(RING_RATE), unsigned(RING_SAMPLES), st.error);
+    Serial.printf("SOUND|on|%d|tune|%d|volume|%d|cycle_ms|%lu|made_ms|%lu\n", cfg.ringOn, st.tune, st.volume,
+                  (unsigned long)soundCycleMs(), (unsigned long)st.madeMs);
     return;
   }
   if(line=="PERF") {
@@ -2960,6 +3515,7 @@ void serialLine(const String& line) {
   }
   if(!frame) return;   // LCD init failed: nothing below may run (the tasks were not started)
   if(sscanf(l, "TAP|%d|%d%c", &a, &b, &extra)==2) { if(!screenWake()) tap(a, b); return; }   // like a finger
+  if(sscanf(l, "SCROLL|%d%c", &a, &extra)==1) { settingsScroll = std::min(settingsMaxScroll(), std::max(0, a)); dirty = true; return; }   // the settings panel
   if(sscanf(l, "PAN|%d|%d%c", &a, &b, &extra)==2 && picker.open) {   // debug: move the map like a drag, one frame
     picker.cx -= a; picker.cy -= b; pickerNormalize(); picker.moved = true; render(); perfLoopAt = millis(); return;
   }
@@ -3098,7 +3654,7 @@ void checkTimeouts() {
     if(s != shownVideo) { shownVideo = s; dirty = true; }
   }
   if(flashUntil && int32_t(now - flashUntil) >= 0) { flashUntil = 0; dirty = true; }
-  if(noticeAt && now - noticeAt > 3000) { noticeAt = 0; dirty = true; }
+  if(noticeAt && millis() - noticeAt > 3000) { noticeAt = 0; dirty = true; }   // not `now`: a notice set above is newer
   if((bridge || lancapLive) && !online()) { bridge = lancapLive = false; clearLiveState(); dirty = true; }
   else {
     if(bridge && millis()-lastBridge >= 8000) { bridge = false; dirty = true; }        // the other source still live
@@ -3121,12 +3677,14 @@ void setup() {
   }
   frame = panelBackBuffer();
   touchOk = touchBegin();
+  cfgLoad();
+  soundSet(cfg.tune, cfg.ringVolume);   // before the sound task starts: it makes the chosen ringtone, once
   if(!soundBegin()) Serial.printf("ERROR|sound|%s\n", soundStatus().error);   // after touchBegin: same I2C bus
   if(!clipBegin()) Serial.println("ERROR|clip|no memory");   // lobby call recordings on the microSD card
   wallpadBegin(WALLPAD_HOST, WALLPAD_PORT, WIFI_SSID, WIFI_PASSWORD);
   lancapBegin(LANCAP_BEACON_PORT, LANCAP_KEY);
   weatherBegin(WEATHER_LAT, WEATHER_LON, WEATHER_PLACE, WEATHER_UTC_OFFSET);
-  { Preferences p; if(p.begin("panel", true)) { brightness = std::min(100, std::max(10, int(p.getUChar("bright", 80)))); p.end(); } }
+  energyLoad();
   render();
   panelBrightness(brightness);
   Serial.println("HELLO|HomePanel|5");
@@ -3144,8 +3702,10 @@ void loop() {
   if(!frame) { delay(100); return; }
   checkTimeouts();
   // The lobby call rings (DOOR|ring) until it is answered here or elsewhere, ends, or the LANcap link is gone.
-  soundRing((activeRing >= 0 && activeFromLancap && doorTalk == TALK_NONE && lancapLive) ||
-            (soundTestAt && millis() - soundTestAt < 4200));
+  if(soundPreviewPending && soundReady()) { soundPreviewPending = false; soundTestAt = millis() | 1; }
+  if(soundTestAt && millis() - soundTestAt >= soundCycleMs()) soundTestAt = 0;   // (left set, it would ring again when millis() wraps)
+  soundRing((cfg.ringOn && activeRing >= 0 && activeFromLancap && doorTalk == TALK_NONE && lancapLive) ||
+            (soundTestAt && millis() - soundTestAt < soundCycleMs()));
   demoTick();
   if(millis()-lastWallpadPoll > 250) {
     lastWallpadPoll = millis();
@@ -3158,8 +3718,9 @@ void loop() {
       if(page == SETTINGS) dirty = true;
     }
     if(*pendingShare) {   // a change not yet confirmed sent (made offline, or its link broke): see shareSetting
-      if(lcSig != shareLink) shareTry();                                     // new link (or none): queue it again
-      else if(lcSig && int32_t(lcs.lastAt - shareQueuedAt) > int32_t(SHARE_SETTLE_MS)) {   // LANcap spoke well after it:
+      const uint32_t link = lancapLinkSig();   // by session: a quick reconnect to the same LANcap is a new link
+      if(link != shareLink) shareTry();                                      // new link (or none): queue it again
+      else if(link && int32_t(lcs.lastAt - shareQueuedAt) > int32_t(SHARE_SETTLE_MS)) {   // LANcap spoke well after it:
         pendingShare[0] = 0; shareLink = 0;                                                  // the link was alive
       }
     }
@@ -3175,7 +3736,7 @@ void loop() {
       for(int k = 0; k < 64 && lancapPop(l, sizeof(l)); ++k) {
         if(!strcmp(l, LANCAP_NEW_SESSION)) {
           const LancapStatus fresh = lancapStatus();
-          lcLive = fresh.connected;
+          lcLive = fresh.connected; lancapSessionAt = millis();
           lancapShown = fresh.connected ? fresh.peer | 1u : 0; wallpadAddr[0] = 0; lancapRssi = 0;
           energyCaps = EnergyCaps{}; energyReq = EnergyRequests{};
           dirty = true;
@@ -3198,7 +3759,8 @@ void loop() {
     // (LANcap sends it right after connecting, once it has seen the wallpad's traffic). Never during an elevator
     // call or a door call: the reconnect would drop LANcap's answer to it.
     static uint32_t addrMissingAt = 0;
-    if(lcLive && !*wallpadAddr && !elev.pending && !elev.calling && activeRing < 0 && doorTalk == TALK_NONE) {
+    if(lcLive && !*wallpadAddr && !elev.pending && !elev.calling && activeRing < 0 && doorTalk == TALK_NONE &&
+       (!*doorStation || nowMs() - doorCallAt > 200000)) {
       if(!addrMissingAt) addrMissingAt = millis();
       else if(millis() - addrMissingAt > 60000) { lancapRedial(); addrMissingAt = millis(); }
     } else addrMissingAt = 0;
@@ -3284,7 +3846,11 @@ void loop() {
       const ClipView v = clipViewState(seq, pos, dur);
       if(seq != rv.viewSeq) dirty = true;
       if(v == VIEW_PLAYING) lastActivity = millis();
-    } else if(recSignature() != rv.sig) dirty = true;
+    } else { const uint32_t sig = recSignature(); if(sig != rv.sig) { rv.sig = sig; dirty = true; } }   // once per change
+  } else if(page == CALLS) {
+    static uint32_t clipSerial = 0;
+    const uint32_t serial = clipStatus().serial;
+    if(serial != clipSerial) { clipSerial = serial; dirty = true; }
   }
   if(ws.open) {   // scan results, the change in progress (kept here too: under a call screen drawWifi() does not run)
     const uint32_t sig = wifiSignature(wifiSetup());
@@ -3313,10 +3879,39 @@ void loop() {
     shownSecond = time(nullptr);
     if(activeEclipse(shownSecond)) dirty = true;   // cheap: no sky recomputation for the test
   }
-  if(report==0) held = false;
-  if(report==1) lastPressReport = millis();
-  else if(held && millis() - lastPressReport > 400) held = false;
-  if(report==1 && !held && millis()-lastPress > 180) { held = true; lastPress = millis(); if(!screenWake()) tap(x, y); }
+  if(idleHomePending) {   // dimmed with "home when idle" on
+    idleHomePending = false;
+    if(!picker.open && !ws.open && !rv.open && !gasConfirm && page != HOME) { page = HOME; settingsScroll = 0; dirty = true; }
+  }
+  // Settings: a drag inside the panel scrolls it; a touch that did not move is a tap when it lifts.
+  static bool setDown = false, setMoved = false;
+  static int setSx = 0, setSy = 0, setStart = 0;
+  static uint32_t setSeen = 0;
+  bool taken = false;
+  if(setDown) {
+    taken = true;
+    if(report == 1) {
+      setSeen = millis(); lastActivity = millis();
+      if(abs(int(y) - setSy) > 12) setMoved = true;
+      if(setMoved && settingsFront()) {
+        const int s = std::min(settingsMaxScroll(), std::max(0, setStart - (int(y) - setSy)));
+        if(s != settingsScroll) { settingsScroll = s; dirty = true; }
+      }
+    } else if(report == 0 || millis() - setSeen > 250) {
+      setDown = false; lastPress = millis();
+      if(!setMoved && settingsFront()) tap(setSx, setSy);
+    }
+  } else if(report == 1 && !held && settingsFront() && inside(x, y, SET_X, SET_Y, SET_W, SET_H) && millis() - lastPress > 180) {
+    taken = true;
+    if(screenWake()) { held = true; lastPress = lastPressReport = millis(); }   // this touch only woke the screen
+    else { setDown = true; setMoved = false; setSx = x; setSy = y; setStart = settingsScroll; setSeen = millis(); }
+  }
+  if(!taken) {
+    if(report==0) held = false;
+    if(report==1) lastPressReport = millis();
+    else if(held && millis() - lastPressReport > 400) held = false;
+    if(report==1 && !held && millis()-lastPress > 180) { held = true; lastPress = millis(); if(!screenWake()) tap(x, y); }
+  }
   // Redraw only on change; a static screen is never rewritten.
   if(dirty) render();
   delay(12);

@@ -281,6 +281,150 @@ class EnergyTest(unittest.TestCase):
         self.ask('SENT 1'); self.line('ENERGY|202701|END|0'); self.ask('ANSWER 2')
         self.assertEqual(self.ask(f'NEXT 3 {at(2027, 1, 2)} 001'), 'ENERGY|2026|12')   # January -> December
 
+    # ---------- the report ----------
+    def month(self, ym, use, meter=1000.0, kind='E'):
+        self.line(f'ENERGY|{ym}|{kind}|{use}|{meter}|kWh'); self.line(f'ENERGY|{ym}|END|1')
+
+    def test_history_commit_and_use(self):
+        now = at(2026, 12, 11, 12)
+        self.month(202611, 300.5)
+        self.assertEqual(self.ask(f'HCOMMIT 202611 {now}'), '1 1 1')
+        self.assertEqual(self.ask(f'HCOMMIT 202611 {now}'), '0 1 1')      # the same again: nothing to save
+        self.assertEqual(self.ask(f'HCOMMIT 202612 {now}'), '0 1 1')      # the month under way is not history
+        self.assertEqual(self.ask('HUSE 0 202611'), '300.5000')
+        self.assertEqual(self.ask('HUSE 1 202611'), 'nan')
+        # a month the server does not have: nothing listed, or every meter 0
+        self.line('ENERGY|202310|END|0')
+        self.assertEqual(self.ask(f'HCOMMIT 202310 {now}'), '0 1 1')      # out of reach (more than 37 months back)
+        self.line('ENERGY|202401|E|0|0|kWh'); self.line('ENERGY|202401|END|1')
+        self.assertEqual(self.ask(f'HCOMMIT 202401 {now}'), '1 2 1')
+        self.assertEqual(self.ask('HUSE 0 202401'), 'nan')
+        # three slots: a past month does not push out this month or the last one
+        self.month(202612, 120.0); self.month(202611, 300.5); self.month(202405, 200.0); self.month(202404, 210.0)
+        v = self.view(0, now)
+        self.assertEqual(v['last'], '300.5000')
+        self.assertEqual(v['start'], '880.0000')
+        # a negative use is not known
+        self.month(202403, -5.0)
+        self.ask(f'HCOMMIT 202403 {now}')
+        self.assertEqual(self.ask('HUSE 0 202403'), 'nan')
+
+    def test_history_requests(self):
+        now = at(2026, 12, 11, 12)
+        self.assertEqual(self.ask(f'HNEXT 1000 {now}'), 'ENERGY|2026|10')   # from two months back
+        self.ask('HSENT 1000')
+        self.assertEqual(self.ask(f'HNEXT 5000 {now}'), '-')                # waiting
+        self.month(202610, 250.0); self.assertEqual(self.ask('HANSWER'), '0 0')
+        self.ask(f'HCOMMIT 202610 {now}')
+        self.assertEqual(self.ask(f'HNEXT 11999 {now}'), '-')               # 11 s apart
+        self.assertEqual(self.ask(f'HNEXT 12000 {now}'), 'ENERGY|2026|09')
+        self.ask('HSENT 12000')
+        self.line('ENERGY|202609|END|0'); self.ask('HANSWER'); self.ask(f'HCOMMIT 202609 {now}')   # no data
+        self.assertEqual(self.ask(f'HNEXT 23000 {now}'), 'ENERGY|2026|08')
+        self.ask('HSENT 23000')
+        self.line('ENERGY|202608|END|0'); self.ask('HANSWER'); self.ask(f'HCOMMIT 202608 {now}')
+        self.assertEqual(self.ask(f'HNEXT 99000 {now}'), '-')               # two empty months in a row: no further
+        # failures: no answer in 15 s counts, four and it stops
+        self.ask('HCLEAR')
+        t = 1000
+        for i in range(4):   # a month that failed is left for later: the ones before it are asked
+            self.assertEqual(self.ask(f'HNEXT {t} {now}'), f'ENERGY|2026|{10 - i:02d}')
+            self.ask(f'HSENT {t}')
+            self.assertEqual(self.ask(f'HNEXT {t + 14999} {now}'), '-')
+            t += 15000
+        self.assertEqual(self.ask(f'HNEXT {t} {now}'), '-')
+        # all 36 months known: nothing to ask
+        self.ask('HCLEAR')
+        ym = 202610
+        for i in range(35):
+            self.month(ym, 100 + i); self.ask(f'HCOMMIT {ym} {now}')
+            ym = ym - 1 if ym % 100 > 1 else ym - 100 + 11
+        self.assertEqual(self.ask(f'HNEXT 1 {now}'), '-')
+
+    def test_posted_once_a_day(self):
+        self.line(f'ELOG|S|{at(2026, 12, 10, 23, 50)}|100|5|-|-|-')
+        self.line(f'ELOG|S|{at(2026, 12, 11, 0, 10)}|120|5|-|-|-')       # the day's lot at 00:04
+        self.line(f'ELOG|S|{at(2026, 12, 11, 3, 0)}|120|5.5|-|-|-')      # gas moves during the day
+        self.assertEqual(self.ask(f'POSTED 0 {at(2026, 12, 11, 3, 5)}'), '1 0')   # so far, not settled
+        self.assertEqual(self.ask(f'POSTED 1 {at(2026, 12, 11, 3, 5)}'), '0 1')   # a later change: settled, not posted
+        self.line(f'ELOG|S|{at(2026, 12, 11, 6, 10)}|120|5.5|-|-|-')
+        self.assertEqual(self.ask(f'POSTED 0 {at(2026, 12, 11, 6, 15)}'), '1 0')   # one day alone does not settle it
+        self.line(f'ELOG|S|{at(2026, 12, 9, 23, 50)}|80|5|-|-|-')                  # yesterday: the same shape
+        self.line(f'ELOG|S|{at(2026, 12, 10, 0, 10)}|100|5|-|-|-')
+        self.assertEqual(self.ask(f'POSTED 0 {at(2026, 12, 11, 6, 15)}'), '1 1')
+        self.assertEqual(self.ask(f'POSTED 2 {at(2026, 12, 11, 6, 15)}'), '0 0')  # no values
+
+    def test_estimate(self):
+        now = at(2026, 12, 11, 12)   # 10.5 days of 31
+        self.assertEqual(self.ask(f'EST 0 {now}'), 'nan nan 1')
+        self.month(202612, 105.0, 1105.0)
+        self.assertEqual(self.ask(f'EST 0 {now}'), '105.0000 310.0000 1')   # no samples: the server's figure, same pace
+        self.assertEqual(self.ask(f'EST 0 {at(2026, 12, 2, 12)}'), '105.0000 nan 1')   # not two days yet
+        for d in range(4, 12):
+            self.line(f'EDAY|S|202612{d:02d}|{1000 + d * 10}|-|-|-|-')
+        self.line(f'ELOG|S|{now}|1115|-|-|-|-')
+        e = self.ask(f'EST 0 {now}').split()
+        self.assertEqual(e[0], '115.0000'); self.assertEqual(e[2], '0')      # start known: from the samples, 7-day average
+        self.assertAlmostEqual(float(e[1]), 115 + 10 * 20.5, places=3)
+
+    def test_daily(self):
+        now = at(2026, 12, 11, 12)   # a Friday
+        self.assertEqual(self.ask('WEEKDAY 20261211'), '4')
+        self.assertEqual(self.ask('WEEKDAY 20261213'), '6')
+        for d, v in [(5, 100), (6, 110), (7, 125), (8, 135), (9, 130), (10, 150), (11, 160)]:   # the 9th: the meter fell
+            self.line(f'EDAY|S|202612{d:02d}|{v}|-|-|-|-')
+        r = self.ask(f'DAILY 0 {now} 7 0 4.5')
+        head, days = r.split(' |')
+        d = dict(x.split(':') for x in days.split())
+        self.assertEqual(d['20261205'], '10.0000'); self.assertEqual(d['20261206'], '15.0000')
+        self.assertEqual(d['20261208'], 'nan')        # fell: not known
+        self.assertEqual(d['20261209'], '20.0000'); self.assertEqual(d['20261210'], '10.0000')
+        self.assertEqual(d['20261211'], '4.5000p')
+        h = dict(x.split('=') for x in head.split())
+        self.assertEqual(h['avg'], '13.0000')         # 10 15 10 . 20 10 (today not counted)
+        self.assertEqual(h['we'], '12.5000'); self.assertEqual(h['max'], '4'); self.assertEqual(h['sun'], '15.0000')
+        # posted once a day: each bar a day earlier, yesterday = what came in today, today none
+        r = self.ask(f'DAILY 0 {now} 7 1 4.5')
+        d = dict(x.split(':') for x in r.split(' |')[1].split())
+        self.assertEqual(d['20261205'], '15.0000'); self.assertEqual(d['20261209'], '10.0000')
+        self.assertEqual(d['20261210'], '4.5000'); self.assertEqual(d['20261211'], 'nanp')
+
+    def test_monthly_yearly_seasons(self):
+        now = at(2026, 12, 11, 12)
+        use = {}
+        ym = 202611
+        for i in range(30):   # 2026-11 back to 2024-06: 100 + month number, + 1000 per year after 2024
+            use[ym] = 100 + ym % 100 + (ym // 100 - 2024) * 1000
+            self.month(ym, use[ym]); self.ask(f'HCOMMIT {ym} {now}')
+            ym = ym - 1 if ym % 100 > 1 else ym - 100 + 11
+        head, months = self.ask(f'MONTHLY 0 {now} 50 13').split(' |')
+        m = months.split()
+        self.assertEqual(len(m), 13)
+        self.assertEqual(m[0], f'202512:{use[202512]:.4f}/{use[202412]:.4f}')
+        self.assertEqual(m[12], f'202612:50.0000p/{use[202512]:.4f}')
+        h = dict(x.split('=') for x in head.split())
+        self.assertAlmostEqual(float(h['sum']), sum(use[k] for k in use if 202512 <= k <= 202611), places=2)
+        self.assertEqual(h['max'], '11'); self.assertEqual(h['min'], '0')
+        self.assertAlmostEqual(float(h['vm']), use[202611] / use[202610] - 1, places=4)
+        self.assertAlmostEqual(float(h['vy']), use[202611] / use[202511] - 1, places=4)
+        head, years = self.ask(f'YEARLY 0 {now} 50 4').split(' |')
+        y = years.split()
+        self.assertEqual(len(y), 3)
+        self.assertEqual(y[0], f'2024:{sum(use[k] for k in use if k < 202501):.4f}:7p')
+        self.assertEqual(y[1], f'2025:{sum(use[k] for k in use if 202501 <= k <= 202512):.4f}:12')
+        self.assertEqual(y[2], f'2026:{sum(use[k] for k in use if k >= 202601) + 50:.4f}:12p')
+        h = dict(x.split('=') for x in head.split())
+        self.assertAlmostEqual(float(h['ytd']), sum(use[k] for k in use if k >= 202601), places=2)   # January..November
+        self.assertAlmostEqual(float(h['last']), sum(use[k] for k in use if 202501 <= k <= 202511), places=2)
+        q = self.ask(f'SEASONS 0 {now} 50 4').split()
+        self.assertEqual(q[3], f'2026-3:50.0000:1/{use[202512] + use[202601] + use[202602]:.4f}')   # winter: December's year
+        self.assertEqual(q[2], f'2026-2:{use[202609] + use[202610] + use[202611]:.4f}:3/{use[202509] + use[202510] + use[202511]:.4f}')
+        self.assertTrue(q[0].startswith('2026-0:'))
+        # January: the winter before
+        q = self.ask(f'SEASONS 0 {at(2027, 1, 5)} 7 4').split()
+        self.assertTrue(q[3].startswith('2026-3:'))
+        self.assertEqual(self.ask(f'YEARLY 0 {at(2027, 1, 5)} 7 4').split(' |')[0], 'ytd=nan last=nan')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -9,10 +9,21 @@
 bool soundBegin();          // after touchBegin() (shares Wire): probes the codec, starts the task; false = no codec
 void soundRing(bool on);    // the wanted state; cheap to call every loop. Off fades out in 20 ms (no click)
 
+// Ringtones (user request 2026-12-11, the same five as the tab app): each is made on the panel from a note table
+// (bell-like tones, one cycle in PSRAM, a few seconds of low-priority work on core 0 when one is chosen). The melody
+// in the assets plays only when one cannot be made. volume: 10..100 %, the output level is its square.
+constexpr int SOUND_TUNES = 5;
+extern const char* const SOUND_TUNE_NAMES[SOUND_TUNES];
+void soundSet(int tune, int volumePercent);   // takes effect at once (a ring in progress starts again with it)
+uint32_t soundCycleMs();                      // one cycle of the chosen ringtone
+bool soundReady();                            // the chosen ringtone is made (a ring starts at once)
+
 struct SoundStatus {
   bool codec;          // ES8311 answered at boot
   bool playing;        // codec, I2S and amplifier on
   uint32_t starts, loops;
   const char* error;   // "" or the last start failure
+  int tune, volume;    // as set
+  uint32_t madeMs;     // how long the last made ringtone took
 };
 SoundStatus soundStatus();

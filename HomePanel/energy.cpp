@@ -183,7 +183,8 @@ EnergyEvent energyLine(EnergyStore& s, const char* line) {
   for(EnergyMonth& x : s.month) if(x.ym == ym) m = &x;
   if(!m) {
     if(fail) { e.done = DONE_ENERGY; e.fail = true; e.busy = eq(f[3], n[3], "busy"); return e; }   // nothing kept for it
-    m = s.month[0].ym <= s.month[1].ym ? &s.month[0] : &s.month[1];   // the older slot goes
+    m = &s.month[0];
+    for(EnergyMonth& x : s.month) if(x.ym < m->ym) m = &x;   // the oldest slot goes
     memset(m, 0, sizeof(*m));
     m->ym = ym;
     for(int i = 0; i < ENERGY_KINDS; ++i) { m->use[i] = m->meter[i] = NAN; }
@@ -357,4 +358,249 @@ void energyAnswer(EnergyRequests& r, const EnergyEvent& e, uint32_t ms) {
   r.waiting = false;
   if(e.fail && e.busy && !r.retried) { r.retried = true; r.retryMs = (ms + 10000) | 1; return; }
   ++r.step; r.retried = false; r.retryMs = 0;
+}
+
+// ---------- the report ----------
+namespace {
+double mean(double sum, int n) { return n ? sum / n : NAN; }
+double dayStart(const EnergyStore& s, uint32_t ymd, int k) {
+  for(int i = s.dayN - 1; i >= 0 && s.day[i].ymd >= ymd; --i) if(s.day[i].ymd == ymd) return s.day[i].v[k];
+  return NAN;
+}
+uint32_t nextDay(uint32_t ymd) { return energyYmd(energyEpochOf(ymd) + 86400 + 3600); }
+const EnergyHistMonth* histFind(const EnergyHist& h, uint32_t ym) {
+  for(int i = 0; i < h.n; ++i) if(h.m[i].ym == ym) return &h.m[i];
+  return nullptr;
+}
+double ratio(double a, double b) { return (isnan(a) || isnan(b) || b <= 0) ? NAN : a / b - 1; }
+// Month ym as the report counts it: the month under way = soFar, a later one = unknown.
+double monthFor(const EnergyHist& h, const EnergyStore& s, int k, uint32_t ym, uint32_t cur, double soFar) {
+  return ym == cur ? soFar : ym > cur ? NAN : energyHistUse(h, s, k, ym);
+}
+}  // namespace
+
+uint32_t energyAddMonths(uint32_t ym, int n) {
+  const int t = int(ym / 100) * 12 + int(ym % 100) - 1 + n;
+  return uint32_t(t / 12) * 100 + uint32_t(t % 12) + 1;
+}
+void energyHistClear(EnergyHist& h) { memset(&h, 0, sizeof(h)); h.magic = ENERGY_HIST_MAGIC; }
+bool energyHistValid(const EnergyHist& h) {
+  if(h.magic != ENERGY_HIST_MAGIC || h.n < 0 || h.n > ENERGY_HIST_MAX) return false;
+  for(int i = 0; i < h.n; ++i) {
+    if(!validYmd(h.m[i].ym * 100 + 1) || (h.m[i].state != HIST_DATA && h.m[i].state != HIST_EMPTY)) return false;
+    if(i && h.m[i].ym <= h.m[i - 1].ym) return false;
+  }
+  return true;
+}
+bool energyHistCommit(EnergyHist& h, const EnergyStore& s, uint32_t ym, uint32_t now) {
+  const uint32_t cur = thisYm(now);
+  if(ym >= cur || ym < energyAddMonths(cur, -37)) return false;
+  const EnergyMonth* m = nullptr;
+  for(const EnergyMonth& x : s.month) if(x.ym == ym && x.state == MONTH_DONE) m = &x;
+  if(!m) return false;
+  EnergyHistMonth e = {}; e.ym = ym;
+  bool any = false, meter = false;
+  for(int k = 0; k < ENERGY_KINDS; ++k) {
+    e.use[k] = float(m->use[k]);
+    any = any || !isnan(m->use[k]);
+    meter = meter || (!isnan(m->meter[k]) && m->meter[k] != 0);
+  }
+  e.state = any && meter ? HIST_DATA : HIST_EMPTY;   // nothing listed, or every meter 0: the server has no such month
+  if(e.state == HIST_EMPTY) for(float& u : e.use) u = NAN;
+  bool changed = false;
+  // months out of reach go (the oldest first)
+  const uint32_t oldest = energyAddMonths(cur, -37);
+  int drop = 0;
+  while(drop < h.n && h.m[drop].ym < oldest) ++drop;
+  if(drop) { memmove(&h.m[0], &h.m[drop], sizeof(EnergyHistMonth) * size_t(h.n - drop)); h.n -= drop; changed = true; }
+  int i = 0;
+  while(i < h.n && h.m[i].ym < ym) ++i;
+  if(i < h.n && h.m[i].ym == ym) {
+    bool same = h.m[i].state == e.state;
+    for(int k = 0; k < ENERGY_KINDS; ++k) same = same && sameValue(h.m[i].use[k], e.use[k]);
+    if(same) return changed;
+    h.m[i] = e; return true;
+  }
+  if(h.n == ENERGY_HIST_MAX) {
+    if(i == 0) return changed;
+    memmove(&h.m[0], &h.m[1], sizeof(EnergyHistMonth) * size_t(h.n - 1)); --h.n; --i;
+  }
+  memmove(&h.m[i + 1], &h.m[i], sizeof(EnergyHistMonth) * size_t(h.n - i));
+  h.m[i] = e; ++h.n;
+  return true;
+}
+double energyHistUse(const EnergyHist& h, const EnergyStore& s, int k, uint32_t ym) {
+  double u = NAN;
+  const EnergyHistMonth* e = histFind(h, ym);
+  if(e) { if(e->state == HIST_DATA) u = e->use[k]; }
+  else if(const EnergyMonth* m = findMonth(s, ym)) u = m->use[k];
+  return (isnan(u) || u < 0) ? NAN : u;
+}
+bool energyHistNext(EnergyHistReq& r, const EnergyHist& h, uint32_t ms, uint32_t now, char* out, size_t cap) {
+  if(r.waiting) {
+    if(ms - r.sentMs < 15000) return false;
+    r.waiting = false; ++r.fails; r.failedYm = r.ym;   // no answer: the months before it first
+  }
+  if(r.fails >= 4) return false;
+  if(r.sentAny && ms - r.sentMs < 11000) return false;
+  uint32_t ym = energyAddMonths(thisYm(now), -2);   // this month and the last are the main requests'
+  int emptyRun = 0;
+  for(int i = 2; i <= 36; ++i, ym = prevYm(ym)) {
+    const EnergyHistMonth* e = histFind(h, ym);
+    if(e && e->state == HIST_EMPTY) { if(++emptyRun >= 2) return false; continue; }
+    if(e) { emptyRun = 0; continue; }
+    if(r.failedYm && ym >= r.failedYm) { emptyRun = 0; continue; }   // failed this time round: not in the way of older months
+    r.ym = ym;
+    snprintf(out, cap, "ENERGY|%lu|%02lu", (unsigned long)(ym / 100), (unsigned long)(ym % 100));
+    return true;
+  }
+  return false;
+}
+void energyHistSent(EnergyHistReq& r, uint32_t ms) { r.waiting = true; r.sentAny = true; r.sentMs = ms; }
+void energyHistAnswer(EnergyHistReq& r, const EnergyEvent& e) {
+  if(!r.waiting || e.done != DONE_ENERGY || e.ym != r.ym) return;
+  r.waiting = false;
+  if(e.fail) { ++r.fails; r.failedYm = r.ym; }
+}
+
+namespace {
+// One day's samples: a change within the first hour after midnight, a change later, how long the samples run.
+struct DayShape { bool early, late; uint32_t span; };
+DayShape dayShape(const EnergyStore& s, int k, uint32_t midnight, uint32_t end) {
+  DayShape d = {false, false, 0};
+  double prev = NAN;
+  for(int i = 0; i < s.logN; ++i) {
+    const EnergySample& x = s.log[i];
+    if(isnan(x.v[k]) || x.at >= end) continue;
+    if(x.at >= midnight) {
+      if(!isnan(prev) && x.v[k] != prev) { if(x.at - midnight > 3600) d.late = true; else d.early = true; }
+      d.span = x.at - midnight;
+    }
+    prev = x.v[k];
+  }
+  return d;
+}
+}  // namespace
+void energyPosted(const EnergyStore& s, int k, uint32_t now, bool& posted, bool& settled) {
+  const uint32_t midnight = energyMidnight(now);
+  const DayShape today = dayShape(s, k, midnight, now + 600);
+  posted = today.early && !today.late;
+  if(today.late) { settled = true; return; }   // a change later in the day: not once a day
+  // Settled as posted only when yesterday looked the same (a meter used just after midnight and not again for six
+  // hours would pass on one day alone).
+  const DayShape before = dayShape(s, k, midnight - 86400, midnight);
+  settled = posted && today.span >= 6 * 3600 && before.early && !before.late && before.span >= 18 * 3600;
+}
+
+EnergyEstimate energyEstimate(const EnergyStore& s, int k, uint32_t now, const EnergyView& v) {
+  EnergyEstimate e = {NAN, NAN, false};
+  const uint32_t ym = thisYm(now);
+  if(!v.fromFirst && !isnan(v.monthUse) && v.monthUse >= 0) e.soFar = v.monthUse;
+  else if(const EnergyMonth* cur = findMonth(s, ym)) { if(!isnan(cur->use[k]) && cur->use[k] >= 0) e.soFar = cur->use[k]; }
+  if(!isnan(v.forecast)) { e.estimate = v.forecast; return e; }
+  e.simple = true;
+  const double elapsed = double(now - energyEpochOf(ym * 100 + 1)) / 86400.0;
+  if(!isnan(e.soFar) && e.soFar > 0 && elapsed >= 2.0) e.estimate = e.soFar * energyDaysIn(ym) / elapsed;
+  return e;
+}
+
+int energyWeekday(uint32_t ymd) {
+  const int64_t d = daysFromCivil(int(ymd / 10000), ymd / 100 % 100, ymd % 100);   // 1970-01-01: a Thursday
+  return int(((d + 3) % 7 + 7) % 7);
+}
+void energyDaily(const EnergyStore& s, int k, uint32_t now, int n, bool posted, double todayUse, EnergyDaily& out) {
+  out = EnergyDaily{};
+  n = n < 1 ? 1 : n > ENERGY_DAYS_SHOWN ? ENERGY_DAYS_SHOWN : n;
+  out.n = n; out.maxI = out.minI = -1;
+  const uint32_t today = energyYmd(now);
+  uint32_t d = energyYmd(energyMidnight(now) - uint32_t(n - 1) * 86400 + 3600);
+  double sum = 0, wdSum = 0, weSum = 0, by[7] = {};
+  int cnt = 0, wdN = 0, weN = 0, byN[7] = {};
+  for(int i = 0; i < n; ++i) {
+    const uint32_t next = nextDay(d);
+    double use;
+    if(posted) use = d == today ? NAN : next == today ? todayUse : dayStart(s, nextDay(next), k) - dayStart(s, next, k);
+    else use = d == today ? todayUse : dayStart(s, next, k) - dayStart(s, d, k);
+    if(isnan(use) || use < 0) use = NAN;
+    out.d[i] = {d, use, d == today};
+    if(d != today && !isnan(use)) {
+      sum += use; ++cnt;
+      const int wd = energyWeekday(d);
+      by[wd] += use; ++byN[wd];
+      if(wd < 5) { wdSum += use; ++wdN; } else { weSum += use; ++weN; }
+      if(out.maxI < 0 || use > out.d[out.maxI].use) out.maxI = i;
+      if(out.minI < 0 || use < out.d[out.minI].use) out.minI = i;
+    }
+    d = next;
+  }
+  out.avg = mean(sum, cnt); out.weekdayAvg = mean(wdSum, wdN); out.weekendAvg = mean(weSum, weN);
+  for(int i = 0; i < 7; ++i) out.byWeekday[i] = mean(by[i], byN[i]);
+}
+
+void energyMonthly(const EnergyHist& h, const EnergyStore& s, int k, uint32_t now, double soFar, int n, EnergyMonthly& out) {
+  out = EnergyMonthly{};
+  n = n < 1 ? 1 : n > ENERGY_MONTHS_SHOWN ? ENERGY_MONTHS_SHOWN : n;
+  out.n = n; out.maxI = out.minI = -1;
+  const uint32_t cur = thisYm(now);
+  for(int i = 0; i < n; ++i) {
+    const uint32_t ym = energyAddMonths(cur, i - (n - 1));
+    out.m[i] = {ym, monthFor(h, s, k, ym, cur, soFar), ym == cur};
+    out.prevYear[i] = energyHistUse(h, s, k, energyAddMonths(ym, -12));
+  }
+  double sum = 0; int cnt = 0;
+  for(int i = n - 1; i >= 0 && cnt < 12; --i) {   // the last 12 full months that are known
+    if(out.m[i].partial || isnan(out.m[i].use)) continue;
+    sum += out.m[i].use; ++cnt;
+    if(out.maxI < 0 || out.m[i].use > out.m[out.maxI].use) out.maxI = i;
+    if(out.minI < 0 || out.m[i].use < out.m[out.minI].use) out.minI = i;
+  }
+  out.sum12 = cnt == 12 ? sum : NAN;
+  out.avg12 = mean(sum, cnt);
+  const double last = energyHistUse(h, s, k, energyAddMonths(cur, -1));
+  out.vsLastMonth = ratio(last, energyHistUse(h, s, k, energyAddMonths(cur, -2)));
+  out.vsLastYear = ratio(last, energyHistUse(h, s, k, energyAddMonths(cur, -13)));
+}
+
+int energyYearly(const EnergyHist& h, const EnergyStore& s, int k, uint32_t now, double soFar, int years, EnergyYearUse* out) {
+  const uint32_t cur = thisYm(now);
+  const int y = int(cur / 100);
+  int count = 0;
+  for(int yy = y - years + 1; yy <= y; ++yy) {
+    double sum = 0; int n = 0;
+    for(uint32_t mm = 1; mm <= 12; ++mm) {
+      const double u = monthFor(h, s, k, uint32_t(yy) * 100 + mm, cur, soFar);
+      if(!isnan(u)) { sum += u; ++n; }
+    }
+    if(n) out[count++] = {yy, sum, n, yy == y || n < 12};
+  }
+  return count;
+}
+void energyYearToLastMonth(const EnergyHist& h, const EnergyStore& s, int k, uint32_t now, double& thisYear, double& lastYear) {
+  const uint32_t cur = thisYm(now), m = cur % 100;
+  double* dst[2] = {&thisYear, &lastYear};
+  for(int j = 0; j < 2; ++j) {
+    double t = m == 1 ? NAN : 0;
+    for(uint32_t mm = 1; mm < m && !isnan(t); ++mm) t += energyHistUse(h, s, k, (cur / 100 - uint32_t(j)) * 100 + mm);
+    *dst[j] = t;
+  }
+}
+void energySeasons(const EnergyHist& h, const EnergyStore& s, int k, uint32_t now, double soFar, int n, EnergySeasonUse* out) {
+  const uint32_t cur = thisYm(now), m = cur % 100;
+  int y = int(cur / 100), season = m >= 3 && m <= 5 ? 0 : m >= 6 && m <= 8 ? 1 : m >= 9 && m <= 11 ? 2 : 3;
+  if(m <= 2) --y;   // January and February belong to the winter before
+  auto sumOf = [&](int year, int se, int& months) {
+    const uint32_t first = se == 3 ? uint32_t(year) * 100 + 12 : uint32_t(year) * 100 + uint32_t(3 + se * 3);
+    double sum = 0; months = 0;
+    for(int i = 0; i < 3; ++i) {
+      const double u = monthFor(h, s, k, energyAddMonths(first, i), cur, soFar);
+      if(!isnan(u)) { sum += u; ++months; }
+    }
+    return months ? sum : NAN;
+  };
+  for(int i = n - 1; i >= 0; --i) {
+    int months = 0, prevMonths = 0;
+    const double use = sumOf(y, season, months);
+    out[i] = {y, season, use, sumOf(y - 1, season, prevMonths), months};
+    if(season == 0) { season = 3; --y; } else --season;
+  }
 }

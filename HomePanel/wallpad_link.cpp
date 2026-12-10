@@ -534,7 +534,7 @@ void linkTask(void*) {
       publish(useWifi ? WALLPAD_NO_WIFI : WALLPAD_NO_CABLE, 0);
       // A single WiFi.begin() at boot can be lost (coprocessor link still starting,
       // AP busy). Retry periodically until associated.
-      if(useWifi && millis() - wifiStartedAt > WIFI_RETRY_MS) startWifi();
+      if(useWifi && !wifiTryAt && millis() - wifiStartedAt > WIFI_RETRY_MS) startWifi();   // a profile on trial has its own time
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
@@ -566,12 +566,23 @@ void linkTask(void*) {
       shared.viaLancap = false; queryHead = 0;
       portEXIT_CRITICAL(&lock);
     }
+    if(!targetHost || !*targetHost) {   // no EW11 configured: wait for LANcap's bus
+      publish(WALLPAD_NOT_CONFIGURED, uint32_t(ip));
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
     if(client.connected() && millis() - lastByte > SILENT_RECONNECT_MS) client.stop();  // EW11 gone
     if(!client.connected()) {
       publish(WALLPAD_CONNECTING, uint32_t(ip));
       client.stop();
       len = 0;
-      if(!client.connect(targetHost, targetPort, 3000)) { failPending(); vTaskDelay(pdMS_TO_TICKS(3000)); continue; }
+      // An EW11 that is gone must not hold this loop long (the switch to LANcap's bus, Wi-Fi service, stale values):
+      // a short connect, and the pause between tries is spent looping.
+      static uint32_t connectTriedAt = 0;
+      if(connectTriedAt && millis() - connectTriedAt < 3000) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+      connectTriedAt = millis() | 1;
+      if(!client.connect(targetHost, targetPort, 1500)) { failPending(); continue; }
+      connectTriedAt = 0;
       client.setNoDelay(true);
       sendSlot = false; justSent = false; queryHead = 0;   // nothing from before the reconnect counts
       lastByte = millis();
@@ -748,6 +759,7 @@ ReadResult readLine(NetworkClient& c, LineReader& r, uint32_t timeoutMs, bool pu
       continue;
     }
     if(!c.connected()) return READ_FAIL;
+    if(pump && (!linkUp() || lancapRedialFlag)) return READ_FAIL;   // not only at the next line (up to 30 s later)
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
@@ -794,6 +806,7 @@ void lancapTask(void*) {
     if(!c.connect(from, uint16_t(port), 3000)) continue;
     c.setNoDelay(true);
     uint8_t kenc[32], kmac[32];
+    lancapRedialFlag = false;   // asked of the session that just ended: this is the new one
     if(!handshake(c, eventReader, kenc, kmac)) { c.stop(); lancapCount(false); lastTry = millis(); continue; }
     // Empty the command queue before "connected" is published: nothing queued earlier may go out in this
     // session, and a lancapSend() accepted from now on is not wiped.
@@ -917,7 +930,7 @@ void videoKeystreamFn(void* ctx, uint32_t seq, uint32_t block, uint8_t out[32]) 
     esp_fill_random(out, 32);   // garbage, never a valid picture
 }
 // One decoded picture -> a free RGB565 buffer -> shown.
-void videoPublish() {
+void videoPublish(uint32_t gen) {
   const int w = videoDecoder.width(), h = videoDecoder.height();
   const int num = w <= 176 ? 2 : 1, den = w > 352 ? 2 : 1;
   int target = -1;
@@ -927,9 +940,11 @@ void videoPublish() {
   if(target < 0) return;
   videoDecoder.toRgb565(videoPixels[target], VIDEO_BOX_W, num, den);
   portENTER_CRITICAL(&videoLock);
-  videoShown = target; videoW = uint16_t(w * num / den); videoH = uint16_t(h * num / den);
-  if(++videoPictureSeq == 0) videoPictureSeq = 1;
-  video.w = uint16_t(w); video.h = uint16_t(h);
+  if(gen == videoGen && videoOn && !videoHidden) {   // not after a stop, a hide or a newer call's start
+    videoShown = target; videoW = uint16_t(w * num / den); videoH = uint16_t(h * num / den);
+    if(++videoPictureSeq == 0) videoPictureSeq = 1;
+    video.w = uint16_t(w); video.h = uint16_t(h);
+  }
   portEXIT_CRITICAL(&videoLock);
 }
 bool videoMemory() {
@@ -957,6 +972,11 @@ void videoTask(void*) {
     crumbVideo(1);
     if(!videoOn) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
     const uint32_t gen = videoGen;
+    // Kept only for the recording (the popup was closed) and the clip is over: nothing to reconnect for.
+    if(videoHidden && !clipRecording()) {
+      portENTER_CRITICAL(&videoLock); if(gen == videoGen) videoOn = false; portEXIT_CRITICAL(&videoLock);
+      continue;
+    }
     portENTER_CRITICAL(&lock);
     const uint32_t peer = lancap.connected ? lancap.peer : 0;
     portEXIT_CRITICAL(&lock);
@@ -1018,7 +1038,7 @@ void videoTask(void*) {
       crumbVideo(7);
       const H263Result r = videoDecoder.decode(rec + 6, n - 6);
       crumbVideo(8);
-      if(r == H263_OK || r == H263_DAMAGED) { if(!videoHidden) videoPublish(); clipPicture(videoDecoder); }
+      if(r == H263_OK || r == H263_DAMAGED) { if(!videoHidden) videoPublish(gen); clipPicture(videoDecoder); }
       crumbVideo(9);
       const uint32_t us = micros() - t0;
       portENTER_CRITICAL(&videoLock);
@@ -1165,10 +1185,10 @@ void wallpadBegin(const char* host, uint16_t port, const char* ssid, const char*
   wifiShared.wifi = useWifi; wifiShared.fromSettings = fromSettings;
   memcpy(wifiShared.ssid, wifiSsid, sizeof(wifiShared.ssid));
   shared.entrance.gasClosed = shared.entrance.away = shared.entrance.lightsAllOff = -1;  // unknown until announced
-  if(!host || !*host) { setState(WALLPAD_NOT_CONFIGURED, 0); return; }
+  if(!host || !*host) setState(WALLPAD_NOT_CONFIGURED, 0);   // no EW11: the bus can still come through LANcap
   if(useWifi) {
     // WiFi runs on the ESP32-C6 coprocessor (ESP-Hosted).
-    WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { wifiGotIpAt = millis() | 1; }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
+    WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { wifiGotIpAt = millis() | 1; ownDisconnect = false; }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
     WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
       const uint8_t reason = info.wifi_sta_disconnected.reason;
       if(reason == REASON_ASSOC_LEAVE && ownDisconnect) { ownDisconnect = false; return; }

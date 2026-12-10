@@ -3,6 +3,9 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <ESP_I2S.h>
+#include <algorithm>
+#include <math.h>
+#include <esp_heap_caps.h>
 
 // Register values follow Espressif's esp_codec_dev ES8311 driver (es8311.c: open, set_fs, start, suspend) for
 // slave mode, MCLK from the pin (256 x fs), 16-bit I2S, DAC only, 48 kHz from 12.288 MHz.
@@ -83,11 +86,119 @@ void codecStop() {   // mute, amplifier off, then es8311_suspend
 
 void waitOff() { while(want) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500)); }
 
+// ---------- made ringtones ----------
+// An instrument: partials (frequency ratio, level, decay relative to the note's), detune of its two voices, attack
+// in seconds, depth of a 5.2 Hz tremolo on the first partial, stiffness (partials run sharp). Tables as in the tab
+// app (android Chime.kt); no room effect here.
+struct Partial { float ratio, level, decay; };
+struct Inst { const Partial* p; int n; float detune, attack, tremolo, stiff; };
+struct Note { float at; uint8_t key; float decay, gain; };
+struct Tune { float cycle; const Inst* inst; const Note* notes; int n; };
+const Partial P_VIBES[] = {{1, 1, 1}, {4, 0.20f, 0.30f}, {10, 0.04f, 0.08f}};
+const Partial P_PIANO[] = {{1, 1, 1}, {2, 0.52f, 0.72f}, {3, 0.30f, 0.55f}, {4, 0.18f, 0.44f}, {5, 0.11f, 0.36f}, {6, 0.07f, 0.30f}, {7, 0.04f, 0.25f}};
+const Partial P_MARIMBA[] = {{1, 1, 1}, {3.9f, 0.26f, 0.18f}, {9.2f, 0.07f, 0.06f}};
+const Partial P_MUSICBOX[] = {{1, 1, 1}, {2.76f, 0.30f, 0.45f}, {5.40f, 0.13f, 0.22f}, {8.93f, 0.05f, 0.10f}};
+const Partial P_HARP[] = {{1, 1, 1}, {2, 0.42f, 0.60f}, {3, 0.20f, 0.42f}, {4, 0.10f, 0.30f}, {5, 0.05f, 0.22f}, {6, 0.03f, 0.18f}};
+const Inst VIBES = {P_VIBES, 3, 0.0012f, 0.006f, 0.16f, 0}, PIANO = {P_PIANO, 7, 0.0007f, 0.004f, 0, 0.00035f},
+           MARIMBA = {P_MARIMBA, 3, 0, 0.003f, 0, 0}, MUSICBOX = {P_MUSICBOX, 4, 0.0010f, 0.002f, 0, 0},
+           HARP = {P_HARP, 6, 0.0005f, 0.002f, 0, 0};
+// Each tune: a chord progression that leads back into its own start, broken chords under the melody, one cycle
+// exactly as long as its bars (generated from the tab app's tables, user request 2026-12-11).
+const Note N_BASIC[] = {{0.0f, 50, 1.4f, 0.13f}, {0.0f, 74, 1.1f, 0.3f}, {0.22f, 78, 1.1f, 0.3f}, {0.44f, 57, 1.4f, 0.13f}, {0.44f, 81, 1.1f, 0.3f}, {0.66f, 86, 1.1f, 0.3f}, {0.88f, 62, 1.4f, 0.13f}, {1.1f, 83, 1.1f, 0.3f}, {1.32f, 57, 1.4f, 0.13f}, {1.32f, 81, 1.1f, 0.3f}, {1.54f, 78, 1.1f, 0.3f}, {1.76f, 47, 1.4f, 0.13f}, {1.76f, 74, 1.1f, 0.3f}, {2.2f, 54, 1.4f, 0.13f}, {2.64f, 59, 1.4f, 0.13f}, {2.64f, 78, 1.1f, 0.3f}, {2.86f, 81, 1.1f, 0.3f}, {3.08f, 54, 1.4f, 0.13f}, {3.08f, 83, 1.1f, 0.3f}, {3.52f, 43, 1.4f, 0.13f}, {3.52f, 86, 1.1f, 0.3f}, {3.74f, 83, 1.1f, 0.3f}, {3.96f, 50, 1.4f, 0.13f}, {3.96f, 79, 1.1f, 0.3f}, {4.18f, 83, 1.1f, 0.3f}, {4.4f, 55, 1.4f, 0.13f}, {4.62f, 86, 1.1f, 0.3f}, {4.84f, 50, 1.4f, 0.13f}, {4.84f, 88, 1.1f, 0.3f}, {5.06f, 86, 1.1f, 0.3f}, {5.28f, 45, 1.4f, 0.13f}, {5.28f, 85, 1.1f, 0.3f}, {5.5f, 81, 1.1f, 0.3f}, {5.72f, 52, 1.4f, 0.13f}, {5.72f, 76, 1.1f, 0.3f}, {6.16f, 57, 1.4f, 0.13f}, {6.16f, 81, 1.1f, 0.3f}, {6.6f, 52, 1.4f, 0.13f}, {6.6f, 83, 1.1f, 0.3f}, {6.82f, 81, 1.1f, 0.3f}};
+const Note N_MARIMBA[] = {{0.0f, 48, 0.9f, 0.24f}, {0.0f, 72, 0.4f, 0.3f}, {0.225f, 76, 0.4f, 0.3f}, {0.45f, 55, 0.9f, 0.24f}, {0.45f, 79, 0.4f, 0.3f}, {0.6f, 60, 0.9f, 0.24f}, {0.6f, 84, 0.4f, 0.3f}, {0.825f, 79, 0.4f, 0.3f}, {0.9f, 55, 0.9f, 0.24f}, {1.05f, 76, 0.4f, 0.3f}, {1.2f, 45, 0.9f, 0.24f}, {1.2f, 69, 0.4f, 0.3f}, {1.425f, 72, 0.4f, 0.3f}, {1.65f, 52, 0.9f, 0.24f}, {1.65f, 76, 0.4f, 0.3f}, {1.8f, 57, 0.9f, 0.24f}, {1.8f, 81, 0.4f, 0.3f}, {2.025f, 76, 0.4f, 0.3f}, {2.1f, 52, 0.9f, 0.24f}, {2.25f, 72, 0.4f, 0.3f}, {2.4f, 41, 0.9f, 0.24f}, {2.4f, 65, 0.4f, 0.3f}, {2.625f, 69, 0.4f, 0.3f}, {2.85f, 48, 0.9f, 0.24f}, {2.85f, 72, 0.4f, 0.3f}, {3.0f, 53, 0.9f, 0.24f}, {3.0f, 77, 0.4f, 0.3f}, {3.225f, 81, 0.4f, 0.3f}, {3.3f, 48, 0.9f, 0.24f}, {3.45f, 84, 0.4f, 0.3f}, {3.6f, 43, 0.9f, 0.24f}, {3.6f, 67, 0.4f, 0.3f}, {3.825f, 71, 0.4f, 0.3f}, {4.05f, 50, 0.9f, 0.24f}, {4.05f, 74, 0.4f, 0.3f}, {4.2f, 55, 0.9f, 0.24f}, {4.2f, 79, 0.4f, 0.3f}, {4.425f, 83, 0.4f, 0.3f}, {4.5f, 47, 0.9f, 0.24f}, {4.65f, 74, 0.4f, 0.3f}};
+const Note N_WALK[] = {{0.0f, 43, 0.8f, 0.13f}, {0.0f, 74, 0.8f, 0.32f}, {0.125f, 50, 0.8f, 0.13f}, {0.25f, 55, 0.8f, 0.13f}, {0.25f, 79, 0.8f, 0.32f}, {0.375f, 59, 0.8f, 0.13f}, {0.375f, 81, 0.8f, 0.32f}, {0.5f, 62, 0.8f, 0.13f}, {0.5f, 83, 0.8f, 0.32f}, {0.625f, 59, 0.8f, 0.13f}, {0.75f, 55, 0.8f, 0.13f}, {0.75f, 86, 0.8f, 0.32f}, {0.875f, 50, 0.8f, 0.13f}, {1.0f, 40, 0.8f, 0.13f}, {1.0f, 83, 0.8f, 0.32f}, {1.125f, 47, 0.8f, 0.13f}, {1.125f, 81, 0.8f, 0.32f}, {1.25f, 52, 0.8f, 0.13f}, {1.25f, 79, 0.8f, 0.32f}, {1.375f, 55, 0.8f, 0.13f}, {1.5f, 59, 0.8f, 0.13f}, {1.5f, 76, 0.8f, 0.32f}, {1.625f, 55, 0.8f, 0.13f}, {1.75f, 52, 0.8f, 0.13f}, {1.75f, 79, 0.8f, 0.32f}, {1.875f, 47, 0.8f, 0.13f}, {2.0f, 36, 0.8f, 0.13f}, {2.0f, 81, 0.8f, 0.32f}, {2.125f, 43, 0.8f, 0.13f}, {2.25f, 48, 0.8f, 0.13f}, {2.25f, 83, 0.8f, 0.32f}, {2.375f, 52, 0.8f, 0.13f}, {2.375f, 84, 0.8f, 0.32f}, {2.5f, 55, 0.8f, 0.13f}, {2.5f, 86, 0.8f, 0.32f}, {2.625f, 52, 0.8f, 0.13f}, {2.75f, 48, 0.8f, 0.13f}, {2.75f, 88, 0.8f, 0.32f}, {2.875f, 43, 0.8f, 0.13f}, {3.0f, 38, 0.8f, 0.13f}, {3.0f, 86, 0.8f, 0.32f}, {3.125f, 45, 0.8f, 0.13f}, {3.25f, 50, 0.8f, 0.13f}, {3.25f, 83, 0.8f, 0.32f}, {3.375f, 54, 0.8f, 0.13f}, {3.375f, 81, 0.8f, 0.32f}, {3.5f, 57, 0.8f, 0.13f}, {3.5f, 78, 0.8f, 0.32f}, {3.625f, 54, 0.8f, 0.13f}, {3.75f, 50, 0.8f, 0.13f}, {3.75f, 76, 0.8f, 0.32f}, {3.875f, 45, 0.8f, 0.13f}};
+const Note N_MUSICBOX[] = {{0.0f, 53, 1.0f, 0.14f}, {0.0f, 81, 0.9f, 0.3f}, {0.26f, 60, 1.0f, 0.14f}, {0.52f, 65, 1.0f, 0.14f}, {0.52f, 84, 0.9f, 0.3f}, {0.78f, 50, 1.0f, 0.14f}, {0.78f, 89, 0.9f, 0.3f}, {1.04f, 57, 1.0f, 0.14f}, {1.04f, 88, 0.9f, 0.3f}, {1.3f, 62, 1.0f, 0.14f}, {1.3f, 86, 0.9f, 0.3f}, {1.56f, 46, 1.0f, 0.14f}, {1.56f, 86, 0.9f, 0.3f}, {1.82f, 53, 1.0f, 0.14f}, {2.08f, 58, 1.0f, 0.14f}, {2.08f, 82, 0.9f, 0.3f}, {2.34f, 48, 1.0f, 0.14f}, {2.34f, 84, 0.9f, 0.3f}, {2.6f, 55, 1.0f, 0.14f}, {2.6f, 82, 0.9f, 0.3f}, {2.86f, 60, 1.0f, 0.14f}, {2.86f, 79, 0.9f, 0.3f}, {3.12f, 53, 1.0f, 0.14f}, {3.12f, 81, 0.9f, 0.3f}, {3.38f, 60, 1.0f, 0.14f}, {3.64f, 65, 1.0f, 0.14f}, {3.64f, 84, 0.9f, 0.3f}, {3.9f, 50, 1.0f, 0.14f}, {3.9f, 89, 0.9f, 0.3f}, {4.16f, 57, 1.0f, 0.14f}, {4.16f, 88, 0.9f, 0.3f}, {4.42f, 62, 1.0f, 0.14f}, {4.42f, 86, 0.9f, 0.3f}, {4.68f, 46, 1.0f, 0.14f}, {4.68f, 86, 0.9f, 0.3f}, {4.94f, 53, 1.0f, 0.14f}, {4.94f, 89, 0.9f, 0.3f}, {5.2f, 58, 1.0f, 0.14f}, {5.2f, 91, 0.9f, 0.3f}, {5.46f, 48, 1.0f, 0.14f}, {5.46f, 88, 0.9f, 0.3f}, {5.72f, 55, 1.0f, 0.14f}, {5.72f, 86, 0.9f, 0.3f}, {5.98f, 58, 1.0f, 0.14f}, {5.98f, 82, 0.9f, 0.3f}};
+const Note N_HARP[] = {{0.0f, 50, 1.1f, 0.2f}, {0.2f, 57, 1.1f, 0.2f}, {0.4f, 62, 1.1f, 0.2f}, {0.6f, 66, 1.1f, 0.2f}, {0.8f, 69, 1.1f, 0.2f}, {1.0f, 78, 1.2f, 0.32f}, {1.2f, 81, 1.2f, 0.32f}, {1.4f, 86, 1.2f, 0.32f}, {1.6f, 47, 1.1f, 0.2f}, {1.8f, 54, 1.1f, 0.2f}, {2.0f, 59, 1.1f, 0.2f}, {2.2f, 62, 1.1f, 0.2f}, {2.4f, 66, 1.1f, 0.2f}, {2.6f, 78, 1.2f, 0.32f}, {2.8f, 83, 1.2f, 0.32f}, {3.0f, 81, 1.2f, 0.32f}, {3.2f, 43, 1.1f, 0.2f}, {3.4f, 50, 1.1f, 0.2f}, {3.6f, 55, 1.1f, 0.2f}, {3.8f, 59, 1.1f, 0.2f}, {4.0f, 62, 1.1f, 0.2f}, {4.2f, 79, 1.2f, 0.32f}, {4.4f, 83, 1.2f, 0.32f}, {4.6f, 88, 1.2f, 0.32f}, {4.8f, 45, 1.1f, 0.2f}, {5.0f, 52, 1.1f, 0.2f}, {5.2f, 57, 1.1f, 0.2f}, {5.4f, 61, 1.1f, 0.2f}, {5.6f, 64, 1.1f, 0.2f}, {5.8f, 85, 1.2f, 0.32f}, {6.0f, 83, 1.2f, 0.32f}, {6.2f, 81, 1.2f, 0.32f}};
+const Tune TUNES[SOUND_TUNES] = {{7.04f, &VIBES, N_BASIC, 40},
+                                 {4.8f, &MARIMBA, N_MARIMBA, 40},
+                                 {4.0f, &PIANO, N_WALK, 52},
+                                 {6.24f, &MUSICBOX, N_MUSICBOX, 45},
+                                 {6.4f, &HARP, N_HARP, 32}};
+
+volatile int tuneWanted = 0, volumeWanted = 100;
+int16_t* made = nullptr;          // the made ringtone in PSRAM (one at a time)
+uint32_t madeSamples = 0;
+volatile int madeTune = -1;       // which one `made` holds (-1: none)
+volatile uint32_t madeMs = 0;
+
+// One cycle of TUNES[tune] into `made`; notes still sounding at its end run on into its start (no gap in the loop). Runs in the sound task at a low priority (the links come first).
+bool makeTune(int tune) {
+  if(madeTune == tune && made) return true;
+  const Tune& tn = TUNES[tune];
+  const uint32_t n = uint32_t(RATE * tn.cycle);
+  float* dry = static_cast<float*>(heap_caps_calloc(n, sizeof(float), MALLOC_CAP_SPIRAM));
+  if(!dry) return false;
+  const uint32_t t0 = millis();
+  const UBaseType_t prio = uxTaskPriorityGet(nullptr);
+  vTaskPrioritySet(nullptr, 1);
+  const Inst& in = *tn.inst;
+  const int voices = in.detune > 0 ? 2 : 1;
+  for(int ni = 0; ni < tn.n; ++ni) {
+    const Note& nt = tn.notes[ni];
+    const uint32_t s0 = uint32_t(nt.at * RATE);
+    if(s0 >= n) continue;
+    const float f0 = 440.0f * powf(2.0f, (nt.key - 69) / 12.0f), gain = nt.gain / voices;
+    for(int pi = 0; pi < in.n; ++pi) {
+      const float tau = nt.decay * in.p[pi].decay;
+      const uint32_t len = std::min(2 * n, uint32_t(tau * 5.5f * RATE));   // to -48 dB
+      const float stretch = in.stiff > 0 ? sqrtf(1 + in.stiff * (pi + 1) * (pi + 1)) : 1.0f;
+      const float decay = expf(-1.0f / (tau * RATE)), attackStep = 1.0f / (in.attack * RATE);
+      const bool trem = in.tremolo > 0 && pi == 0;
+      const float tw = 2 * float(M_PI) * 5.2f / RATE, tc = cosf(tw), ts = sinf(tw);
+      for(int v = 0; v < voices; ++v) {
+        const float f = f0 * in.p[pi].ratio * stretch * (voices == 1 ? 1.0f : v == 0 ? 1 - in.detune : 1 + in.detune);
+        if(f > RATE * 0.45f) continue;
+        const float w = 2 * float(M_PI) * f / RATE, c = cosf(w), s = sinf(w), a = gain * in.p[pi].level;
+        float x = 1, y = 0;       // (cos, sin) of the tone, turned by w each sample
+        float tx = 1, ty = 0;     // the tremolo's
+        float env = 1;
+        uint32_t at = s0;
+        for(uint32_t i = 0; i < len; ++i) {
+          float e = env;
+          const float att = float(i) * attackStep;
+          if(att < 1) e *= att;
+          if(trem) {
+            e *= 1 - in.tremolo * 0.5f * (1 - tx);
+            const float nx = tx * tc - ty * ts; ty = tx * ts + ty * tc; tx = nx;
+          }
+          dry[at] += a * e * y;
+          if(++at == n) at = 0;
+          const float nx = x * c - y * s; y = x * s + y * c; x = nx;
+          env *= decay;
+        }
+        vTaskDelay(1);
+      }
+    }
+  }
+  float peak = 1e-6f;
+  for(uint32_t i = 0; i < n; ++i) peak = std::max(peak, fabsf(dry[i]));
+  heap_caps_free(made); made = nullptr; madeTune = -1;
+  made = static_cast<int16_t*>(heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM));
+  if(made) {
+    const float k = 0.5f * 32767 / peak;   // every tune as loud as the melody in the assets (-6 dBFS)
+    for(uint32_t i = 0; i < n; ++i) made[i] = int16_t(dry[i] * k);
+    madeSamples = n; madeTune = tune;
+  }
+  heap_caps_free(dry);
+  vTaskPrioritySet(nullptr, prio);
+  madeMs = millis() - t0;
+  return made != nullptr;
+}
+
+int failed = -1;   // a ringtone there was no memory for: not tried over and over
 void playTask(void*) {
   static int16_t buf[2 * FRAMES];   // stereo: the same sample on both slots (the codec's DAC takes the left one)
   for(;;) {
-    while(!want) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    if(!RING_PCM || RING_RATE != RATE) { error = "no ring sound in assets"; waitOff(); continue; }
+    while(!want) {   // idle: a newly chosen ringtone is made now, so the next ring starts at once
+      const int t = tuneWanted;
+      if(madeTune != t && failed != t) { if(!makeTune(t)) failed = t; continue; }
+      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    }
+    const int tune = tuneWanted;
+    const int16_t* pcm = RING_PCM; uint32_t samples = RING_SAMPLES;
+    // Not made yet (a ring within seconds of the start or of choosing it) or no memory: the melody in the assets, now.
+    if(madeTune == tune && made) { pcm = made; samples = madeSamples; }
+    else if(!RING_PCM || RING_RATE != RATE) { error = "no ring sound in assets"; waitOff(); continue; }
     i2s.setPins(PIN_BCLK, PIN_WS, PIN_DOUT, -1, PIN_MCLK);
     if(!i2s.begin(I2S_MODE_STD, RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
       error = "i2s start failed"; waitOff(); continue;
@@ -95,16 +206,22 @@ void playTask(void*) {
     if(!codecStart()) { error = "codec write failed"; codecStop(); i2s.end(); waitOff(); continue; }
     error = ""; playing = true; ++starts;
     uint32_t pos = 0;
-    int fade = -1;
+    int fade = -1, stalls = 0;
     while(fade != 0) {
-      if(!want && fade < 0) fade = FADE;
+      if((!want || tuneWanted != tune) && fade < 0) fade = FADE;   // another ringtone chosen: this one ends, the next starts
+      const int vol = volumeWanted;
+      const int32_t gain = vol * vol * 32768 / 10000;   // Q15
       for(int i = 0; i < FRAMES; ++i) {
-        int32_t v = RING_PCM[pos];
+        int32_t v = pcm[pos] * gain >> 15;
         if(fade >= 0) { v = v * fade / FADE; if(fade > 0) --fade; }
         buf[2*i] = buf[2*i + 1] = int16_t(v);
-        if(++pos >= RING_SAMPLES) { pos = 0; ++loops; }
+        if(++pos >= samples) { pos = 0; ++loops; }
       }
-      i2s.write(reinterpret_cast<const uint8_t*>(buf), sizeof(buf));
+      // A write that takes nothing (driver error) must not spin this task (priority 5) on core 0.
+      if(i2s.write(reinterpret_cast<const uint8_t*>(buf), sizeof(buf)) != sizeof(buf)) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        if(++stalls > 40) { error = "i2s write stalled"; break; }
+      } else stalls = 0;
     }
     memset(buf, 0, sizeof(buf));
     for(int k = 0; k < 8; ++k) i2s.write(reinterpret_cast<const uint8_t*>(buf), sizeof(buf));   // DMA plays out
@@ -121,7 +238,7 @@ bool soundBegin() {
   codecOk = rd(0xFD) == 0x83 && rd(0xFE) == 0x11;   // chip ID ES8311
   if(!codecOk) { error = "no codec"; return false; }
   codecStop();   // low power until the first ring
-  xTaskCreatePinnedToCore(playTask, "sound", 3072, nullptr, 5, &task, 0);
+  xTaskCreatePinnedToCore(playTask, "sound", 4096, nullptr, 5, &task, 0);
   return task != nullptr;
 }
 
@@ -131,4 +248,16 @@ void soundRing(bool on) {
   xTaskNotifyGive(task);
 }
 
-SoundStatus soundStatus() { return {codecOk, playing, starts, loops, error}; }
+const char* const SOUND_TUNE_NAMES[SOUND_TUNES] = {"기본 멜로디", "마림바", "산책", "오르골", "아침 햇살"};
+void soundSet(int tune, int volumePercent) {
+  tuneWanted = std::min(SOUND_TUNES - 1, std::max(0, tune));
+  volumeWanted = std::min(100, std::max(10, volumePercent));
+  if(task) xTaskNotifyGive(task);
+}
+bool soundReady() { return madeTune == tuneWanted; }
+uint32_t soundCycleMs() {
+  const int t = tuneWanted;
+  return uint32_t(TUNES[t].cycle * 1000);
+}
+
+SoundStatus soundStatus() { return {codecOk, playing, starts, loops, error, tuneWanted, volumeWanted, madeMs}; }

@@ -14,7 +14,9 @@
 
 namespace { uint16_t* target = nullptr; }
 
+namespace { int clipY0 = 0, clipY1 = SCREEN_H; }
 void gfxSetTarget(uint16_t* frame) { target = frame; }
+void gfxClip(int y0, int y1) { clipY0 = std::max(0, y0); clipY1 = std::min(int(SCREEN_H), y1); }
 
 // ---------- pixels ----------
 // RGB565 spread over 32 bits (green in the high half) so one multiply blends all three
@@ -27,12 +29,12 @@ uint16_t blend(uint16_t bg, uint16_t fg, unsigned a) {
   return pack(b + (((spread(fg) - b) * a5) >> 5));
 }
 void plot(int x,int y,uint16_t c,unsigned a) {
-  if(unsigned(x)>=unsigned(SCREEN_W) || unsigned(y)>=unsigned(SCREEN_H) || !a) return;
+  if(unsigned(x)>=unsigned(SCREEN_W) || y < clipY0 || y >= clipY1 || !a) return;
   uint16_t& d = target[y*SCREEN_W+x];
   d = a>=256 ? c : blend(d, c, a);
 }
 void span(int x,int y,int w,uint16_t c,unsigned a) {
-  if(unsigned(y)>=unsigned(SCREEN_H)) return;
+  if(y < clipY0 || y >= clipY1) return;
   const int x0 = std::max(0,x), x1 = std::min(SCREEN_W, x+w);
   if(x1 <= x0) return;   // fully off-screen (also keeps fill/loops in bounds)
   uint16_t* p = target + y*SCREEN_W;

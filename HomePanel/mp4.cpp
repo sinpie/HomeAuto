@@ -203,7 +203,9 @@ bool readBox(Mp4Io& io, uint32_t at, uint32_t end, Box& b) {
 }
 bool find(Mp4Io& io, uint32_t from, uint32_t end, const char* type, Box& out) {
   Box b;
-  for(uint32_t at = from; readBox(io, at, end, b); at += b.size) if(!memcmp(b.type, type, 4)) { out = b; return true; }
+  int boxes = 0;   // a damaged file made of tiny boxes must not keep the reader (and the card) busy
+  for(uint32_t at = from; boxes < 512 && readBox(io, at, end, b); at += b.size, ++boxes)
+    if(!memcmp(b.type, type, 4)) { out = b; return true; }
   return false;
 }
 // A table box's body (after version/flags) into memory, capped.
@@ -313,6 +315,7 @@ bool mp4Open(Mp4Reader& r, Mp4Io& io, void* (*alloc)(size_t), void (*release)(vo
       for(uint32_t j = 0; j < n && s < count; ++j) { r.timesMs[s++] = uint32_t(t * 1000 / timescale); t += d; }
     }
     while(ok && s < count) { r.timesMs[s] = s ? r.timesMs[s-1] + 66 : 0; ++s; }
+    ok = ok && t * 1000 / timescale <= 10u * 60 * 1000;   // our clips are 30 s: a damaged table must not "play" for hours
     r.durationMs = uint32_t(t * 1000 / timescale);
     for(uint32_t i = 0; ok && i < count; ++i) ok = r.offsets[i] <= io.size && r.sizes[i] <= io.size - r.offsets[i];
   }

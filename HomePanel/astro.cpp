@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "astro.h"
 #include <math.h>
 #include "freertos/FreeRTOS.h"
@@ -169,12 +170,12 @@ SkyPoint topocentric(const SkyPoint& p, double jd, float lat, float lon) {
 
 float altitudeDeg(const SkyPoint& p, double jd, float lat, float lon) {
   const double H = gmst(jd) + lon * D2R - p.ra, phi = lat * D2R;
-  return float(asin(sin(phi) * sin(p.dec) + cos(phi) * cos(p.dec) * cos(H)) / D2R);
+  return float(asin(std::max(-1.0, std::min(1.0, sin(phi) * sin(p.dec) + cos(phi) * cos(p.dec) * cos(H)))) / D2R);
 }
 
 void azAlt(const SkyPoint& p, double jd, float lat, float lon, float& az, float& alt) {
   const double H = gmst(jd) + lon * D2R - p.ra, phi = lat * D2R;
-  alt = float(asin(sin(phi) * sin(p.dec) + cos(phi) * cos(p.dec) * cos(H)) / D2R);
+  alt = float(asin(std::max(-1.0, std::min(1.0, sin(phi) * sin(p.dec) + cos(phi) * cos(p.dec) * cos(H)))) / D2R);
   az = float(norm360(atan2(sin(H), cos(H) * sin(phi) - tan(p.dec) * cos(phi)) / D2R + 180));   // Meeus: from south
 }
 namespace {

@@ -39,6 +39,13 @@ portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;   // status, arm, viewer handof
 SemaphoreHandle_t listLock = nullptr;              // entries (the task changes them, the UI copies pages)
 TaskHandle_t task = nullptr;
 bool mounted = false;
+volatile bool testRunning = false;   // CLIP TEST records: a call's pictures and voice stay out of the recorder meanwhile
+TaskHandle_t testHandle = nullptr;
+bool testOwns() { return testRunning && xTaskGetCurrentTaskHandle() != testHandle; }   // true for any task but the test's
+bool cardPins = false;          // the slot's pins and power channel were accepted
+uint8_t cardTrouble = 0;        // a write failed: the card is looked at on the next idle check
+uint32_t cardCheckAt = 0;
+uint8_t cardMounts = 0;         // mount tries after boot (capped: see cardCheck)
 ClipEntry* entries = nullptr; int entryCount = 0;
 ClipStatus st = {};
 volatile uint64_t armedId = 0;
@@ -85,6 +92,17 @@ bool recMemory() {
   return false;
 }
 
+// The recording buffers (about 4.5 MB of PSRAM) are held only from a clip's first picture until it is written:
+// calls are rare, the memory is the map's and the video's the rest of the time. Only while recState is not REC_ACTIVE
+// and before it goes back to REC_IDLE (then the video task may start the next clip and allocate again).
+void recRelease() {
+  psramFree(rec.store); psramFree(rec.samples); psramFree(rec.mix); psramFree(rec.photo); psramFree(rec.g723);
+  if(rec.yuv) esp_h264_free(rec.yuv);
+  if(rec.out) esp_h264_free(rec.out);
+  rec.store = nullptr; rec.samples = nullptr; rec.mix = nullptr; rec.photo = nullptr; rec.g723 = nullptr;
+  rec.yuv = rec.out = nullptr;
+}
+
 // Internal RAM at each step of a clip (CLIP prints it): the codecs' own allocations are not ours to size.
 uint32_t memAt[6] = {};   // 0 before encoder, 1 encoder open, 2 jpeg, 3 aac, 4 mp4 written, 5 lowest ever
 void memMark(int i) {
@@ -124,7 +142,7 @@ bool startRecording(const Pic& d, uint64_t id) {
   memMark(0);
   if(esp_h264_enc_hw_new(&cfg, &rec.enc) != ESP_H264_ERR_OK || esp_h264_enc_open(rec.enc) != ESP_H264_ERR_OK) {
     if(rec.enc) esp_h264_enc_del(rec.enc);
-    rec.enc = nullptr; setLast("encoder failed"); return false;
+    rec.enc = nullptr; setLast("encoder failed"); recRelease(); return false;
   }
   memMark(1);
   rec.id = id; rec.t0 = millis(); rec.w = uint16_t(w); rec.h = uint16_t(h);
@@ -208,7 +226,10 @@ uint64_t oldest(bool video, uint64_t keep) {
 void makeRoom(uint64_t keep, uint64_t need = 0) {
   for(int guard = 0; guard < ENTRIES_MAX * 2 && freeBytes() < CLIP_RESERVE + need; ++guard) {
     const uint64_t v = oldest(true, keep);
-    if(v) { if(!removeFile(v, true)) break; continue; }
+    if(v) {
+      if(removeFile(v, true)) continue;
+      cardTrouble = 1; break;   // cannot go: see cardCheck()
+    }
     uint64_t freed = 0;
     const uint64_t want = uint64_t(CLIP_FREE_BATCH) * avgClip;
     while(freed < want) {
@@ -218,7 +239,7 @@ void makeRoom(uint64_t keep, uint64_t need = 0) {
       xSemaphoreTake(listLock, portMAX_DELAY);
       const int i = findEntry(p); if(i >= 0) bytes = entries[i].photoBytes;
       xSemaphoreGive(listLock);
-      if(!removeFile(p, false)) break;
+      if(!removeFile(p, false)) { cardTrouble = 1; break; }
       freed += bytes;
     }
     if(!freed) break;   // nothing more to remove
@@ -337,15 +358,17 @@ void viewFail();
 bool playing();
 void writeClip() {
   portENTER_CRITICAL(&mux); st.writing = true; portEXIT_CRITICAL(&mux);
-  // Making room may delete the recording being played (its clusters would be reused under the player): stop it first.
-  if(playing()) { stopPlayback(); viewFail(); }
   const char* result = "ok";
   char path[48], tmp[48];
   if(!mounted) result = "no card";
   else if(!rec.count || !rec.spsLen || !rec.ppsLen) result = "nopicture";
   else {
     // room for the reserve plus this clip: pictures, voice (16 kbit/s), screenshot, MP4 index
-    makeRoom(0, uint64_t(rec.storeUsed) + rec.endMs * 2 + 64 * 1024 + uint64_t(rec.count) * 32);
+    const uint64_t need = uint64_t(rec.storeUsed) + rec.endMs * 2 + 64 * 1024 + uint64_t(rec.count) * 32;
+    // Making room may delete the recording being played (its clusters would be reused under the player): stop it
+    // first, but only then (a card with room leaves the viewer alone).
+    if(playing() && freeBytes() < CLIP_RESERVE + need) { stopPlayback(); viewFail(); }
+    makeRoom(0, need);
     // screenshot first: it is the part that stays
     pathOf(path, sizeof(path), rec.id, "jpg");
     uint32_t jb = 0;
@@ -368,7 +391,7 @@ void writeClip() {
     const uint32_t size = fio.written;
     if(fio.f) fio.f.close();
     ok = ok && SD_MMC.rename(tmp, path);
-    if(!ok) { SD_MMC.remove(tmp); result = "write failed"; }
+    if(!ok) { SD_MMC.remove(tmp); result = "write failed"; cardTrouble = 1; }
     else {
       entrySet(rec.id, true, size);
       avgClip = (avgClip * 3 + size) / 4;
@@ -385,6 +408,7 @@ void writeClip() {
   if(!strcmp(result, "ok") || !strcmp(result, "novoice")) ++st.written; else ++st.failed;
   snprintf(st.last, sizeof(st.last), "%s", result);
   portEXIT_CRITICAL(&mux);
+  recRelease();
   recState = REC_IDLE;
 }
 
@@ -636,20 +660,53 @@ void fillCard(uint32_t mb) {
   Serial.printf("CLIP|fill|%u|free_kb|%u\n", unsigned(done >> 10), unsigned(freeBytes() >> 10));
 }
 
+bool cardMount() {
+  // A card without a FAT is formatted (user 2026-12-09: the card may be formatted).
+  if(!cardPins || !SD_MMC.begin("/sdcard", false, true, SDMMC_FREQ_DEFAULT, 5)) return false;
+  mounted = true;
+  scanCard(); makeRoom(0);
+  portENTER_CRITICAL(&mux); st.card = true; ++st.serial; portEXIT_CRITICAL(&mux);
+  return true;
+}
+// The card was pulled (or died): the list goes, recording stops being tried; cardCheck() mounts it again.
+void cardLost() {
+  xSemaphoreTake(listLock, portMAX_DELAY); entryCount = 0; xSemaphoreGive(listLock);
+  SD_MMC.end();
+  mounted = false;
+  portENTER_CRITICAL(&mux);
+  st.card = false; st.clips = st.photos = 0; st.totalKb = st.freeKb = 0; ++st.serial;
+  snprintf(st.last, sizeof(st.last), "no card");
+  portEXIT_CRITICAL(&mux);
+}
+// Every 10 s while nothing is recorded, written or played: no card -> try to mount one (put in after boot);
+// after a failed write -> does it still answer? (A healthy card is never probed: nothing here can lose its list.)
+void cardCheck() {
+  // without a card: every 10 s for the first 5 minutes of trying, then every 10 minutes (each try may keep a little
+  // memory: the core does not give the card's power handle back after a failed mount)
+  if(millis() - cardCheckAt < (!mounted && cardMounts >= 30 ? 600000u : 10000u)) return;
+  cardCheckAt = millis();
+  if(!mounted) { if(cardMounts < 255) ++cardMounts; if(cardMount()) cardMounts = 0; return; }
+  if(!cardTrouble) return;
+  File dir = SD_MMC.open(DIR_CALLS);
+  const bool answers = dir && dir.isDirectory() && SD_MMC.totalBytes() > 0;
+  if(dir) dir.close();
+  if(answers) { cardTrouble = 0; updateSpace(); }
+  else if(++cardTrouble > 2) { cardTrouble = 0; cardLost(); }
+}
+
 void clipTask(void*) {
   // Slot 0 (IO MUX pins: CLK 43, CMD 44, D0..D3 39..42), card power from the chip's LDO channel 4 (maker's BSP).
-  // A card without a FAT is formatted (user 2026-12-09: the card may be formatted).
-  mounted = SD_MMC.setPins(43, 44, 39, 40, 41, 42);
+  cardPins = SD_MMC.setPins(43, 44, 39, 40, 41, 42);
 #ifdef SOC_SDMMC_IO_POWER_EXTERNAL
-  mounted = mounted && SD_MMC.setPowerChannel(4);
+  cardPins = cardPins && SD_MMC.setPowerChannel(4);
 #endif
-  mounted = mounted && SD_MMC.begin("/sdcard", false, true, SDMMC_FREQ_DEFAULT, 5);
-  if(mounted) { scanCard(); makeRoom(0); }
-  portENTER_CRITICAL(&mux); st.card = mounted; if(!mounted) snprintf(st.last, sizeof(st.last), "no card"); portEXIT_CRITICAL(&mux);
+  if(!cardMount()) { portENTER_CRITICAL(&mux); st.card = false; snprintf(st.last, sizeof(st.last), "no card"); portEXIT_CRITICAL(&mux); }
+  cardCheckAt = millis();
   uint32_t wait = 1000;
   for(;;) {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait));
     if(recState == REC_WRITING) writeClip();
+    else if(recState == REC_IDLE && !playing()) cardCheck();
     portENTER_CRITICAL(&mux);
     const ViewReq r = req; const uint64_t id = reqId; req = REQ_NONE;
     portEXIT_CRITICAL(&mux);
@@ -658,6 +715,12 @@ void clipTask(void*) {
       portENTER_CRITICAL(&mux); viewState = VIEW_NONE; viewShown = -1; const bool held = viewHeld >= 0; portEXIT_CRITICAL(&mux);
       if(!held) { psramFree(viewBuf[0]); psramFree(viewBuf[1]); viewBuf[0] = viewBuf[1] = nullptr; }
       psramFree(sampleBuf); sampleBuf = nullptr; sampleCap = 0;
+    }
+    else if(r == REQ_NONE && viewState == VIEW_NONE && viewBuf[0]) {
+      // closed while the UI still held a picture: the buffers (1.6 MB) go once it let go (nothing is shown now,
+      // so it cannot take one again)
+      portENTER_CRITICAL(&mux); const bool held = viewHeld >= 0; portEXIT_CRITICAL(&mux);
+      if(!held) { psramFree(viewBuf[0]); psramFree(viewBuf[1]); viewBuf[0] = viewBuf[1] = nullptr; }
     }
     else if((r == REQ_GET_MP4 || r == REQ_GET_JPG) && mounted) dumpFile(id, r == REQ_GET_MP4, reqOffset, reqBytes);
     else if(r == REQ_FILL && mounted) fillCard(uint32_t(id));
@@ -730,6 +793,7 @@ void recordPicture(const Pic& d) {
 }  // namespace
 
 void clipPicture(const H263Decoder& d) {
+  if(testOwns()) return;   // the test task owns the recorder (a call during a test is not recorded)
   Pic p = {d.width(), d.height(), nullptr, nullptr, nullptr, 0, 0, 0};
   p.Y = d.plane(0, p.ys); p.U = d.plane(1, p.us); p.V = d.plane(2, p.vs);
   recordPicture(p);
@@ -738,7 +802,6 @@ void clipPicture(const H263Decoder& d) {
 // ---- self-test (serial CLIP TEST): a moving 352x288 pattern at 7.5 pictures/s and G.723.1 6.3k frames (random
 // payload: noise) for `seconds`, through the same path as a call: encoder, MP4, SD card. Not while a call's video runs.
 namespace {
-volatile bool testRunning = false;
 void testTask(void* arg) {
   const int seconds = int(reinterpret_cast<intptr_t>(arg));
   constexpr int W = 352, H = 288;
@@ -747,6 +810,7 @@ void testTask(void* arg) {
   uint8_t* v = static_cast<uint8_t*>(psram(W * H / 4));
   if(y && u && v) {
     struct timeval tv; gettimeofday(&tv, nullptr);
+    testHandle = xTaskGetCurrentTaskHandle();
     clipArm(uint64_t(tv.tv_sec) * 1000 + uint64_t(tv.tv_usec / 1000));
     const uint32_t t0 = millis();
     uint32_t seed = 12345; int frame = 0, voice = 0;
@@ -790,7 +854,7 @@ bool clipSelfTest(int seconds) {
 }
 
 void clipVoice(const uint8_t* p, size_t n) {
-  if(recState != REC_ACTIVE) return;
+  if(recState != REC_ACTIVE || testOwns()) return;
   const uint32_t t = millis() - rec.t0;
   if(t >= CLIP_MS) return;
   const int32_t now = int32_t(t * (VOICE_RATE / 1000));
@@ -812,7 +876,7 @@ void clipVoice(const uint8_t* p, size_t n) {
   }
 }
 
-void clipSessionEnd() { finishRecording(); }   // an arm made for the next call (already) stays
+void clipSessionEnd() { if(!testOwns()) finishRecording(); }   // an arm made for the next call (already) stays
 
 bool clipRecording() { return recState == REC_ACTIVE && millis() - rec.t0 < CLIP_MS; }
 

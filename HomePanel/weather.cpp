@@ -239,7 +239,7 @@ bool fetch() {
          int8_t(lroundf(dmax[i])), int8_t(lroundf(dmin[i])), uint8_t(dp[i]),
          uint16_t(i < nr ? minutesOf(rise[i]) : 0), uint16_t(i < ns ? minutesOf(set[i]) : 0), uint8_t(duv[i] < 0 ? 255 : lroundf(duv[i]))};
   }
-  next.valid = nd > 0 && nh > 0;
+  next.valid = nd > 0 && nh > 0 && nr == nd && ns == nd;   // sunrise/sunset come last: a cut-off answer lacks them
   next.fetchedAt = millis();
   next.lat = lat; next.lon = lon;
   memcpy(next.place, place, sizeof(next.place));
@@ -248,14 +248,19 @@ bool fetch() {
   {
     snprintf(url, sizeof(url), "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f"
              "&daily=uv_index_max&timezone=auto&forecast_days=7", lat, lon);
-    String uvBody;
-    if(httpGet(url, uvBody)) {
-      const char* uvDaily = section(uvBody.c_str(), "daily");
-      float uv[WX_DAYS];
-      std::fill(uv, uv + WX_DAYS, -1.f);   // numbers() leaves a null entry untouched: it stays unknown (255)
-      const int nuv = uvDaily ? numbers(uvDaily, nullptr, "uv_index_max", uv, WX_DAYS) : 0;
-      for(int i = 0; i < nuv && i < nd; ++i) if(uv[i] >= 0) next.days[i].uv = uint8_t(lroundf(uv[i]));
+    static float uv[WX_DAYS]; static int nuv = 0;
+    static time_t uvDay = 0; static float uvLat = 0, uvLon = 0;
+    if(!nuv || uvDay != next.firstNoon || uvLat != lat || uvLon != lon) {
+      String uvBody;
+      nuv = 0;
+      if(httpGet(url, uvBody)) {
+        const char* uvDaily = section(uvBody.c_str(), "daily");
+        std::fill(uv, uv + WX_DAYS, -1.f);   // numbers() leaves a null entry untouched: it stays unknown (255)
+        nuv = uvDaily ? numbers(uvDaily, nullptr, "uv_index_max", uv, WX_DAYS) : 0;
+        uvDay = next.firstNoon; uvLat = lat; uvLon = lon;
+      }
     }
+    for(int i = 0; i < nuv && i < nd; ++i) if(uv[i] >= 0) next.days[i].uv = uint8_t(lroundf(uv[i]));
   }
   xSemaphoreTake(mutex, portMAX_DELAY);
   data = next;

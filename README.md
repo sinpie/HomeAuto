@@ -81,7 +81,7 @@ P4와 같은 EW11·LANcap에 접속하고 같은 승인 범위의 명령만 보�
 
 | 항목 | 설명 |
 |---|---|
-| `WALLPAD_EW11_HOST` / `WALLPAD_EW11_PORT` | EW11 주소와 TCP 포트(기본 8899). 비어 있으면 패널에 `EW11 주소 설정 필요` |
+| `WALLPAD_EW11_HOST` / `WALLPAD_EW11_PORT` | EW11 주소와 TCP 포트(기본 8899). 비워 두면 EW11 없이 동작(버스는 LANcap의 RS485로만, 그 전에는 `LANcap 버스 대기`) |
 | `WIFI_SSID` / `WIFI_PASSWORD` | 값이 있으면 WiFi로 연결. 비워 두면 보드의 LAN 포트(유선)를 씁니다 |
 
 - WiFi는 보드의 ESP32-C6 보조 칩(ESP-Hosted)으로 동작하며 **2.4GHz 네트워크만** 연결됩니다.

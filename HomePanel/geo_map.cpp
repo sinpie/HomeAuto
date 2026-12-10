@@ -308,6 +308,7 @@ void mapLatLon(double px, double py, int zoom, double& lat, double& lon) {
 }
 
 int mapDraw(uint16_t* frame, int x, int y, int w, int h, double cx, double cy, int zoom) {
+  if(!isfinite(cx) || !isfinite(cy)) return 0;   // a NaN centre would make the tile loops below run without end
   start();
   const int tiles = 1 << zoom;
   const double left = cx - w / 2.0, top = cy - h / 2.0;

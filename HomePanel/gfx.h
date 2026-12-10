@@ -16,6 +16,7 @@ constexpr uint16_t DANGER=rgb(0xF87171), HEAT=rgb(0xFB923C), ON_HEAT=rgb(0x3A150
 enum IconSize { S24, S32, S56, S80 };
 
 void gfxSetTarget(uint16_t* frame);  // frame buffer the functions below draw into
+void gfxClip(int y0, int y1);        // only rows y0 <= y < y1 are drawn (a scrolling panel); (0, SCREEN_H) = all
 
 uint16_t blend(uint16_t bg, uint16_t fg, unsigned a);
 void plot(int x,int y,uint16_t c,unsigned a);
