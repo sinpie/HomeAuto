@@ -67,6 +67,8 @@
 
 static int on, tx_on, baud = 9600, refresh = 5;
 static double gap_s = 0.1;
+#define LATE_S 0.08     /* a send starts at most this long after the pause was recognised */
+#define SILENT_S 1.0    /* no byte for this long: no polling at all */
 static char parity = 'E';
 static char dev[128];
 static int fd = -1;
@@ -116,8 +118,9 @@ static void trace_log(const char *how)
 		return;
 	heard_on = 0;
 	hex_enc(heard, (size_t)heard_n, h);
-	logmsg("rs485: %02x %02x try %d %s: sent after the scan of %02x, %d ms of quiet; first byte %d ms later; heard %s%s", cur.pkt[0], cur.pkt[1],
-	       tr_try, how, tr_slot, tr_quiet_ms, tr_first_ms, heard_n ? h : "nothing", heard_n == (int)sizeof heard ? ".." : "");
+	logmsg("rs485: %02x %02x try %d %s: %d ms after the pad's line, sent after the scan of %02x, %d ms of quiet; first byte %d ms later; heard %s%s",
+	       cur.pkt[0], cur.pkt[1], tr_try, how, (int)((tr_at - cur.at) * 1000), tr_slot, tr_quiet_ms, tr_first_ms, heard_n ? h : "nothing",
+	       heard_n == (int)sizeof heard ? ".." : "");
 }
 
 static unsigned char echo[12];
@@ -521,7 +524,11 @@ void rs485_tick(void)
 		cur_fail(attempts ? "noreply" : "busy");
 		return;
 	}
-	if (!(bus.len == 0 && now - last_byte >= gap_s))
+	/* early in the pause only: our packet and its reply take 55 ms, and the pause may end after 240 ms (seen: a command
+	 * that came 470 ms into the pause ran into the next round). Later than that it waits for the next pause; a bus that
+	 * has been silent for a second has no rounds to run into. */
+	double quiet = now - last_byte;
+	if (!(bus.len == 0 && quiet >= gap_s && (quiet <= gap_s + LATE_S || quiet >= SILENT_S)))
 		return;
 	ssize_t w = write(fd, cur.pkt, (size_t)cur.n);
 	if (w != cur.n) {
@@ -577,7 +584,7 @@ int rs485_wait_ms(void)
 		if (attempts && now - sent_at <= REPLY_S)
 			t = sent_at + REPLY_S;
 		else
-			t = last_byte + gap_s;
+			t = last_byte + (now - last_byte > gap_s + LATE_S ? SILENT_S : gap_s);
 		if (t < due)
 			due = t;
 	}

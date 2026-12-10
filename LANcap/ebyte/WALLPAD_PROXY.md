@@ -296,7 +296,9 @@ ASan/UBSan 릴레이와 `lancap-events`에 양쪽에서 엉터리 프레임(잘�
   같은 종류·같은 그룹은 1초에 한 번, 1분에 8번까지. 확인된 명령의 쌍은 구독한 모든 패드로.
   실측(2026-12-10, 실제 버스): 한 바퀴 약 0.83초, 바퀴 안의 월패드 패킷 간격 30~40 ms, 마지막 스캔(`C1 5A`) 뒤 쉬는 틈 240~440 ms, 장치 응답은 우리 패킷 35~39 ms 뒤.
   처음 쓴 규칙(응답 없는 `XX 5A` 스캔 뒤 30 ms)은 이 버스에서 틀렸음: 그때 월패드의 다음 스캔이 이미 나와 장치 응답이 그 뒤로 밀려 확인으로 못 알아봄(명령마다 3번째 시도에서야 확인).
-  시도마다 로그 한 줄(`rs485: ae 7d try 1 confirmed: sent after the scan of c1, 284 ms of quiet; first byte 37 ms later; heard ..`).
+  새 시점의 실제 결과(난방 14건): 13건이 첫 시도에 확인, 1건은 쉬는 틈이 470 ms 지난 뒤에 나가 다음 바퀴와 겹쳐 두 번째에 확인 → 틈을 알아본 뒤 80 ms 안에만 보내고
+  늦었으면 다음 틈을 기다림(버스가 1초 넘게 조용하면 폴링이 없는 것이니 바로 보냄). 이 마지막 다듬기 뒤의 실제 결과는 아직 못 봄. P4·안드로이드 패드 모두 실제 보드에서 `RS|R|ok` 확인(P4 1.5초 안, 시도 1).
+  시도마다 로그 한 줄(`rs485: ae 7d try 1 confirmed: 212 ms after the pad's line, sent after the scan of c1, 101 ms of quiet; first byte 37 ms later; heard ..`).
 - 자기 송신이 되돌아오는 모듈(에코)이면 그 바이트는 월패드 패킷으로 치지 않음.
 - 설정: `RSBUS=1`, `RSBUS_DEV=/dev/ttyS<n>`(추측하지 않음: 비우면 꺼짐), `RSBUS_BAUD=9600`, `RSBUS_PARITY=E`, `RSBUS_TX=1`(없으면 읽기만), `RSBUS_REFRESH=5`, `RSBUS_GAP_MS=100`.
   (설정 키에는 숫자를 못 씀 → `RS485_…`가 아니라 `RSBUS_…`.) `lancap-ctl status`에 `rs485:` 줄.
