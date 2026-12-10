@@ -95,7 +95,7 @@ static void caps_text(char *o, size_t n)
 	TOK(pages_on(), "notice");
 	TOK(pages_on() && elog_on(), "elog");
 	TOK(pages_on() && elog_on(), "eday");
-	TOK(rs485_on() && rs485_fd() >= 0, "rs");   /* the RS485 bus (RS|SUB, RS|C); two letters: with every token the line is 62 of 63 bytes */
+	TOK(rs485_on(), "rs");   /* the RS485 bus (RS|SUB, RS|C): whenever it is configured; RS|S tells whether the port is there */
 #undef TOK
 	snprintf(o, n, "CAPS|1|%s", t);
 }

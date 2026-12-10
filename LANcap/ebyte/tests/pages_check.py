@@ -82,6 +82,8 @@ def page_for(path):
         if (y, m) == (2026, 5):   # a month with missing values
             v = [("12.5", "kWh"), ("1000.5", "kWh"), ("", ""), ("", ""), ("", ""), ("", ""), ("3.6", "ton"), ("1027.9", "ton"),
                  ("", ""), ("24.58", "ton")]
+        elif y < 2025:           # before the records begin: the page without values
+            v = [("", "")] * 10
         elif (y, m) == (2026, 4):  # a value that is no number
             v = vals_full(e="1,5")
         else:
@@ -520,6 +522,58 @@ def check(d):
     ok(r == ["ELOG|END|0"], "the samples are not (RAM only): %s" % r[-1:])
     a.close()
     stop()
+
+    # ---------------------------------------------------------------- the store on flash and the history
+    print("== the store: months and days in a binary file, the history read once", flush=True)
+    import struct
+    def store():
+        try:
+            b = open(d + "/energy.bin", "rb").read()
+        except OSError:
+            return None
+        if len(b) < 32 or b[:4] != b"LCEN":
+            return None
+        nm, nday = struct.unpack("<II", b[8:16])
+        return b, nm, nday
+    st = store()
+    ok(st is not None and st[2] == 2 and len(st[0]) == 32 + 96 * st[1] + 48 * 2, "the two days of the EDAY test are in energy.bin (%s)" % (st and st[1:],))
+    ok(os.path.getsize(d + "/energy.bin.reserve") in (1048576 - 65536, 1048576) , "space set aside: %d bytes" % os.path.getsize(d + "/energy.bin.reserve"))
+    t0 = time.monotonic()
+    start("lancap-fill.conf", {"LANCAP_TEST_BACKFILL_SEC": "1"})
+    ns("pg_wp", "wallpad", "elev")
+    ok(until(lambda: "the months before this one are all kept" in evlog(), 60), "the months before this one are read, one at a time")
+    H = [x["line"] for x in srvlog(t0) if "energy.do?" in x["line"]]
+    months = [re.search(r"energyYear=(\d+)&energyMonth=(\d+)", l).groups() for l in H]
+    ok(months[:1] == [("2026", "11")] and ("2025", "01") in months and ("2024", "10") in months and ("2024", "09") not in months,
+       "from last month back, ending after three months without values (%d requests, last %s)" % (len(H), months[-1:]))
+    ok(len([m for m in months if m == ("2026", "04")]) == 3, "a month whose page does not parse: three tries, then kept as empty")
+    ok(until(lambda: (store() or (0, 0, 0))[1] >= 26, 15), "written to the file (%s months)" % ((store() or (0, 0, 0))[1],))
+    a = TPad("127.0.0.2")
+    time.sleep(0.6)
+    t1 = time.monotonic()
+    r, _ = ask(a, "ENERGY|2026|11", r"^ENERGY\|202611\|(END|FAIL)", 4)
+    ok("ENERGY|202611|END|5" in r and r[0].startswith("ENERGY|202611|E|111."), "a month that has ended is answered from the store (%s)" % r)
+    ok(not [x for x in srvlog(t1) if "energy.do" in x["line"]], "without a request to the server")
+    a.close()
+    stop()
+    t2 = time.monotonic()
+    start("lancap-fill.conf", {"LANCAP_TEST_BACKFILL_SEC": "1"})
+    ns("pg_wp", "wallpad", "elev")
+    a = TPad("127.0.0.2")
+    time.sleep(3.0)
+    r, _ = ask(a, "ENERGY|2025|03", r"^ENERGY\|202503\|(END|FAIL)", 4)
+    ok("ENERGY|202503|END|5" in r, "after a restart as well (%s)" % r[-1:])
+    ok(not [x for x in srvlog(t2) if "energy.do" in x["line"]], "and the history is not read again")
+    m = re.search(r"store: (\d+) months, (\d+) days on flash", ctl_status())
+    ok(m is not None and int(m.group(1)) >= 26 and m.group(2) == "2", "lancap-ctl status names the store (%s)" % (m and m.group(0)))
+    a.close()
+    stop()
+    b0 = open(d + "/energy.bin", "rb").read()
+    open(d + "/energy.bin", "wb").write(b0[:40] + bytes([b0[40] ^ 1]) + b0[41:])
+    start("lancap.conf")
+    ok(until(lambda: "is not a file of this program or is damaged" in evlog(), 3), "a damaged file is not believed")
+    stop()
+    open(d + "/energy.bin", "wb").write(b0)
 
     # ---------------------------------------------------------------- SERVER_PAGES=0: nothing on the wire
     print("== SERVER_PAGES=0: nothing on the wire", flush=True)

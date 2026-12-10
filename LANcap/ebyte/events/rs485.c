@@ -73,7 +73,7 @@ static char parity = 'E';
 static char dev[128];
 static int fd = -1;
 static double open_try = -1e9, last_byte = -1e9, last_pkt = -1e9, status_at = -1e9;
-static char state_sent[8];
+static char state_sent[12];   /* state and tx as the pads last heard them */
 static struct rsbus bus;
 static long n_sent, n_ok, n_fail, n_lines;
 
@@ -148,16 +148,34 @@ static void to_subs(const char *l)
 			n_lines++;
 }
 
+static int tx_now(void)
+{
+	static double at = -1e9;
+	static int ks;
+	double now = mono_f();
+	if (now - at >= 1) {   /* the kill switch is a file: looked at once a second here, not at every wake-up */
+		at = now;
+		ks = kill_switch();
+	}
+	return on && tx_on && !ks;
+}
+
+/* what a pad acts on: a change of either goes out at once (a pad sends no command while tx is 0) */
+static void state_sig(char *o, size_t n)
+{
+	snprintf(o, n, "%s%d", state_now(), tx_now());
+}
+
 static void status_line(char *l, size_t n)
 {
-	snprintf(l, n, "RS|S|%s|%ld|%ld|%d", state_now(), bus.packets % 1000000000L, bus.bad % 1000000000L, on && tx_on && !kill_switch());
+	snprintf(l, n, "RS|S|%s|%ld|%ld|%d", state_now(), bus.packets % 1000000000L, bus.bad % 1000000000L, tx_now());
 }
 
 static void status_push(void)
 {
 	char l[64];
 	status_line(l, sizeof l);
-	snprintf(state_sent, sizeof state_sent, "%s", state_now());
+	state_sig(state_sent, sizeof state_sent);
 	status_at = mono_f();
 	to_subs(l);
 }
@@ -284,7 +302,16 @@ static void on_packet(void *ctx, const unsigned char *p, int n)
 		trace_log("confirmed");
 		n_ok++;
 		cur_on = 0;
-		pair_seen(cur.pkt, cur.n, p, n, 0);   /* every pad sees what changed */
+		/* every subscribed pad sees what changed, once: not kept, so a pad that subscribes later is not told an old
+		 * command's answer after the newer polled state (seen by the tab app's review) */
+		struct pair cp;
+		char l[96];
+		memcpy(cp.q, cur.pkt, (size_t)cur.n);
+		cp.qn = (unsigned char)cur.n;
+		memcpy(cp.r, p, (size_t)n);
+		cp.rn = (unsigned char)n;
+		pair_line(l, sizeof l, &cp);
+		to_subs(l);
 		q_open = 0;
 		return;
 	}
@@ -487,8 +514,23 @@ void rs485_tick(void)
 		if (q_open && now - last_byte > 0.5)   /* the wallpad said something and then nothing at all */
 			q_close();
 	}
-	if (strcmp(state_sent, state_now()) || now - status_at >= 30)
+	char sig[12];
+	state_sig(sig, sizeof sig);
+	if (strcmp(state_sent, sig) || now - status_at >= 30)
 		status_push();
+	/* a pad whose link is gone has given the command up (it shows "failed", the user presses again): what was not on
+	 * the bus yet is not sent for it any more */
+	for (int i = 0; i < nqueue; i++)
+		if (!conn_by_id(queue[i].conn)) {
+			logmsg("rs485: command %02x %02x dropped unsent (its pad's link is gone)", queue[i].pkt[0], queue[i].pkt[1]);
+			n_fail++;
+			queue_drop(i--);
+		}
+	if (cur_on && !attempts && !conn_by_id(cur.conn)) {
+		logmsg("rs485: command %02x %02x dropped unsent (its pad's link is gone)", cur.pkt[0], cur.pkt[1]);
+		n_fail++;
+		cur_on = 0;
+	}
 	for (int i = 0; i < nqueue; i++)
 		if (now - queue[i].at > TOTAL_S) {   /* a pad gives up after 20 s: sent later, the user would have pressed again */
 			result(&queue[i], "fail|busy");

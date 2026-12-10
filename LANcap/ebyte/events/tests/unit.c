@@ -14,6 +14,7 @@
 #include "../pkt.h"
 #include "../video.h"
 #include "../rsbus.h"
+#include "../estore.h"
 #include "../../common/buf.h"
 #include "vectors.h"
 #include <stdarg.h>
@@ -747,6 +748,23 @@ static int rs_put(unsigned char *o, int n, ...)
 	return n + 1;
 }
 
+static void t_estore(void)
+{
+	static const char *v[] = { "0", "0.0", "183.4", "43210.5", "24.58", "1027.90", "-3.25", "-7", "0.007", "123456789012.25", "00012.50" };
+	char o[32];
+	for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
+		estore_dec(estore_enc(v[i]), o, sizeof o);
+		const char *want = !strcmp(v[i], "00012.50") ? "12.50" : v[i];
+		CHECK(!strcmp(o, want), "estore: %s comes back as %s", v[i], o);
+	}
+	static const char *none[] = { "", "-", "1,5", "abc", "1.2.3", "." };
+	for (size_t i = 0; i < sizeof none / sizeof *none; i++) {
+		estore_dec(estore_enc(none[i]), o, sizeof o);
+		CHECK(!o[0], "estore: \"%s\" is no value (%s)", none[i], o);
+	}
+	CHECK(estore_enc("0") / 16 == 0 && estore_enc("0.00") / 16 == 0 && estore_enc("0.1") / 16 != 0, "estore: zero is told from a value");
+}
+
 static void t_rsbus(void)
 {
 	struct rsbus b;
@@ -840,6 +858,7 @@ int main(int argc, char **argv)
 	t_tstream();
 	t_pages();
 	t_rsbus();
+	t_estore();
 	printf("%d checks, %d failed\n", checks, fails);
 	return fails ? 1 : 0;
 }

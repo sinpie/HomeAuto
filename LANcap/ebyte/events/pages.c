@@ -28,6 +28,7 @@
  *                           01:00 local time of each day, 62 days, kept in PAGES_FILE);  ELOG|FAIL|off, EDAY|FAIL|off */
 #include "pages.h"
 #include "door.h"
+#include "estore.h"
 #include "elev.h"
 #include "euckr.h"
 #include "ev.h"
@@ -112,6 +113,21 @@ static int nd;
 static long next_sample;
 static int dirty;
 static long saved_at = NEVER;
+/* the months before this one, read once each from the server and kept (estore.c): one request a minute at most, only
+ * when nothing else waits, until three months in a row hold nothing or ENERGY_BACKFILL_MONTHS (default 240) are done */
+static int bf_months, bf_done, bf_fails;
+static long bf_at, store_at = NEVER;
+
+
+static long bf_every(void)   /* seconds between two months of the history */
+{
+#ifdef LANCAP_TEST_HOOKS
+	const char *e = getenv("LANCAP_TEST_BACKFILL_SEC");   /* host/ASan builds only */
+	if (e && atoi(e) > 0)
+		return atoi(e);
+#endif
+	return 60;
+}
 
 static long sample_every(void)   /* seconds */
 {
@@ -173,6 +189,8 @@ void pages_flush(void)
 {
 	if (on && dirty)
 		save_now();
+	if (on)
+		estore_flush();
 }
 
 /* ---------------------------------------------------------------- the reply filter on the wallpad port */
@@ -250,6 +268,22 @@ void pages_init(void)
 		return;
 	}
 	read_lines(pages_file, load_line, NULL);
+	{
+		char ef[540];
+		s = cfg("ENERGY_FILE");
+		if (s && *s) {
+			snprintf(ef, sizeof ef, "%s", s);
+		} else {
+			snprintf(ef, sizeof ef, "%s", pages_file);
+			char *sl = strrchr(ef, '/');
+			snprintf(sl ? sl + 1 : ef, 16, "energy.bin");
+		}
+		estore_init(ef, cfg_int("ENERGY_RESERVE_MB", 10, 0));
+		for (int i = 0; i < nd; i++)   /* the days kept before there was a store */
+			estore_day_put(D[i].day, D[i].v);
+		bf_months = cfg_int("ENERGY_BACKFILL_MONTHS", 240, 0);
+		bf_at = mono_s() + (bf_every() < 45 ? bf_every() : 45);
+	}
 	filter_set();
 	next_sample = mono_s() + (sample_every() < 20 ? sample_every() : 20);
 #ifdef LANCAP_TEST_HOOKS
@@ -657,6 +691,7 @@ static void sample_add(const struct energy *e)
 		D[nd].day = day;
 		for (int k = 0; k < 5; k++)
 			snprintf(D[nd].v[k], sizeof D[nd].v[k], "%s", e->meter[k][0] ? e->meter[k] : "-");
+		estore_day_put(day, D[nd].v);
 		nd++;
 		dirty = 1;
 		logmsg("pages: daily meter values for %d kept", day);
@@ -752,7 +787,14 @@ static void job_fail(struct job *j, const char *why)
 	if (j->kind == J_ENERGY) {
 		int ym = j->y * 100 + j->m;
 		struct ecache *c = j->m ? ec_get(ym) : NULL;
-		if (j->nwho)
+		struct energy se;
+		if (!j->m && !j->nwho)
+			;
+		else if (!j->nwho)
+			bf_fails++;   /* a month of the history: tried again later, a few times */
+		else if (!c && j->m && estore_month_get(ym, &se, NULL))
+			energy_reply(j, ym, &se, NULL);   /* the server does not answer: what was kept */
+		else
 			energy_reply(j, ym, c ? &c->e : NULL, c ? NULL : why);
 	} else {
 		snprintf(l, sizeof l, "NOTICE|FAIL|%s", why);
@@ -784,7 +826,8 @@ static void step(void)   /* the next request of jobs[0] */
 			snprintf(p, sizeof p, BASE "energy.do?energyYear=%04d&energyMonth=%02d", j->y, j->m);
 		else
 			snprintf(p, sizeof p, BASE "energy.do");
-		last_energy_req = mono_f();
+		if (j->nwho || !j->m)   /* a month of the history (once a minute) does not make a pad wait its 10 s */
+			last_energy_req = mono_f();
 		req_send(p, j->m ? BASE "energy.do" : BASE);
 	} else if (j->kind == J_NLIST) {
 		if (j->step == 1)
@@ -810,6 +853,22 @@ static void result_energy(struct job *j, const unsigned char *b, size_t bn)
 	int bad = energy_parse(b, bn, &e) < 0 || (j->m && (e.year != j->y || e.month != j->m));
 	for (int k = 0; !bad && k < 5; k++)
 		bad = strlen(e.use[k]) > 12 || strlen(e.meter[k]) > 8;   /* 5 meter values of 8 fit an ELOG|S line of 63 */
+	if (bad && j->m && !j->nwho) {   /* a month of the history the server has no page for: after three tries it is kept
+					  * as a month without values, so the walk back can end */
+		static int bad_ym, bad_n;
+		int ym = j->y * 100 + j->m, today;
+		bad_n = bad_ym == ym ? bad_n + 1 : 1;
+		bad_ym = ym;
+		if (bad_n >= 3 && wall_synced()) {
+			struct energy none;
+			memset(&none, 0, sizeof none);
+			local_day(wall_epoch(), NULL, &today, NULL);
+			estore_month_put(ym, &none, today);
+			logmsg("pages: no energy page for %06d: kept as a month without values", ym);
+			job_done();
+			return;
+		}
+	}
 	if (bad) {
 		logmsg("pages: %s: not the energy page expected", h_path);
 		job_fail(j, "parse");
@@ -818,6 +877,13 @@ static void result_energy(struct job *j, const unsigned char *b, size_t bn)
 	}
 	int ym = e.year * 100 + e.month;
 	ec_put(ym, &e);
+	if (wall_synced()) {
+		int today;
+		local_day(wall_epoch(), NULL, &today, NULL);
+		estore_month_put(ym, &e, today);
+	}
+	if (j->m && !j->nwho)
+		bf_fails = 0;
 	if (!j->m)
 		sample_add(&e);
 	if (j->nwho)
@@ -958,6 +1024,50 @@ static int job_add(struct job *j)
 	return 1;
 }
 
+static int month_empty(const struct energy *e)
+{
+	for (int k = 0; k < 5; k++)
+		if (estore_enc(e->use[k]) / 16 || estore_enc(e->meter[k]) / 16)
+			return 0;
+	return 1;
+}
+
+static void backfill(void)
+{
+	int ym, empties = 0;
+	local_day(wall_epoch(), &ym, NULL, NULL);
+	bf_at = mono_s() + bf_every();
+	if (bf_fails >= 5) {   /* the server does not give them now: again in six hours */
+		bf_fails = 0;
+		bf_at = mono_s() + 6 * 3600;
+		return;
+	}
+	const char *code;
+	if (*blocked(&code))
+		return;
+	for (int i = 0; i < bf_months; i++) {
+		struct energy e;
+		int fin = 0;
+		ym = ym % 100 == 1 ? (ym / 100 - 1) * 100 + 12 : ym - 1;
+		if (estore_month_get(ym, &e, &fin) && fin) {
+			empties = month_empty(&e) ? empties + 1 : 0;
+			if (empties == 3)
+				break;   /* before the records begin */
+			continue;
+		}
+		struct job *j = calloc(1, sizeof *j);
+		if (!j)
+			abort();
+		j->kind = J_ENERGY;
+		j->y = ym / 100;
+		j->m = ym % 100;
+		job_add(j);
+		return;
+	}
+	bf_done = 1;
+	logmsg("pages: the months before this one are all kept (%d months in the store)", estore_months());
+}
+
 void pages_tick(void)
 {
 	if (!on)
@@ -1012,6 +1122,13 @@ void pages_tick(void)
 	}
 	if (dirty && !DOOR.on && !relay_busy() && mono_s() - saved_at >= 10)
 		save_now();
+	if (bf_months && !bf_done && !njobs && h_state == H_IDLE && mono_s() >= bf_at && wall_synced())
+		backfill();
+	/* the store is a whole-file write: not for every month of the history, but soon after a day's values */
+	if (estore_dirty() && !DOOR.on && !relay_busy() && !njobs && mono_s() - store_at >= (bf_done || !bf_months ? 10 : 10 * bf_every())) {
+		store_at = mono_s();
+		estore_flush();
+	}
 }
 
 /* ---------------------------------------------------------------- pad commands */
@@ -1072,6 +1189,12 @@ static void cmd_energy(struct conn *c, int y, int m)
 	tmp.nwho = 1;
 	if (ce && mono_f() - ce->at < 600) {   /* 10 min cache */
 		energy_reply(&tmp, ym, &ce->e, NULL);
+		return;
+	}
+	struct energy se;
+	int fin = 0;
+	if (estore_month_get(ym, &se, &fin) && fin) {   /* a month that has ended, read after its end: it does not change */
+		energy_reply(&tmp, ym, &se, NULL);
 		return;
 	}
 	struct job *j = find_job(J_ENERGY, y, m, 0, NULL);
@@ -1216,6 +1339,8 @@ void pages_status(char *o, size_t n)
 		return;
 	}
 	const char *code, *why = blocked(&code);
-	snprintf(o, n, "on, server %s; %d queued%s%s; %d energy samples, %d days kept", server()[0] ? server() : "unknown", njobs,
-		 *why ? "; held: " : "", why, ns, nd);
+	char es[160];
+	estore_status(es, sizeof es);
+	snprintf(o, n, "on, server %s; %d queued%s%s; %d energy samples, %d days kept; store: %s", server()[0] ? server() : "unknown", njobs,
+		 *why ? "; held: " : "", why, ns, nd, es);
 }

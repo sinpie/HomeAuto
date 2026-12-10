@@ -262,6 +262,7 @@ ASan/UBSan 릴레이와 `lancap-events`에 양쪽에서 엉터리 프레임(잘�
 | `ENERGY|<yyyy>|<mm>` | 항목마다 `ENERGY|<yyyymm>|<E|G|W|H|T>|<사용량>|<검침량>|<단위>`, 끝 `ENERGY|<yyyymm>|END|<n>`; 실패 `ENERGY|<yyyymm>|FAIL|<busy|server|timeout|parse|off>`. 단위 E `kWh`, G·W·H `m3`, T `m3?`(사용자 지시). 값은 서버 글자 그대로(`-?[0-9]+(\.[0-9]+)?`, 사용량 12자·검침량 8자까지), 빈 칸은 `-`, 둘 다 빈 항목은 뺌(그만큼 n 작음), 숫자 아니면 FAIL|parse, 페이지의 연·월이 다르면 FAIL|parse. 월별 10분 캐시, 서버에는 10 s에 한 번(아니면 캐시, 없으면 FAIL|busy). |
 | `NOTICE|LIST` | 공지마다 `NOTICE|L|<id>|<yyyy-mm-dd|->|<all|own>|<조각 수>` 바로 뒤 `NOTICE|T|<id>|<n>|<UTF-8 조각>`, 끝 `NOTICE|END|<개수>`. all.do 5쪽까지 + ones.do. 1분 안에 다시 물으면 같은 답(서버에 안 물음). 조각 번호 `<n>`은 0부터. 처음 보는 공지(`<all|own>:<id>:<날짜>`, `PAGES_FILE`에 200개)는 모든 패드에 `NOTICE|NEW|<id>|<yyyy-mm-dd|->`. 단, 맨 처음 읽은 목록은 알리지 않음(`PAGES_FILE`의 `LISTED=1` 뒤부터) |
 | `NOTICE|GET|<all|own>|<id>` | `NOTICE|B|<id>|<n>|<UTF-8 조각>` …, `NOTICE|BEND|<id>|<조각 수>`. id 0 → `…notice.do?method=ezon_v2.w_8070.notice.UserDetail`, 아니면 `…Detail&flag=<1 all|2 own>&noticeSeq=<id>`; 조각 번호는 0부터. 상세 페이지의 iframe `src`가 실제 서버에서 본 꼴 `/seoulapp/ezon_v2/8070/notice.do?method=<…>Content[&…]`일 때만 따라감(아니면 `NOTICE|FAIL|parse`) |
+| (보관) | 월별 값과 일별 검침값은 플래시의 이진 파일(`energy.bin`, `estore.c`)에 보관: 끝난 달은 서버 조회 없이 답하고 서버가 답하지 않을 때도 보관값으로 답함. 과거 달은 LANcap이 스스로 한 번씩 읽어 채움(분당 1건). 줄 형식은 그대로. |
 | `ELOG|<since epoch>` | `ELOG|S|<epoch>|<E>|<G>|<W>|<H>|<T>`(검침량, 없으면 `-`) …, `ELOG|END|<n>`. 한 번 물은 패드에는 새 표본마다 `ELOG|S` 하나씩 보냄. 표본: ENERGY_POLL_MIN(기본 10)분마다 이번 달 `energy.do`, 시계가 맞을 때만, RAM에 288개 |
 | `EDAY|<since yyyymmdd>` | `EDAY|S|<yyyymmdd>|<E>|<G>|<W>|<H>|<T>` …, `EDAY|END|<n>`: 현지 시각(ENERGY_TZ, 기본 Asia/Seoul) 00:00~01:00 사이 첫 표본을 날마다 하나, 62일, `PAGES_FILE`에 보관 |
 
@@ -296,6 +297,8 @@ ASan/UBSan 릴레이와 `lancap-events`에 양쪽에서 엉터리 프레임(잘�
   같은 종류·같은 그룹은 1초에 한 번, 1분에 8번까지. 확인된 명령의 쌍은 구독한 모든 패드로.
   실측(2026-12-10, 실제 버스): 한 바퀴 약 0.83초, 바퀴 안의 월패드 패킷 간격 30~40 ms, 마지막 스캔(`C1 5A`) 뒤 쉬는 틈 240~440 ms, 장치 응답은 우리 패킷 35~39 ms 뒤.
   처음 쓴 규칙(응답 없는 `XX 5A` 스캔 뒤 30 ms)은 이 버스에서 틀렸음: 그때 월패드의 다음 스캔이 이미 나와 장치 응답이 그 뒤로 밀려 확인으로 못 알아봄(명령마다 3번째 시도에서야 확인).
+  그 밖(2026-12-11): 링크가 끊긴 패드의 아직 안 보낸 명령은 버림. `tx`가 바뀌면 `RS|S`를 바로 보냄. 확인된 명령의 쌍은 구독자에게 한 번만 보내고 보관하지 않음(`RS|SUB` 덤프에 안 섞임).
+  CAPS의 `rs`는 `RSBUS=1`이면 포트가 닫혀 있어도 실림(상태는 `RS|S|down`; 패드는 한 번 구독한 뒤 같은 접속 안에서 상태를 따라 경로를 바꿈).
   새 시점의 실제 결과(난방 14건): 13건이 첫 시도에 확인, 1건은 쉬는 틈이 470 ms 지난 뒤에 나가 다음 바퀴와 겹쳐 두 번째에 확인 → 틈을 알아본 뒤 80 ms 안에만 보내고
   늦었으면 다음 틈을 기다림(버스가 1초 넘게 조용하면 폴링이 없는 것이니 바로 보냄). 이 마지막 다듬기 뒤의 실제 결과는 아직 못 봄. P4·안드로이드 패드 모두 실제 보드에서 `RS|R|ok` 확인(P4 1.5초 안, 시도 1).
   시도마다 로그 한 줄(`rs485: ae 7d try 1 confirmed: 212 ms after the pad's line, sent after the scan of c1, 101 ms of quiet; first byte 37 ms later; heard ..`).

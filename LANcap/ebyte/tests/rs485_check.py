@@ -198,7 +198,7 @@ def check(d):
     time.sleep(0.5)
     ok(not rs(a) and not rs(b), "nothing about the bus to a pad that did not ask")
     caps = a.wait(r"^CAPS\|", 0, 3) or ""
-    ok(caps.startswith("CAPS|1|") and "rs" not in caps[7:].split(","), "no port: CAPS without rs (%s)" % caps)
+    ok(caps.startswith("CAPS|1|") and "rs" in caps[7:].split(",") and len(caps) <= 63, "no port yet: CAPS names rs all the same (%s)" % caps)
     a.send("RS|SUB|1")
     ok(a.wait(r"^RS\|S\|down\|0\|0\|1$", 0, 3) is not None, "RS|S|down|0|0|1 (%s)" % rs(a))
     t0 = time.monotonic()
@@ -328,6 +328,27 @@ def check(d):
     T = bus.taken()[n0:]
     ok([x[1][:4].hex() for x in T] == ["c24f0500", "ae7f0315", "ae7f0316"], "in order, one at a time (%s)" % [x[1].hex() for x in T])
     ok(len(T) == 3 and T[2][0] - T[1][0] >= 1.0, "the same room at most once a second (%.2f s apart)" % (T[2][0] - T[1][0] if len(T) == 3 else -1))
+    # a confirmed command's pair went out once and is not part of what a later RS|SUB gets
+    time.sleep(0.3)
+    tz = time.monotonic()
+    c.send("RS|SUB|1")
+    time.sleep(1.0)
+    ok(not [l for l in rs(c, tz) if l.startswith("RS|P|ae7f") or l.startswith("RS|P|c24f")], "RS|SUB does not replay a command's answer (%s)" % [l for l in rs(c, tz) if l[5:9] in ("ae7f", "c24f")])
+    c.send("RS|SUB|0")
+    # a pad that goes away with a command still waiting: that command is not sent any more
+    g = TPad("127.0.0.6")
+    g.wait(r"^CAPS[|]", 0, 3)
+    time.sleep(1.2)
+    n0 = len(bus.taken())
+    a.send("RS|C|50|ae7f0417000000")   # room 4 to 23: goes out
+    time.sleep(0.05)
+    g.send("RS|C|51|ae7f0418000000")   # room 4 to 24 from the other pad: waits its second
+    time.sleep(0.2)
+    g.close()
+    time.sleep(2.5)
+    T = bus.taken()[n0:]
+    ok([x[1][:4].hex() for x in T] == ["ae7f0417"], "a waiting command of a pad that left is not sent (%s)" % [x[1].hex() for x in T])
+    ok("dropped unsent" in evlog(), "and the log says so")
     st = ctl_status()
     m = re.search(r"^rs485: (.*)$", st, re.M)
     ok(m is not None and "up on " in m.group(1) and "commands on:" in m.group(1) and "confirmed" in m.group(1), "lancap-ctl status: %s" % (m.group(1) if m else st[-200:]))

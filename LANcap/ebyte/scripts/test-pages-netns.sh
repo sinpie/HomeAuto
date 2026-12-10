@@ -62,6 +62,7 @@ CTL_SOCKET=$T/ctl.sock
 INTERCOM_FILE=$T/intercom.conf
 HIST_FILE=$T/history.conf
 PAGES_FILE=$T/pages.conf
+ENERGY_RESERVE_MB=1
 WIFI_RUN=$T
 VIDEO=0
 EOF
@@ -70,8 +71,9 @@ printf 'LISTED=1
 SEEN=all:0:2026-12-01
 ' > "$T/pages.conf"
 }
-{ common; printf 'SERVER_PAGES=1\nENERGY_POLL_MIN=0\n'; } > "$T/lancap.conf"
-{ common; printf 'SERVER_PAGES=1\nENERGY_POLL_MIN=1\n'; } > "$T/lancap-samples.conf"
+{ common; printf 'SERVER_PAGES=1\nENERGY_POLL_MIN=0\nENERGY_BACKFILL_MONTHS=0\n'; } > "$T/lancap.conf"
+{ common; printf 'SERVER_PAGES=1\nENERGY_POLL_MIN=0\nENERGY_BACKFILL_MONTHS=40\n'; } > "$T/lancap-fill.conf"
+{ common; printf 'SERVER_PAGES=1\nENERGY_POLL_MIN=1\nENERGY_BACKFILL_MONTHS=0\n'; } > "$T/lancap-samples.conf"
 { common; printf 'SERVER_PAGES=0\n'; } > "$T/lancap-off.conf"
 echo 'PANEL_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff' > "$T/panel.conf"
 export LANCAP_PANEL_CONF="$T/panel.conf" LANCAP_LOCAL_CONF="$T/none.conf" LANCAP_SIDES="$T/sides" LANCAP_CTL_SOCKET="$T/ctl.sock"
