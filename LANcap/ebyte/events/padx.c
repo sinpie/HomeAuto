@@ -5,6 +5,7 @@
 #include "ev.h"
 #include "padlink.h"
 #include "pages.h"
+#include "rs485.h"
 #include "rlink.h"
 #include "video.h"
 #include "wallpad.h"
@@ -94,6 +95,7 @@ static void caps_text(char *o, size_t n)
 	TOK(pages_on(), "notice");
 	TOK(pages_on() && elog_on(), "elog");
 	TOK(pages_on() && elog_on(), "eday");
+	TOK(rs485_on() && rs485_fd() >= 0, "rs");   /* the RS485 bus (RS|SUB, RS|C); two letters: with every token the line is 62 of 63 bytes */
 #undef TOK
 	snprintf(o, n, "CAPS|1|%s", t);
 }

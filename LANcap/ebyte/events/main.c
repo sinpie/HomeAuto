@@ -11,6 +11,7 @@
 #include "hist.h"
 #include "padx.h"
 #include "pages.h"
+#include "rs485.h"
 #include "persist.h"
 #include "pkt.h"
 #include "poll.h"
@@ -297,6 +298,7 @@ static void key_init(void)
 }
 
 /* ---- the loop ---- */
+enum { K_RS = 100 };
 enum { K_WAKE, K_LISTEN, K_VLISTEN, K_VCAP, K_WCAP, K_LK, K_LAN, K_WAN, K_VCONN, K_CTL, K_CTLC, K_PEND, K_CONN };
 struct slot {
 	int kind;
@@ -376,6 +378,7 @@ int main(int argc, char **argv)
 	persist_init();
 	hist_init();
 	pages_init();
+	rs485_init();
 	settings_init();
 	wifi_init();
 	relay_init();
@@ -448,6 +451,7 @@ int main(int argc, char **argv)
 			housekeeping();
 		}
 		relay_tick();
+		rs485_tick();
 		if (lk_fd() < 0 && RELAY_ON && *call_links())   /* the relay's events (EP) may come before any command */
 			lk_open();
 		if (dump_flag) {
@@ -459,7 +463,7 @@ int main(int argc, char **argv)
 				logmsg("%s", l);
 			buf_free(&o);
 		}
-		int want = 12 + NCONNS + NPENDS + NVCONNS + 4;
+		int want = 13 + NCONNS + NPENDS + NVCONNS + 4;
 		if (want > cap_n) {
 			cap_n = want * 2;
 			pf = realloc(pf, sizeof *pf * (size_t)cap_n);
@@ -487,6 +491,8 @@ int main(int argc, char **argv)
 			ADD(wcap_fd(), POLLIN, K_WCAP, NULL);
 		if (lk_fd() >= 0)
 			ADD(lk_fd(), POLLIN, K_LK, NULL);
+		if (rs485_fd() >= 0)
+			ADD(rs485_fd(), POLLIN, K_RS, NULL);
 		ADD(lan_cap.fd, POLLIN, K_LAN, NULL);
 		ADD(wan_cap.fd, POLLIN, K_WAN, NULL);
 		for (int i = 0; i < NVCONNS; i++)
@@ -503,6 +509,9 @@ int main(int argc, char **argv)
 #undef ADD
 		/* Short waits while the relay holds a call (takeover, resending). */
 		int wait = (hold[0].on || hold[1].on) ? 0 : relay_busy() ? 50 : 1000;
+		int rw = rs485_wait_ms();   /* a packet half read or a command waiting for its moment on the bus */
+		if (rw >= 0 && rw < wait)
+			wait = rw;
 		int r = poll(pf, (nfds_t)n, wait);
 		if (r < 0) {
 			if (errno != EINTR)
@@ -526,7 +535,7 @@ int main(int argc, char **argv)
 				if (!(ev & (POLLIN | POLLERR | POLLHUP)))
 					continue;
 				int k = sl[i].kind;
-				int stage = (k == K_WAKE || k == K_LISTEN || k == K_VLISTEN || k == K_VCAP || k == K_WCAP || k == K_LK) ? 0
+				int stage = (k == K_WAKE || k == K_LISTEN || k == K_VLISTEN || k == K_VCAP || k == K_WCAP || k == K_LK || k == K_RS) ? 0
 					    : (k == K_LAN || k == K_WAN)                                                        ? 1
 					    : (k == K_VCONN || k == K_CTL || k == K_CTLC)                                       ? 2
 															       : 3;
@@ -553,6 +562,9 @@ int main(int argc, char **argv)
 					break;
 				case K_LK:
 					lk_read();
+					break;
+				case K_RS:
+					rs485_readable();
 					break;
 				case K_LAN:
 				case K_WAN:
@@ -591,5 +603,6 @@ int main(int argc, char **argv)
 	hist_flush();
 	pages_flush();
 	pages_quit();
+	rs485_quit();
 	quit(0);
 }

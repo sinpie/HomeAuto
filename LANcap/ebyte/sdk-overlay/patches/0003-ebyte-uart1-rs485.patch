@@ -1,0 +1,21 @@
+LANcap: enable UART1 on the 40-pin header (pins 8/10) for the RS485 module (WALLPAD_PROXY.md 7.4).
+Applied by scripts/fetch-sdk.sh from the SDK root (patch -p1).
+
+--- a/kernel-6.1/arch/arm/boot/dts/rk3506g-ebyte-sd-v10-sdmmc.dts	2026-12-10 20:28:59.041611800 +0900
++++ b/kernel-6.1/arch/arm/boot/dts/rk3506g-ebyte-sd-v10-sdmmc.dts	2026-12-10 20:28:59.044700022 +0900
+@@ -171,6 +171,15 @@
+ 	};
+ };
+ 
++/* LANcap: UART1 on the 40-pin header (pin 8 = GPIO1_D2 TX, pin 10 = GPIO1_D3 RX) for the RS485 module
++ * (WALLPAD_PROXY.md 7.4). No DMA: 9600 baud, a few bytes at a time. */
++&uart1 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&rm_io30_uart1_tx &rm_io31_uart1_rx>;
++	/delete-property/ dmas;
++	status = "okay";
++};
++
+ &tsadc {
+ 	status = "okay";
+ };

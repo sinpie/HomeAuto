@@ -13,6 +13,8 @@
 #include "../itpl.h"
 #include "../pkt.h"
 #include "../video.h"
+#include "../rsbus.h"
+#include "../../common/buf.h"
 #include "vectors.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -718,6 +720,107 @@ static void t_pages(void)
 	CHECK(is_number("0") && is_number("-1.25") && !is_number("1.") && !is_number(".5") && !is_number("") && !is_number("1e3"), "is_number");
 }
 
+/* ---- the RS485 bus: packets out of a byte stream, the commands a pad may send ---- */
+static unsigned char rs_got[32][RS_PKT_MAX];
+static int rs_len[32], rs_n;
+
+static void rs_pkt(void *ctx, const unsigned char *p, int n)
+{
+	(void)ctx;
+	if (rs_n < 32) {
+		memcpy(rs_got[rs_n], p, (size_t)n);
+		rs_len[rs_n++] = n;
+	}
+}
+
+static int rs_put(unsigned char *o, int n, ...)
+{
+	va_list ap;
+	unsigned char x = 0;
+	va_start(ap, n);
+	for (int i = 0; i < n; i++) {
+		o[i] = (unsigned char)va_arg(ap, int);
+		x ^= o[i];
+	}
+	va_end(ap);
+	o[n] = x & 0x7f;
+	return n + 1;
+}
+
+static void t_rsbus(void)
+{
+	struct rsbus b;
+	unsigned char s[128];
+	int n = 0;
+	memset(&b, 0, sizeof b);
+	b.pkt = rs_pkt;
+	n += rs_put(s + n, 7, 0xae, 0x7c, 1, 0, 0, 0, 0);
+	n += rs_put(s + n, 7, 0xb0, 0x7c, 1, 1, 24, 22, 0xff);
+	n += rs_put(s + n, 3, 0xab, 0x41, 0);
+	n += rs_put(s + n, 3, 0xb0, 0x41, 1);
+	n += rs_put(s + n, 9, 0xc6, 0x4a, 1, 0, 0, 0, 0, 0, 0);          /* outlet: 10 bytes by its head */
+	n += rs_put(s + n, 9, 0xb0, 0x4a, 1, 1, 0, 0x12, 0x34, 0, 0);    /* its reply: 10 by the query before it */
+	n += rs_put(s + n, 5, 0xc2, 0x4e, 0, 0, 0);
+	n += rs_put(s + n, 5, 0xb0, 0x4e, 3, 0, 0);
+	n += rs_put(s + n, 3, 0xaa, 0x6f, 0);
+	n += rs_put(s + n, 6, 0xb0, 0x6f, 1, 2, 3, 4);                   /* meter reply: 7 */
+	n += rs_put(s + n, 3, 0xac, 0x5a, 0);                             /* a scan nobody answers */
+	for (int i = 0; i < n; i++)
+		rsbus_feed(&b, s + i, 1);   /* byte by byte, as a serial port hands them over */
+	CHECK(rs_n == 10 && b.len == 4 && b.bad == 0, "ten packets, the last waits for its end (%d, %d left, %ld bad)", rs_n, b.len, b.bad);
+	rsbus_idle(&b);
+	CHECK(rs_n == 11 && b.len == 0 && rs_len[10] == 4 && rs_got[10][0] == 0xac, "the line went quiet: the last one too");
+	static const int want[] = { 8, 8, 4, 4, 10, 10, 6, 6, 4, 7, 4 };
+	int same = 1;
+	for (int i = 0; i < 11; i++)
+		same &= rs_len[i] == want[i] && rsbus_sum_ok(rs_got[i], rs_len[i]);
+	CHECK(same, "each with its length and a right checksum");
+	CHECK(b.qh == 0xac && b.qc == 0x5a && b.packets == 11, "the last wallpad packet is remembered");
+	/* noise: low bytes, a packet with a wrong checksum, then a good one */
+	rs_n = 0;
+	n = 0;
+	s[n++] = 0x11;
+	s[n++] = 0x22;
+	n += rs_put(s + n, 7, 0xae, 0x7c, 2, 0, 0, 0, 0);
+	s[n - 1] ^= 0x01;
+	n += rs_put(s + n, 3, 0xab, 0x41, 0);
+	n += rs_put(s + n, 3, 0xb0, 0x41, 1);
+	rsbus_feed(&b, s, (size_t)n);
+	rsbus_idle(&b);
+	CHECK(rs_n >= 1 && rs_len[rs_n - 1] == 4 && rs_got[rs_n - 1][0] == 0xb0 && b.bad >= 2 && b.len == 0, "noise is counted and the stream is found again (%d packets, %ld bad)", rs_n, b.bad);
+	/* a stream of nothing but noise never grows */
+	memset(s, 0x80, sizeof s);
+	for (int i = 0; i < 40; i++)
+		rsbus_feed(&b, s, sizeof s);
+	rsbus_idle(&b);
+	CHECK(b.len < (int)sizeof b.buf, "noise does not fill the buffer (%d)", b.len);
+	/* the commands a pad may send */
+	struct rs_cmd ci;
+	static const struct { const char *hex; int ok; } C[] = {
+		{ "ab7800", 1 }, { "ab7801", 0 }, { "ab4100", 0 },
+		{ "ae7d0101000000", 1 }, { "ae7d0800000000", 1 }, { "ae7d0001000000", 0 }, { "ae7d0901000000", 0 }, { "ae7d0102000000", 0 }, { "ae7d0101000001", 0 },
+		{ "ae7f010a000000", 1 }, { "ae7f081e000000", 1 }, { "ae7f0109000000", 0 }, { "ae7f011f000000", 0 }, { "ae7f0114", 0 },
+		{ "ac7a0101", 1 }, { "ac7a0000", 1 }, { "ac7a0001", 0 }, { "ac7a0901", 0 }, { "ac7a0102", 0 },
+		{ "c66e010100000000 00", 0 }, { "c66e01010000000000", 1 }, { "c66e09010000000000", 0 }, { "c66e01010000000001", 0 },
+		{ "c24f010000", 1 }, { "c24f060000", 1 }, { "c24f000000", 0 }, { "c24f070000", 0 }, { "c24f010100", 0 },
+		{ "ad2f00", 0 }, { "ad4100", 0 }, { "cc0100", 0 }, { "a13b00", 0 }, { "a55a00", 0 }, { "b07c01", 0 }, { "aa6f00", 0 }, { "ae7c01000000 00", 0 }, { "ae5a00", 0 },
+	};
+	int bad = 0;
+	for (size_t i = 0; i < sizeof C / sizeof *C; i++) {
+		unsigned char p[16];
+		size_t hl = strlen(C[i].hex);
+		long k = hl % 2 || hl > 32 ? -1 : hex_dec(C[i].hex, hl, p);
+		int got = k > 0 && rsbus_cmd_ok(p, (int)k, &ci);
+		if (got != C[i].ok) {
+			bad++;
+			printf("  rs command %s: %d, wanted %d\n", C[i].hex, got, C[i].ok);
+		}
+	}
+	CHECK(!bad, "only the approved commands pass (%d wrong of %zu)", bad, sizeof C / sizeof *C);
+	unsigned char p[8] = { 0xae, 0x7f, 3, 21, 0, 0, 0 };
+	CHECK(rsbus_cmd_ok(p, 7, &ci) && ci.r1 == 0x7f && ci.grp == 3 && ci.target == 3 && rsbus_sum(p, 7) == ((0xae ^ 0x7f ^ 3 ^ 21) & 0x7f), "the reply that confirms it and the checksum");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc >= 2 && !strcmp(argv[1], "filters")) {
@@ -736,6 +839,7 @@ int main(int argc, char **argv)
 	t_parse();
 	t_tstream();
 	t_pages();
+	t_rsbus();
 	printf("%d checks, %d failed\n", checks, fails);
 	return fails ? 1 : 0;
 }

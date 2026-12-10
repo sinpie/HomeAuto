@@ -2,6 +2,7 @@
 #include "padlink.h"
 #include "hist.h"
 #include "pages.h"
+#include "rs485.h"
 #include "padx.h"
 #include "crypto.h"
 #include "ev.h"
@@ -577,6 +578,7 @@ static void pad_command(struct conn *c, const char *s, size_t n)
 		v[r] = 0;
 		hist_cmd(c, v);
 	} else if (pages_cmd(c, s, n)) {   /* ENERGY, NOTICE, ELOG, EDAY */
+	} else if (rs485_cmd(c, s, n)) {   /* RS|SUB, RS|C */
 	} else if (eq(s, n, "OPEN")) {
 		relay_open_cmd(c);
 	} else if (eq(s, n, "HANGUP")) {

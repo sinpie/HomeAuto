@@ -28,6 +28,7 @@ struct conn {
 	int has_call;
 	struct buf bulk;       /* long replies waiting for the socket (padx.c) */
 	int elog_sub;          /* it asked ELOG: new energy samples are pushed to it */
+	int rs_sub;            /* it asked RS|SUB|1: the RS485 bus's packets are pushed to it */
 };
 
 struct pend {
