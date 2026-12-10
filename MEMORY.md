@@ -44,6 +44,8 @@
 - 탭 앱 에너지 탭(2026-12-10): 실제 LANcap의 ELOG 표본·ENERGY 두 달·NOTICE 목록과 본문을 받음(거절 0줄).
   단지 서버의 전기 검침값은 06:49~14:02 동안 그대로였음(서버가 드물게 갱신) → 짧은 시간의 사용량은 0으로 보임.
   EDAY(날 시작 값)·월말 예상은 자료가 2일 이상 쌓인 뒤 확인 필요. 세로 화면 배치 미확인.
+- 탭 앱 RS485를 LANcap으로(2026-12-10, 사용자: EW11은 떼어낼 예정): CAPS에 `rs`가 있으면 `RS|SUB`·`RS|P`·`RS|C`/`RS|R`로 버스를 읽고
+  명령을 보냄(없거나 `RS|S`가 down/off·45초 무소식이면 EW11). 단위 시험만 통과, 실제 LANcap으로는 미확인(보드에 RS485 하드웨어 없음, LANcap 미배포).
 - 탭 화면이 꺼져(doze) 있으면 screencap이 흰 화면 → `adb shell input keyevent KEYCODE_WAKEUP`.
 - 탭에 H.263 디코더 있음(`c2.android.h263.decoder` 등, 352×288까지). 가짜 영상 서버로 CIF 15fps 디코딩·표시 확인(2026-12-07).
   실제로 잡히는 것은 `OMX.qti.video.decoder.h263sw`(2026-12-08).

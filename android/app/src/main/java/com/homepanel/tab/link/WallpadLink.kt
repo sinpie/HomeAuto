@@ -45,7 +45,8 @@ enum class CommandState { IDLE, SENDING, DONE, FAILED }
 enum class CommandKind { NONE, GAS_CLOSE, HEAT_POWER, HEAT_SET, LIGHT, OUTLET, VENT }
 // value: what was asked (on/off, set temperature, vent code). Vent commands use target 0.
 data class CommandStatus(val state: CommandState = CommandState.IDLE, val kind: CommandKind = CommandKind.NONE,
-                         val target: Int = 0, val attempts: Int = 0, val at: Long = 0, val value: Int = 0)
+                         val target: Int = 0, val attempts: Int = 0, val at: Long = 0, val value: Int = 0,
+                         val reason: String = "")   // why it failed, when LANcap said (RS|R|..|fail|<reason>) or "timeout"/"link"
 data class QueuedCommand(val kind: CommandKind, val target: Int, val value: Int)
 
 data class WallpadSnapshot(
@@ -69,6 +70,10 @@ data class WallpadSnapshot(
     val queue: List<QueuedCommand> = emptyList(),               // waiting to be sent, oldest first
     val elevatorCalls: Long = 0, val elevatorArrivals: Long = 0,
     val clock: WallClock = WallClock(),
+    val rs: Boolean = false,           // LANcap offers the bus (CAPS has rs)
+    val rsLive: Boolean = false,       // and it is the path in use (RS|.. lines); otherwise the EW11, if one is set
+    val rsState: String = "",          // LANcap's RS|S state: up, quiet, down, off; "" not told yet
+    val rsTx: Boolean = false,         // LANcap sends commands (RSBUS_TX)
 )
 
 /** Network facts the link needs from Android (ConnectivityManager / WifiManager). */
@@ -92,6 +97,8 @@ class WallpadLink(private val net: NetworkInfo) {
         const val CMD_SPACING_MS = 1000L
         const val CMD_WINDOW_MS = 60000L
         const val CMD_PER_WINDOW = 8
+        const val RS_SILENT_MS = 45000L          // no RS|S (every 30 s) or RS|P for this long: back to the EW11
+        const val RS_RESULT_MS = 20000L          // LANcap answers a command within 15 s; after this it is lost
         private val LENGTHS = intArrayOf(4, 5, 8, 6, 7, 9, 10)
     }
 
@@ -119,6 +126,18 @@ class WallpadLink(private val net: NetworkInfo) {
     private var sendSlot = false   // the wallpad just polled a device that does not answer: the bus is free
     private class Pace(val kind: CommandKind, val target: Int, var lastAt: Long = 0, var windowAt: Long = 0, var count: Int = 0)
     private val paces = ArrayList<Pace>()
+
+    // The bus through LANcap (WALLPAD_PROXY.md 7.4). While it is live (LANcap says the bus is up or quiet) the EW11
+    // socket stays closed: packets arrive as RS|P pairs and a command goes out as one RS|C line (LANcap finds the bus
+    // slot and retries), answered by RS|R. When LANcap's port is down or off, or it says nothing for 45 s, the EW11
+    // path is used again (if an address is set). Never both: two senders could meet in the same bus slot.
+    @Volatile private var rs = false       // LANcap offers it
+    @Volatile private var rsLive = false   // and it is the path in use
+    private var rsLastAt = 0L      // the last RS|S or RS|P (under lock)
+    private var rsUp = false       // LANcap link up with the rs feature (under lock)
+    private var rsId = 0           // id of the command sent last (under lock)
+    /** Sends one line to LANcap (LancapLink.send); set once before use. Must not block. */
+    @Volatile var rsSend: ((String) -> Boolean)? = null
 
     /** Start (or re-target) the link. host empty: not configured. */
     fun begin(host: String, port: Int) {
@@ -378,6 +397,7 @@ class WallpadLink(private val net: NetworkInfo) {
 
     // ---------------- link task ----------------
     private fun publish(state: LinkState, ip: String) = synchronized(lock) {
+        if (rsLive) return@synchronized   // the EW11 path's state is not shown while the bus comes through LANcap
         if (shared.state != state || shared.ip != ip) shared = shared.copy(state = state, ip = ip, rssi = if (state < LinkState.NO_IP) 0 else shared.rssi)
     }
     private fun failPending() = synchronized(lock) {
@@ -400,12 +420,13 @@ class WallpadLink(private val net: NetworkInfo) {
         while (true) {
             try {
                 expireZones()
-                if (gen != configGen) { gen = configGen; close(); failPending() }
+                if (gen != configGen) { gen = configGen; close(); ew11Fail() }
+                if (rsLive) { close(); Thread.sleep(if (rsTick()) 100 else 500); continue }
                 if (host.isEmpty()) { close(); publish(LinkState.NOT_CONFIGURED, ""); Thread.sleep(500); continue }
                 // The network is looked at every 250 ms, not on every pass (a pass is ~5 ms while connected).
                 if (nowMs() - netAt >= 250 || !netUp || ip == null) { netAt = nowMs(); netUp = net.up(); ip = if (netUp) net.localIp() else null }
-                if (!netUp) { failPending(); close(); publish(LinkState.NO_NETWORK, ""); Thread.sleep(500); continue }
-                if (ip == null) { failPending(); close(); publish(LinkState.NO_IP, ""); Thread.sleep(500); continue }
+                if (!netUp) { ew11Fail(); close(); publish(LinkState.NO_NETWORK, ""); Thread.sleep(500); continue }
+                if (ip == null) { ew11Fail(); close(); publish(LinkState.NO_IP, ""); Thread.sleep(500); continue }
                 if (nowMs() - lastRssi > RSSI_PERIOD_MS) { lastRssi = nowMs(); val r = net.rssi(); synchronized(lock) { shared = shared.copy(rssi = r) } }
                 if (socket != null && nowMs() - lastByte > SILENT_RECONNECT_MS) close()   // EW11 gone
                 if (socket == null) {
@@ -417,7 +438,7 @@ class WallpadLink(private val net: NetworkInfo) {
                         s.tcpNoDelay = true
                         s.soTimeout = 5; timeout = 5
                         socket = s; input = s.getInputStream(); output = s.getOutputStream()
-                    } catch (e: Exception) { close(); failPending(); Thread.sleep(3000); continue }
+                    } catch (e: Exception) { close(); ew11Fail(); Thread.sleep(3000); continue }
                     synchronized(lock) { sendSlot = false; justSent = false; queryHead = 0 }   // nothing from before the reconnect counts
                     lastByte = nowMs()
                 }
@@ -455,7 +476,7 @@ class WallpadLink(private val net: NetworkInfo) {
                     lastByte = nowMs()
                 } else if (len != 0 && nowMs() - lastByte > 30) flushIdle()
             } catch (e: InterruptedException) { return }
-            catch (e: Exception) { close(); failPending(); try { Thread.sleep(1000) } catch (_: InterruptedException) { return } }
+            catch (e: Exception) { close(); ew11Fail(); try { Thread.sleep(1000) } catch (_: InterruptedException) { return } }
         }
     }
 
@@ -485,6 +506,13 @@ class WallpadLink(private val net: NetworkInfo) {
         if (p.count == 0 || now - p.windowAt >= CMD_WINDOW_MS) { p.windowAt = now; p.count = 0 }
         p.count++; p.lastAt = now
         dropQueuedLocked(i)
+        if (rsLive) {   // handed to LANcap at once: it waits for the bus slot and retries
+            rsId = rsId % 99_999_999 + 1
+            val line = LancapLink.rsCommand(rsId, cmdPacket.copyOf(cmdPacket.size - 1))
+            cmdSentAt = now
+            if (line != null && rsSend?.invoke(line) == true) shared = shared.copy(command = shared.command.copy(attempts = 1))
+            else { shared = shared.copy(command = shared.command.copy(state = CommandState.FAILED, reason = "link")); cmdRequested = false }
+        }
     }
     // Start the oldest queued command its device's pacing allows (lock held, sender free).
     private fun startQueuedLocked() {
@@ -545,6 +573,97 @@ class WallpadLink(private val net: NetworkInfo) {
     fun vent(code: Int): Boolean {
         if (code !in 1..6) return false
         return startCommand(CommandKind.VENT, 0, code, intArrayOf(0xC2, 0x4F, code, 0, 0), 0x4F, 0x4F, 0xFF)
+    }
+
+    // ---------------- the bus through LANcap ----------------
+    private fun ew11Fail() = synchronized(lock) { if (!rsLive) failPending() }   // an EW11 trouble is not the LANcap path's
+    // Use the LANcap path (true) or leave it for the EW11 (lock held). Whatever was being sent is failed: never both.
+    private fun rsSetLiveLocked(live: Boolean) {
+        if (rsLive == live) return
+        rsLive = live
+        failPending()
+        justSent = false; sendSlot = false; queryHead = 0
+        shared = shared.copy(rsLive = live, entrance = EntranceState(),
+            state = if (live) LinkState.CONNECTED else if (host.isEmpty()) LinkState.NOT_CONFIGURED else LinkState.CONNECTING)
+    }
+    /** LANcap's CAPS list has (or no longer has) `rs`. Stays as it is between LANcap sessions. */
+    fun rsMode(on: Boolean) = synchronized(lock) {
+        if (rs == on) return@synchronized
+        rs = on; rsUp = false
+        rsSetLiveLocked(false)
+        shared = shared.copy(rs = on, rsState = "", rsTx = false)
+    }
+    /** The LANcap session with `rs` is up (after CAPS) or gone. Cheap: called on every UI tick. */
+    fun rsLink(up: Boolean) = synchronized(lock) {
+        if (!rs || rsUp == up) return@synchronized
+        rsUp = up
+        if (!up) { rsSetLiveLocked(false); shared = shared.copy(rsState = "") }
+    }
+    private fun hexPacket(s: String): IntArray? {
+        if (s.length % 2 != 0 || s.length !in 6..48) return null
+        val p = IntArray(s.length / 2)
+        for (i in p.indices) {
+            val hi = Character.digit(s[2 * i], 16); val lo = Character.digit(s[2 * i + 1], 16)
+            if (hi < 0 || lo < 0) return null
+            p[i] = (hi shl 4) or lo
+        }
+        return if (p[0] >= 0x80 && checksumOk(p, p.size)) p else null
+    }
+    /** One RS|.. line from LANcap (the UI thread hands them over in order). */
+    fun rsLine(line: String) {
+        val f = line.split('|')
+        val now = nowMs()
+        synchronized(lock) {
+            if (!rs || !rsUp || f.size < 3 || f[0] != "RS") return
+            when (f[1]) {
+                "S" -> {   // RS|S|<up|quiet|down|off>|<packets>|<dropped bytes>|<tx>
+                    if (f[2] !in setOf("up", "quiet", "down", "off")) return
+                    val live = f[2] == "up" || f[2] == "quiet"
+                    rsLastAt = now
+                    rsSetLiveLocked(live)
+                    shared = shared.copy(rsState = f[2], rsTx = f.getOrNull(5) == "1",
+                        badBytes = if (live) f.getOrNull(4)?.toLongOrNull() ?: shared.badBytes else shared.badBytes)
+                }
+                "P" -> {   // RS|P|<wallpad packet>|<device reply or ->
+                    if (!rsLive) return   // the EW11 is feeding the parser
+                    val q = hexPacket(f[2]); val r = f.getOrNull(3)?.takeIf { it != "-" }?.let { hexPacket(it) }
+                    if (q == null || q[0] == 0xB0 || f.size != 4 || (f[3] != "-" && (r == null || r[0] != 0xB0))) { countBad(1); return }
+                    justSent = false; rsLastAt = now
+                    handlePacket(q, q.size)
+                    if (r != null) handlePacket(r, r.size)
+                }
+                "R" -> {   // RS|R|<id>|ok|<device reply>  or  RS|R|<id>|fail|<reason>
+                    val c = shared.command
+                    if (!rsLive || c.state != CommandState.SENDING || f[2].toIntOrNull() != rsId || f.size < 4) return
+                    if (f[3] == "ok") {
+                        val r = f.getOrNull(4)?.let { hexPacket(it) }
+                        if (r != null && r[0] == 0xB0) { justSent = true; deviceReply(r, r.size, now); justSent = false }
+                        // LANcap matched the device's answer to our packet: done even if the reply was not one we read
+                        if (shared.command.state == CommandState.SENDING) {
+                            shared = shared.copy(command = shared.command.copy(state = CommandState.DONE, at = now))
+                            if (c.kind == CommandKind.GAS_CLOSE) shared = shared.copy(gas = GasState(true, now, now))
+                        }
+                    } else if (f[3] == "fail")
+                        shared = shared.copy(command = c.copy(state = CommandState.FAILED, at = now, reason = f.getOrElse(4) { "" }.take(12)))
+                    rsTick()   // the next queued command goes out now, not at the link task's next look
+                }
+            }
+        }
+    }
+    // Link task, bus through LANcap: start what pacing held back, give up on an answer that never came.
+    // true while something is under way.
+    internal fun rsTick(): Boolean = synchronized(lock) {
+        if (!rsLive) return@synchronized false
+        if (nowMs() - rsLastAt > RS_SILENT_MS) { rsSetLiveLocked(false); shared = shared.copy(rsState = ""); return@synchronized false }
+        if (cmdRequested) {
+            val c = shared.command
+            if (c.state != CommandState.SENDING) cmdRequested = false
+            else if (nowMs() - cmdSentAt > RS_RESULT_MS) {
+                shared = shared.copy(command = c.copy(state = CommandState.FAILED, at = nowMs(), reason = "timeout")); cmdRequested = false
+            }
+        }
+        if (!cmdRequested && shared.queue.isNotEmpty() && shared.state == LinkState.CONNECTED) startQueuedLocked()
+        cmdRequested || shared.queue.isNotEmpty()
     }
 
     // ---------------- tests only ----------------

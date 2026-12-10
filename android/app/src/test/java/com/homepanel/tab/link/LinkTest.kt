@@ -20,6 +20,158 @@ private fun withChecksum(vararg body: Int): IntArray {
 }
 
 class WallpadLinkTest {
+    // ---- the bus through LANcap (RS|.. lines, WALLPAD_PROXY.md 7.4) ----
+    private fun hex(p: IntArray) = p.joinToString("") { "%02x".format(it) }
+    private fun rsLink(sent: MutableList<String>, accept: Boolean = true): WallpadLink {
+        val link = WallpadLink(NoNet)
+        link.rsSend = { sent += it; accept }
+        link.rsMode(true); link.rsLink(true)
+        link.rsLine("RS|S|up|10|2|1")
+        return link
+    }
+
+    @Test fun rsStateAndPairsAreRead() {
+        val link = WallpadLink(NoNet)
+        link.rsLine("RS|S|up|1|0|1")   // not in this mode: ignored
+        assertFalse(link.snapshot().rs)
+        link.rsMode(true)
+        assertTrue(link.snapshot().rs); assertFalse(link.snapshot().rsLive)
+        link.rsLine("RS|S|up|1|0|1")   // no LANcap session yet: ignored
+        assertEquals("", link.snapshot().rsState)
+        link.rsLink(true)
+        link.rsLine("RS|S|quiet|10|3|0")
+        var s = link.snapshot()
+        assertEquals(LinkState.CONNECTED, s.state); assertEquals("quiet", s.rsState); assertFalse(s.rsTx); assertEquals(3, s.badBytes)
+        link.rsLine("RS|P|" + hex(intArrayOf(0xAE, 0x7C, 0x01, 0, 0, 0, 0, 0x53)) + "|" + hex(withChecksum(0xB0, 0x7C, 0x01, 0x01, 23, 21, 0xFF)))
+        link.rsLine("RS|P|" + hex(withChecksum(0xA1, 0x32, 0x00)) + "|-")   // common door bell, no reply
+        link.rsLine("RS|P|" + hex(withChecksum(0xAA, 0x6F, 0x00)) + "|" + hex(withChecksum(0xB0, 0x6F, 0x00, 0x00, 0x12, 0x34)))
+        s = link.snapshot()
+        assertTrue(s.zones[0].seen); assertEquals(23, s.zones[0].set)
+        assertEquals(1, s.doorbells); assertEquals(2, s.lastDoorbell)
+        assertEquals(1234, s.energy[0].value)
+        assertEquals(5, s.packets)
+        assertTrue(s.rsLive)
+        link.rsLine("RS|S|down|10|3|0")   // LANcap's port is gone: the EW11 path again (none set here)
+        s = link.snapshot()
+        assertFalse(s.rsLive); assertEquals("down", s.rsState); assertEquals(LinkState.NOT_CONFIGURED, s.state)
+        assertFalse(link.light(1, true))
+        link.rsLine("RS|P|" + hex(withChecksum(0xA1, 0x32, 0x00)) + "|-")   // not read while the EW11 path is in use
+        assertEquals(5, link.snapshot().packets)
+        link.rsLine("RS|S|up|11|3|1")
+        assertTrue(link.snapshot().rsLive); assertEquals(LinkState.CONNECTED, link.snapshot().state)
+    }
+
+    @Test fun rsBadPairsAreDropped() {
+        val link = rsLink(ArrayList())
+        val q = hex(intArrayOf(0xAE, 0x7C, 0x01, 0, 0, 0, 0, 0x53))
+        link.rsLine("RS|P|$q|b07c0101171500")                       // reply checksum wrong
+        link.rsLine("RS|P|ae7c0100000000|-")                         // query checksum wrong
+        link.rsLine("RS|P|" + hex(withChecksum(0xB0, 0x41, 0x00)) + "|-")   // a reply where the query belongs
+        link.rsLine("RS|P|$q|$q")                                    // a query where the reply belongs
+        link.rsLine("RS|P|zz|-"); link.rsLine("RS|P"); link.rsLine("RS|X|1|2")
+        val s = link.snapshot()
+        assertEquals(0, s.packets); assertFalse(s.zones[0].seen)
+    }
+
+    @Test fun rsCommandGoesOutOnceAndIsConfirmedByResult() {
+        val sent = ArrayList<String>()
+        val link = rsLink(sent)
+        assertTrue(link.light(2, true))
+        assertEquals(listOf("RS|C|1|ac7a0201"), sent)   // body without the checksum
+        var c = link.snapshot().command
+        assertEquals(CommandState.SENDING, c.state); assertEquals(1, c.attempts)
+        link.rsTick()
+        assertEquals(1, sent.size)   // LANcap retries, not the pad
+        // an ordinary poll pair in between does not confirm it
+        link.rsLine("RS|P|" + hex(withChecksum(0xAC, 0x79, 0x00, 0x02)) + "|" + hex(withChecksum(0xB0, 0x79, 0x12, 0x00)))
+        assertEquals(CommandState.SENDING, link.snapshot().command.state)
+        link.rsLine("RS|R|7|ok|" + hex(withChecksum(0xB0, 0x7A, 0x02, 0x01)))   // another id: not ours
+        assertEquals(CommandState.SENDING, link.snapshot().command.state)
+        link.rsLine("RS|R|1|ok|" + hex(withChecksum(0xB0, 0x7A, 0x02, 0x01)))
+        c = link.snapshot().command
+        assertEquals(CommandState.DONE, c.state)
+        assertTrue(link.heatingSet(3, 24))
+        assertEquals("RS|C|2|ae7f0318000000", sent[1])
+        link.rsLine("RS|R|2|fail|noreply")
+        c = link.snapshot().command
+        assertEquals(CommandState.FAILED, c.state); assertEquals("noreply", c.reason)
+    }
+
+    @Test fun rsEveryBuilderMakesAnApprovedLine() {
+        val sent = ArrayList<String>()
+        val link = rsLink(sent)
+        fun done() { link.rsLine("RS|R|${sent.size}|fail|busy"); link.rsTick() }
+        assertTrue(link.closeGas()); done()
+        assertTrue(link.heatingPower(8, false)); done()
+        assertTrue(link.light(0, false)); done()
+        assertTrue(link.outletPower(4, true)); done()
+        assertTrue(link.vent(6)); done()
+        assertEquals(listOf("RS|C|1|ab7800", "RS|C|2|ae7d0800000000", "RS|C|3|ac7a0000", "RS|C|4|c66e04010000000000", "RS|C|5|c24f060000"), sent)
+        assertFalse(link.light(0, true)); assertFalse(link.heatingSet(1, 31)); assertFalse(link.vent(7))
+        assertEquals(5, sent.size)
+    }
+
+    @Test fun rsGasCloseIsRecordedOnlyWhenConfirmed() {
+        val sent = ArrayList<String>()
+        val link = rsLink(sent)
+        assertTrue(link.closeGas())
+        assertEquals(0, link.snapshot().gas.closedAt)
+        link.rsLine("RS|R|1|ok|" + hex(withChecksum(0xB0, 0x78, 0x00)))
+        assertTrue(link.snapshot().gas.closedAt != 0L)
+    }
+
+    @Test fun rsLinkLossFailsTheCommandAndRefusesNewOnes() {
+        val sent = ArrayList<String>()
+        val link = rsLink(sent)
+        assertTrue(link.light(1, true))
+        assertTrue(link.light(2, true))   // waits behind the first
+        assertEquals(1, sent.size)
+        link.rsLink(false)
+        val s = link.snapshot()
+        assertEquals(CommandState.FAILED, s.command.state); assertTrue(s.queue.isEmpty())
+        assertFalse(s.rsLive); assertEquals(LinkState.NOT_CONFIGURED, s.state)
+        assertFalse(link.light(1, false))
+        link.rsLine("RS|R|1|ok|" + hex(withChecksum(0xB0, 0x7A, 0x01, 0x01)))   // from the old session: ignored
+        assertEquals(CommandState.FAILED, link.snapshot().command.state)
+        assertEquals(1, sent.size)
+    }
+
+    @Test fun rsSendRefusedFailsAtOnce() {
+        val sent = ArrayList<String>()
+        val link = rsLink(sent, accept = false)
+        assertTrue(link.light(1, true))
+        val c = link.snapshot().command
+        assertEquals(CommandState.FAILED, c.state); assertEquals("link", c.reason)
+    }
+
+    @Test fun rsQueuedCommandStartsAfterTheResult() {
+        val sent = ArrayList<String>()
+        val link = rsLink(sent)
+        assertTrue(link.light(1, true)); assertTrue(link.outletPower(2, false))
+        assertEquals(1, sent.size)
+        link.rsLine("RS|R|1|ok|" + hex(withChecksum(0xB0, 0x7A, 0x01, 0x01)))
+        link.rsTick()
+        assertEquals(listOf("RS|C|1|ac7a0101", "RS|C|2|c66e02000000000000"), sent)
+    }
+
+    @Test fun rsModeOffGoesBackToTheEw11Path() {
+        val link = rsLink(ArrayList())
+        link.rsMode(false)
+        val s = link.snapshot()
+        assertFalse(s.rs); assertEquals(LinkState.NOT_CONFIGURED, s.state)
+        link.feedAll(intArrayOf(0xAD, 0x41, 0x00, 0x6C))
+        assertEquals(1, link.snapshot().packets)
+    }
+
+    @Test fun rsLancapBuilders() {
+        assertEquals("RS|SUB|1", LancapLink.rsSubCommand(true)); assertEquals("RS|SUB|0", LancapLink.rsSubCommand(false))
+        assertNull(LancapLink.rsCommand(0, intArrayOf(0xAB, 0x78, 0)))
+        assertNull(LancapLink.rsCommand(100_000_000, intArrayOf(0xAB, 0x78, 0)))
+        assertNull(LancapLink.rsCommand(1, intArrayOf(0xAB, 0x78)))
+        assertTrue(LancapLink.lancapEvent("RS|S|up|1|0|1"))
+        assertTrue(LancapLink.rsCommand(99_999_999, IntArray(9) { 0xC6 })!!.length < LancapLink.LINE)
+    }
+
     private fun WallpadLink.feedAll(vararg packets: IntArray) {
         for (p in packets) for (b in p) feed(b)
         flushIdle()

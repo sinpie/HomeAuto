@@ -1,7 +1,7 @@
 # HomePanel 안드로이드 탭 앱
 
 P4 패널(`HomePanel/`)과 같은 화면·기능을 안드로이드 태블릿에서 실행하는 앱입니다. Kotlin + Jetpack Compose.
-P4와 같은 EW11(월패드 RS485 버스)·LANcap에 접속하고, 같은 승인 범위의 명령만 보냅니다.
+LANcap에 접속하고, 월패드 RS485 버스는 LANcap(`RS|…` 줄) 또는 EW11로 읽으며, P4와 같은 승인 범위의 명령만 보냅니다.
 
 - 확인한 기기: Galaxy Tab A7 (SM-T500, Android 10, 2000×1200). 최소 Android 10(API 29).
 - 가로·세로 모두 지원(기기 회전을 따름). 화면은 P4 설계 좌표(가로 1024×600, 세로 600×1024)로 그리고 화면 크기에 맞춰
@@ -250,6 +250,26 @@ LANcap이 공동현관 통화(H.323)와 단지 서버의 입차 알림을 보고
   모두 맞음, ffmpeg로 풀림). 통화 중 앱 CPU(한 코어 기준) 앱 디코더 61~67%, 플랫폼 디코더(`OMX.qti.video.decoder.h263sw`) 57~75%.
   최종 코드로 10회 반복(앱·플랫폼 디코더 번갈아, 회마다 120장 + 음성 234프레임): 매번 위 레코드 214~221개 손상 0, 앱 재시작·충돌 기록 없음.
 
+## RS485 버스를 LANcap으로 (2026-12-10, 사용자 요청: EW11은 떼어낼 예정)
+
+LANcap 보드가 버스를 직접 읽고 패드의 명령을 대신 보냅니다(규격: `LANcap/ebyte/WALLPAD_PROXY.md` §7.4).
+
+- **경로 고르기**(P4와 같은 규칙): LANcap의 CAPS에 `rs`가 있고 `RS|S`가 `up`·`quiet`이면 EW11 소켓을 닫고 이 경로만 씀.
+  `RS|S`가 `down`·`off`이거나, 45초 동안 `RS|S`·`RS|P`가 없거나, LANcap 접속이 끊기거나, CAPS에 `rs`가 없으면 EW11(주소가 설정돼 있을 때).
+  다시 `up`·`quiet`가 오면 이 경로로 돌아옴. 두 경로로 동시에 보내지 않음(같은 버스 빈틈에서 충돌).
+  경로가 바뀌면 보내던 명령은 실패 처리하고 대기열을 비움.
+- **받기**: CAPS마다 `RS|SUB|1`. `RS|S|<up/quiet/down/off>|…`가 버스 상태(`up`·`quiet` = 연결됨, 화면의 "연결됨"은 `up`일 때),
+  `RS|P|<질의>|<응답 또는 ->`의 두 패킷은 체크섬을 확인한 뒤 질의·응답 순서로 EW11 때와 같은 해석 코드에 넣음.
+  체크섬이 틀리거나 질의·응답 자리가 바뀐 줄은 버림. 값 만료(난방 15초, 그 밖 30초)는 그대로.
+- **명령**: 빌더·대기열·장치별 간격 제한은 EW11 때와 같고(한 번에 하나), 보내는 부분만 `RS|C|<id>|<본문 hex>` 한 줄.
+  버스 빈틈 찾기와 다시 보내기는 LANcap이 하므로 앱은 다시 보내지 않음. `RS|R|<id>|ok|<응답>`이면 완료(응답을 장치 상태에 반영),
+  `fail|<이유>`면 실패(이유는 `DEV`의 `reason`), 20초 동안 답이 없으면 실패(`timeout`), LANcap 접속이 끊기면 실패하고 대기열을 비움.
+  LANcap도 허용 명령 목록을 다시 검사함.
+- 화면: 설정의 "RS485" 칸이 `LANcap`과 "읽기·명령"/"읽기만"(LANcap의 tx)을 보여 줌. 포트가 안 열리면 "LANcap RS485 포트 열리지 않음".
+- 디버그: `NET|rs|<CAPS에 있음 0/1>|live|<이 경로 사용 중 0/1>|state|<상태>|tx|<0/1>`.
+- **확인 못 함**: 실제 LANcap으로는 한 번도 못 돌림(보드에 RS485 하드웨어가 아직 없고 LANcap 쪽도 미배포, CAPS에 `rs` 없음).
+  단위 시험만 있음(상태·쌍 해석, 잘못된 쌍, 명령 줄, 결과, 끊김, 대기열, `down`일 때 EW11로 되돌아가기와 다시 돌아오기). 줄 형식이 실기에서 바뀌면 고쳐야 함.
+
 ## 디버그 포트 (P4의 USB 시리얼 대신)
 
 앱은 **127.0.0.1:8890에서만** 듣습니다(네트워크에서는 접속 불가). PC에서 `adb forward`로 연결합니다.
@@ -288,7 +308,7 @@ py -3 tools\android_panel.py shot shot.png
 | 파일 | 내용 (P4 대응) |
 |---|---|
 | `core/PanelController.kt` | 화면 상태·동작·밝기 규칙·디버그 명령 (`app.cpp`) |
-| `link/WallpadLink.kt` | EW11 버스 수신·명령 빌더·대기열·응답 확인 (`wallpad_link.cpp`). 버스 송신은 이 파일에만 |
+| `link/WallpadLink.kt` | 버스 수신(EW11 또는 LANcap `RS|P`)·명령 빌더·대기열·응답 확인 (`wallpad_link.cpp`). 버스 송신은 이 파일에만 |
 | `link/LancapLink.kt` | LANcap 비콘·HMAC 인증·암호화 줄 (`wallpad_link.cpp`의 lancap), 설정 망 경로(`Route`) |
 | `core/WifiSetup.kt` | LANcap Wi-Fi 설정 흐름(입력·주변 목록·설정 망·확인) |
 | `link/VideoLink.kt` | LANcap 호출 영상(TCP 8893)·H.263 디코딩(플랫폼 또는 앱)·음성 재생과 마이크 음성 보내기 |
@@ -304,7 +324,7 @@ py -3 tools\android_panel.py shot shot.png
 | `DebugServer.kt`, `MainActivity.kt` | 디버그 포트, 창(화면 켜짐·막대 숨김·밝기)·WiFi 잠금 |
 | `Chime.kt`, `BootReceiver.kt`, `AndroidNet.kt` | 벨소리, 부팅 뒤 자동 시작, 네트워크 상태·Wi-Fi 검색 |
 
-단위 시험(`app/src/test`, 93개, 2026-12-10 모두 통과): 버스 틀·명령, LANcap 링크(가짜 LANcap과 실제 TCP), 통화 흐름, 영상 링크,
+단위 시험(`app/src/test`, 103개, 2026-12-10 모두 통과): 버스 틀·명령(EW11·LANcap 경로), LANcap 링크(가짜 LANcap과 실제 TCP), 통화 흐름, 영상 링크,
 Wi-Fi 설정, 에너지 계산, 천문 계산, 벨소리.
 
 - 화면 자원(아이콘 128px 흰색 알파 PNG, 달 지도 `moon.bin`, 배경)은 `py -3 tools\make_android_assets.py`로 P4와 같은

@@ -385,6 +385,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     fun energyLog() = if (demo) demoElog else elog
     var elogState = ""; private set                     // "" not asked, wait, ok, fail:<why>
     private var elogAsked = -1L
+    private var rsSession = -1L   // the LANcap session whose CAPS had `rs` (the bus comes through it)
     fun elogSupported() = demo || lancapCaps?.let { "elog" in it || "eday" in it || "energy" in it } == true
     var energySel = 0                                   // the meter on the energy page (0 electricity .. 4 heating)
         set(v) { field = v.coerceIn(0, EnergyItems.COUNT - 1); dirty = true }
@@ -714,11 +715,18 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     }
 
     // ---------- wallpad devices ----------
-    fun wallpadLive() = !demo && wallpad.state == LinkState.CONNECTED && wallpad.lastPacketAt != 0L && nowMs() - wallpad.lastPacketAt < 5000
+    // Through LANcap a pair is sent again only every 5 s, so its own bus state (packets within 5 s = up) is used.
+    fun wallpadLive() = !demo && wallpad.state == LinkState.CONNECTED &&
+        (if (wallpad.rsLive) wallpad.rsState == "up" else wallpad.lastPacketAt != 0L && nowMs() - wallpad.lastPacketAt < 5000)
     fun wallpadStatusText(): String {
         if (demo) return "체험 모드"
         return when (wallpad.state) {
-            LinkState.NOT_CONFIGURED -> "EW11 주소 설정 필요"
+            LinkState.NOT_CONFIGURED -> when {   // no EW11 address: the bus can only come through LANcap
+                wallpad.rsState == "down" -> "LANcap RS485 포트 열리지 않음"
+                wallpad.rsState == "off" -> "LANcap RS485 꺼짐"
+                wallpad.rs -> "LANcap RS485 연결 중"
+                else -> "RS485 연결 없음 (LANcap 또는 EW11)"
+            }
             LinkState.NO_NETWORK -> "WiFi 연결 중"
             LinkState.NO_IP -> "네트워크 주소 받는 중"
             LinkState.CONNECTING -> "월패드 연결 중"
@@ -730,6 +738,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val rs = wallpadLive(); val lan = lancapLive
         return when { rs && lan -> "월패드 연결됨"; rs -> "RS485 연결됨"; lan -> "LAN 연결됨"; else -> wallpadStatusText() }
     }
+    /** Where the bus comes from, for the screens: LANcap, the EW11's address, or not set. */
+    fun busSourceText() = if (wallpad.rsLive) "LANcap" else config.ew11Host.ifEmpty { "-.-.-.-" }
     fun heatingCount() = rooms.count { it.known && it.on }
     fun anyRoomKnown() = rooms.any { it.known }
 
@@ -745,6 +755,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         }
         for (r in rooms) { sig = sig * 131 + (if (r.known) 2 else 0) + (if (r.on) 1 else 0); sig = sig * 131 + r.set; sig = sig * 131 + r.current }
         sig = sig * 131 + wallpad.state.ordinal
+        sig = sig * 131 + wallpad.rsState.hashCode() + (if (wallpad.rs) 1 else 0) + (if (wallpad.rsTx) 2 else 0) + (if (wallpad.rsLive) 4 else 0)
         sig = sig * 131 + deviceSignature()
         if (page == Page.CONTROL && !controlVisible()) { page = Page.HOME; gasConfirm = false }
         if (sig != roomSignature) { roomSignature = sig; dirty = true }
@@ -867,6 +878,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         if (b != brightness) { brightness = b; config.brightness = b; if (activeRing < 0 && !dimmed) host.setBrightness(b); dirty = true }
     }
     fun applyConfig() {
+        wallpadLink.rsSend = lancap::send
         wallpadLink.begin(config.ew11Host, config.ew11Port)
         lancap.begin(config.beaconPort, config.lancapKey)
         dirty = true
@@ -1109,8 +1121,13 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             fromLancap && l.startsWith("NOTICE|") -> { noticeRaw.addLast(l); while (noticeRaw.size > NOTICE_RAW_MAX) noticeRaw.removeFirst(); return }
             fromLancap && l.startsWith("CAPS|") -> {   // CAPS|<version>|<feature>,<feature>..
                 lancapCaps = l.split('|').getOrNull(2)?.split(',')?.filter { it.isNotEmpty() }?.toSet() ?: emptySet(); dirty = true
+                // The bus through LANcap when it has the feature (WALLPAD_PROXY.md 7.4); otherwise the EW11, if one is set.
+                val rs = "rs" in lancapCaps!!
+                wallpadLink.rsMode(rs)
+                if (rs) { rsSession = lancap.sessions; wallpadLink.rsLink(true); lancap.send(LancapLink.rsSubCommand(true)) }
                 askHistory(); askElog(); return
             }
+            fromLancap && l.startsWith("RS|") -> { wallpadLink.rsLine(l); return }
             fromLancap && l.startsWith("STAT|") -> { val v = l.substring(5).take(40); if (v != lancapStat) { lancapStat = v; if (page == Page.SETTINGS) dirty = true }; return }
             l.startsWith("CAR|") -> { carLine(l); return }
             else -> return
@@ -1200,6 +1217,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             else if (lcSig.isNotEmpty() && lcs.lastAt - shareQueuedAt > 1000) { pendingShare = null; shareLink = "" }   // LANcap spoke after it
         }
         if (lcSig != lancapShown) { lancapShown = lcSig; wallpadAddr = ""; lancapRssi = 0; lancapCaps = null; lancapStat = ""; elogState = ""; energyAsk.clear(); energyWaiting = ""; energyBusyRetry = false; if (page == Page.SETTINGS) dirty = true }   // new or lost link: an old address no longer holds
+        // The bus through LANcap lives with the session that offered it: a new session subscribes again at its CAPS.
+        wallpadLink.rsLink(lcs.connected && rsSession == lancap.sessions && lancapCaps?.contains("rs") == true)
         // Lines still queued from a link that is gone are dropped too (they would mark LANcap live again).
         // Up to 32 lines a tick (128/s): LANcap may send a burst (connect: PING, WALLPAD, WIFI, settings; a call).
         if (lcs.connected) energyTick()
@@ -1283,12 +1302,13 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 out += "NET|lancap|enabled|${if (lc.enabled) 1 else 0}|beacon|${config.beaconPort}|connected|${if (lc.connected) 1 else 0}|peer|${lc.peer.ifEmpty { "0.0.0.0" }}|lines|${lc.lines}|rejected|${lc.rejected}|ago_ms|${if (lc.lastAt != 0L) nowMs() - lc.lastAt else 0}|sessions|${lancap.sessions}|caps|${lancapCaps?.sorted()?.joinToString(",") ?: "-"}|stat|${lancapStat.ifEmpty { "-" }}|hist_added|$histAdded"
                 out += "NET|state|${wallpad.state.ordinal}|${wallpad.state}|packets|${wallpad.packets}|bad|${wallpad.badBytes}"
                 out += "NET|ip|${wallpad.ip}|rssi|${wallpad.rssi}|ew11|${config.ew11Host}:${config.ew11Port}"
+                out += "NET|rs|${if (wallpad.rs) 1 else 0}|live|${if (wallpad.rsLive) 1 else 0}|state|${wallpad.rsState.ifEmpty { "-" }}|tx|${if (wallpad.rsTx) 1 else 0}"
                 out += "NET|done"
             }
             line == "DEV" -> {
                 val w = wallpad
                 out += "DEV|gas|${if (w.gas.seen) 1 else 0}|closed_ms_ago|${if (w.gas.closedAt != 0L) nowMs() - w.gas.closedAt else 0}"
-                out += "DEV|command|state|${w.command.state.ordinal}|kind|${w.command.kind.ordinal}|target|${w.command.target}|value|${w.command.value}|attempts|${w.command.attempts}|queued|${w.queue.size}"
+                out += "DEV|command|state|${w.command.state.ordinal}|kind|${w.command.kind.ordinal}|target|${w.command.target}|value|${w.command.value}|attempts|${w.command.attempts}|queued|${w.queue.size}|reason|${w.command.reason.ifEmpty { "-" }}"
                 w.queue.forEachIndexed { i, q -> out += "DEV|queue|$i|kind|${q.kind.ordinal}|target|${q.target}|value|${q.value}" }
                 w.zones.forEachIndexed { i, z -> if (z.seen) out += "DEV|heat|${i + 1}|on|${if (z.on) 1 else 0}|set|${z.set}|current|${z.current}" }
                 w.lights.forEachIndexed { i, l -> if (l.seen) out += "DEV|light|${i + 1}|${l.count}|%02X".format(l.bits) }

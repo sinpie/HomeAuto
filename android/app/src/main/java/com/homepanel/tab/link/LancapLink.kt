@@ -47,7 +47,8 @@ class LancapLink(private val net: NetworkInfo) {
             s.startsWith("CAPS|") || s.startsWith("STAT|") ||   // LANcap's features (after PING) and its own state
             s.startsWith("CALLER|") || s.startsWith("HIST|") ||   // a call's caller address; the stored history (HIST|<since>)
             s.startsWith("ELOG|") || s.startsWith("EDAY|") || s.startsWith("ENERGY|") ||   // energy page (readings, day starts, months)
-            s.startsWith("NOTICE|")   // complex notices (list, title and body pieces, NEW)
+            s.startsWith("NOTICE|") ||   // complex notices (list, title and body pieces, NEW)
+            s.startsWith("RS|")   // the RS485 bus read by LANcap (state, packet pairs, command results)
 
         // Intercom relay commands (LANcap stage 2, LANcap/ebyte/INTERCOM_RELAY.md section 9). Approved by the user
         // 2026-12-08: answer a lobby call ringing on this panel, open that lobby door, hang up. Sent only from here.
@@ -59,6 +60,13 @@ class LancapLink(private val net: NetworkInfo) {
         fun noticeGetCommand(kind: String, id: String): String? =
             if ((kind == "all" || kind == "own") && id.length in 1..12 && id.all { it in '0'..'9' }) "NOTICE|GET|$kind|$id" else null
         const val HANGUP_COMMAND = "HANGUP"
+        // The wallpad RS485 bus through LANcap (LANcap/ebyte/WALLPAD_PROXY.md 7.4): subscribe to its packets, and
+        // one device command (body without the checksum; LANcap checks it against the approved list again, finds the
+        // bus slot and retries). Called only by WallpadLink, with the packets its builders made.
+        fun rsSubCommand(on: Boolean) = "RS|SUB|${if (on) 1 else 0}"
+        fun rsCommand(id: Int, body: IntArray): String? =
+            if (id in 1..99_999_999 && body.size in 3..9 && body.all { it in 0..255 })
+                "RS|C|$id|${toHex(ByteArray(body.size) { body[it].toByte() })}" else null
 
         // Wi-Fi profile for LANcap (LANcap/ebyte/WIFI_SETUP.md section 2.1): a line holds at most 63 bytes, so the
         // profile goes in pieces: WIFI|BEGIN, WIFI|SSID|<hex> .., WIFI|PSK|<hex> .., WIFI|APPLY|<ssid bytes>|<psk bytes>.

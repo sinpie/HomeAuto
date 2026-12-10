@@ -654,7 +654,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             else drawRoom(i, 224f + (i % 2) * 396f, 126f + (i / 2) * 204f, 380f, 190f, false)
         }
         val msg = if (c.demo) "체험 모드: 예시 값입니다" else if (c.wallpadLive()) "월패드에서 읽은 값 · 켜기/끄기와 설정 온도를 바꿀 수 있습니다"
-            else "${c.wallpadStatusText()} · EW11 ${c.config.ew11Host.ifEmpty { "-.-.-.-" }}"
+            else "${c.wallpadStatusText()} · RS485 ${c.busSourceText()}"
         p.fitText(contentX, if (portrait) 880f else 548f, contentW, msg, if (c.demo) WARN else FAINT, Font.CAPTION)
     }
 
@@ -1002,10 +1002,12 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         // wallpad: RS485 (EW11), LANcap and the wallpad itself (-.-.-.- = not known yet)
         val lc = c.lancapStatus
         val ws = c.wallpad
-        val top = arrayOf("RS485 ${c.config.ew11Host.ifEmpty { "-.-.-.-" }}",
+        val top = arrayOf("RS485 ${c.busSourceText()}",
             "LANcap ${if (lc.connected) lc.peer else "-.-.-.-"}", "월패드 ${c.wallpadAddr.ifEmpty { "-.-.-.-" }}")
         val bottom = arrayOf(
-            if (ws.state == LinkState.CONNECTED) "${if (ws.rssi != 0) "WiFi ${ws.rssi}dBm" else "WiFi -dBm"} · 패킷 ${ws.packets % 10000}" else c.wallpadStatusText(),
+            if (ws.state != LinkState.CONNECTED) c.wallpadStatusText()
+            else if (ws.rsLive) "${if (ws.rsTx) "읽기·명령" else "읽기만"} · 패킷 ${ws.packets % 10000}"
+            else "${if (ws.rssi != 0) "WiFi ${ws.rssi}dBm" else "WiFi -dBm"} · 패킷 ${ws.packets % 10000}",
             if (lc.connected) "WiFi ${if (c.lancapRssi != 0) "${c.lancapRssi}" else "-"}dBm · 패킷 ${lc.lines % 10000}"
             else if (c.lancapMissingLong()) "3분 넘게 없음" else if (lc.enabled) "연결 대기" else "꺼짐", "")
         val ink = intArrayOf(if (c.wallpadLive()) ACCENT else MUTED, if (lc.connected) ACCENT else MUTED, if (c.wallpadAddr.isNotEmpty()) TEXT else FAINT)
