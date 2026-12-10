@@ -69,11 +69,14 @@ const WallpadSnapshot& devices();
 bool inside(int x,int y,int bx,int by,int w,int h);
 int navPages(int* out);
 void recViewerClose();
+bool recPlayCall(uint64_t clip);
+bool recHas(uint64_t clip);
 bool controlVisible();
 bool energyVisible();
 uint32_t deviceSignature();
 struct Office { bool calling=false, pending=false; uint32_t requestedAt=0, startedAt=0, failedAt=0; } office;
-struct Ring { uint8_t door; uint64_t at; char note[40]; };   // UTF-8 (Hangul 3 bytes), longest "다른 기기에서 문 열림" = 30. e.g. "1234 · 18:32", "월패드에서 받음"
+struct Ring { uint8_t door; uint64_t at; char note[40]; uint64_t clip; };   // clip: its recording's id (0: none)
+//   // UTF-8 (Hangul 3 bytes), longest "다른 기기에서 문 열림" = 30. e.g. "1234 · 18:32", "월패드에서 받음"
 Ring rings[8];
 int ringCount = 0, activeRing = -1;
 bool activeFromLancap = false;   // the popup is a LANcap lobby call: it closes when the call is answered elsewhere or ends
@@ -290,7 +293,9 @@ void lancapDoor(const char* s) {
     videoStart();   // the door station's camera, while it rings
     if(clockReady()) {   // its first 30 s go to the SD card (clip.cpp); the file name is the time it rang
       struct timeval tv; gettimeofday(&tv, nullptr);
-      clipArm(uint64_t(tv.tv_sec) * 1000 + uint64_t(tv.tv_usec / 1000));
+      const uint64_t id = uint64_t(tv.tv_sec) * 1000 + uint64_t(tv.tv_usec / 1000);
+      clipArm(id);
+      if(Ring* r = doorCallEntry()) r->clip = id;   // the calls page plays it from this entry
     }
     return;
   }
@@ -2179,6 +2184,8 @@ void drawCalls() {
     if(rings[i].note[0]) text(322 + textWidth(doorNames[rings[i].door], FONT_BODY) + 14, y+24, rings[i].note, MUTED, FONT_CAPTION);
     char ago[24]; formatAgo(ago, sizeof(ago), rings[i].at);
     rightText(968, y+22, ago, MUTED, FONT_CAPTION);
+    if(rings[i].clip && recHas(rings[i].clip))   // a tap on the row plays it
+      rightText(968 - textWidth(ago, FONT_CAPTION) - 16, y+22, "녹화", ACCENT, FONT_CAPTION);
   }
 }
 
@@ -2511,6 +2518,8 @@ uint32_t perfRenderUs = 0, perfRenderMaxUs = 0, perfLoopGapMaxMs = 0, perfLoopAt
 constexpr int REC_ROWS = 6, REC_ROW_Y = 116, REC_ROW_H = 64;
 struct RecScreen {
   bool open = false, viewer = false;
+  bool direct = false;          // the viewer was opened from the calls page: closing it goes back there
+  int index = 0;                // the viewer's entry, counted from the newest
   int skip = 0;                 // rows before this page
   ClipEntry rows[REC_ROWS]; int count = 0;
   ClipEntry shown = {};         // the viewer's entry
@@ -2527,6 +2536,35 @@ void recLoad() {
 void recOpen() { rv = RecScreen(); rv.open = true; recLoad(); rv.sig = recSignature(); }
 void recViewerClose() { if(rv.viewer) clipViewClose(); rv.viewer = false; }
 void recClose() { recViewerClose(); rv.open = false; }
+// The viewer on entry `index` (newest = 0): the clip plays at once, a screenshot whose clip is gone is shown.
+void recShow(const ClipEntry& e, int index) {
+  rv.shown = e; rv.index = index; rv.viewer = true; rv.viewSeq = 0;
+  if(e.videoBytes) clipPlay(e.id); else clipShowPhoto(e.id);
+}
+bool recStep(int delta) {   // the viewer's 이전 (newer) / 다음 (older)
+  ClipEntry e;
+  if(rv.index + delta < 0 || clipList(&e, 1, rv.index + delta) < 1) return false;
+  recShow(e, rv.index + delta);
+  return true;
+}
+int recFind(uint64_t clip, ClipEntry& out) {   // its place in the list, -1: not on the card (yet)
+  ClipEntry e[8];
+  for(int skip = 0; skip < 64; skip += 8) {
+    const int n = clipList(e, 8, skip);
+    for(int i = 0; i < n; ++i) if(e[i].id == clip) { out = e[i]; return skip + i; }
+    if(n < 8) break;
+  }
+  return -1;
+}
+bool recHas(uint64_t clip) { ClipEntry e; return recFind(clip, e) >= 0; }
+bool recPlayCall(uint64_t clip) {   // from a row of the calls page
+  ClipEntry e;
+  const int index = recFind(clip, e);
+  if(index < 0) return false;
+  recOpen(); rv.direct = true;
+  recShow(e, index);
+  return true;
+}
 void recWhen(char* out, size_t n, uint64_t id) {
   const time_t t = time_t(id / 1000);
   struct tm lt; localtime_r(&t, &lt);
@@ -2587,6 +2625,9 @@ void drawRecordingViewer() {
   else if(v == VIEW_PHOTO) snprintf(state, sizeof(state), rv.shown.videoBytes ? "첫 화면 사진" : "사진만 남음 (영상은 지워짐)");
   else state[0] = 0;
   text(744, 80, state, MUTED, FONT_CAPTION);
+  ClipEntry probe;
+  button(744, 290, 126, 64, "이전", WHITE, 34, rv.index > 0 ? TEXT : FAINT);
+  button(882, 290, 126, 64, "다음", WHITE, 34, clipList(&probe, 1, rv.index + 1) > 0 ? TEXT : FAINT);
   if(rv.shown.videoBytes)
     button(744, 380, 264, 64, v == VIEW_PLAYING ? "사진 보기" : v == VIEW_PAUSED_END ? "다시 재생" : "영상 재생",
            ACCENT, 256, ON_ACCENT);
@@ -2600,7 +2641,9 @@ void recTap(int x, int y) {
       if(clipViewState(seq, pos, dur) == VIEW_PLAYING) clipShowPhoto(rv.shown.id); else clipPlay(rv.shown.id);
       return;
     }
-    if(inside(x, y, 744, 470, 264, 64)) { flash(744, 470, 264, 64); recViewerClose(); }
+    if(inside(x, y, 744, 290, 126, 64)) { if(recStep(-1)) flash(744, 290, 126, 64); return; }
+    if(inside(x, y, 882, 290, 126, 64)) { if(recStep(1)) flash(882, 290, 126, 64); return; }
+    if(inside(x, y, 744, 470, 264, 64)) { flash(744, 470, 264, 64); if(rv.direct) recClose(); else recViewerClose(); }
     return;
   }
   if(inside(x, y, 24, 26, 120, 56)) { flash(24, 26, 120, 56); recClose(); return; }
@@ -2614,8 +2657,7 @@ void recTap(int x, int y) {
     const int y0 = REC_ROW_Y + i * REC_ROW_H;
     if(inside(x, y, 12, y0, 1000, REC_ROW_H)) {
       flash(12, y0, 1000, REC_ROW_H);
-      rv.shown = rv.rows[i]; rv.viewer = true; rv.viewSeq = 0;
-      clipShowPhoto(rv.shown.id);
+      recShow(rv.rows[i], rv.skip + i);
       return;
     }
   }
@@ -2753,6 +2795,10 @@ void tap(int x,int y) {
     else if(inside(x,y,624,348,376,184)) page = CALLS;
   } else if(page==CALLS) {
     if(inside(x,y,820,134,160,48)) { flash(820,134,160,48); recOpen(); }
+    else for(int i = 0; i < std::min(ringCount, 5); ++i) {   // a call with a recording: play it
+      const int y0 = 192 + i*66;
+      if(inside(x, y, 224, y0, 776, 66) && rings[i].clip && recPlayCall(rings[i].clip)) { flash(240, y0 + 2, 744, 62); break; }
+    }
   } else if(page==ENERGY) {
     energyTap(x, y);
   } else if(page==SETTINGS) {
