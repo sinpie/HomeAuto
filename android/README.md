@@ -119,6 +119,7 @@ LANcap이 공동현관 통화(H.323)와 단지 서버의 입차 알림을 보고
 - 첫 그림은 그 호출의 사진으로 저장(`files/calls/v<시각>.jpg`). 팝업을 먼저 닫아도 첫 그림까지는(최대 20초) 받음.
 - `DOOR|talk|<장치>|wallpad`(월패드가 받음)·`DOOR|open|…`(문 열림): 팝업을 닫고 알림. `DOOR|end`: 팝업 닫기.
 - `CAR|in|<hh:mm>|<번호 끝 4자리>`: 기록에 "차량 입차"로 추가(팝업 없음, 메뉴 점 표시).
+- 홈 화면의 방문 호출 카드는 문마다 마지막 호출 시각을 기록 파일에서 읽음(앱을 다시 시작해도 "기록 없음"이 되지 않음, 2026-12-10).
 - "방문 호출" 페이지: 방문 호출·차량 입차를 최신순으로 쌓음(앱 재시작 뒤에도 유지, 최대 2000개(2026-12-09 사용자 요청, 사진 약 22 MB), 페이지 넘김, 페이지 번호를 누르면 첫 페이지).
   시작할 때 기록이 가리키지 않는 사진·녹화·`.tmp`는 지움(기록 파일을 전부 읽었을 때만).
   사진이 있는 줄을 누르면 크게 봄. 월패드에서 받음/문 열림이면 줄에 표시.
@@ -145,24 +146,38 @@ LANcap이 공동현관 통화(H.323)와 단지 서버의 입차 알림을 보고
     호출을 시간 순서 자리에 넣음. 같은 국번 90초 안의 기록은 같은 호출로 보고 빈 칸(발신 주소, 결과)만 채움. epoch 0(보드 시계 동기 전)은 건너뜀.
   - `CALLER|<국번>|<주소>`(`DOOR|ring` 다음): 그 호출 기록에 발신 주소를 남기고 기록 줄에 "발신 …"으로 표시. 기록 파일의 V 줄 8번째 칸.
   - `STAT|<가동 초>|<월패드>|<브로커>`: 보관만(디버그 `NET`의 `stat`).
+  - `DOOR|idle`(접속 직후, LANcap에 통화가 없을 때 한 번): 이전 링크에서 남은 LANcap 호출 팝업·통화를 닫음
+    (버스로 온 세대 현관 벨 팝업은 그대로). 단위 시험으로 확인, 실제 남은 팝업으로는 미확인.
+  - 실제 LANcap이 보낸 CAPS(2026-12-10): `relay,video,hist,stat,anycall,energy,notice,elog,eday`.
   - 받기는 문 번호 없는 호출(경비실 등)도 가능, **문 열기는 RING 번호 1·2(공동현관)일 때만**. 국번 `?`는 받기 안 보냄.
   - "통화"를 누르면 영상 링크(음성이 지나감)가 LIVE가 된 뒤 `ANSWER`를 보냄. 3초 안에 안 되면 보내지 않고 "영상 연결이 안 되어 받을 수 없습니다".
     `ANSWER`에 10초 동안 답이 없으면 `HANGUP`을 보내고 포기(늦은 OK로 공동현관이 빈 탭에 연결되지 않게).
   - 통화 중 다른 벨(세대 현관 등)은 기록과 알림만(통화 화면·음성 유지).
-- **에너지 페이지(사용자 요청 2026-12-10, LANcap 줄 초안, CAPS의 `elog`·`eday`·`energy`)**: 메뉴 "에너지".
+- **에너지 페이지(사용자 요청 2026-12-10, CAPS의 `elog`·`eday`·`energy`, 자료는 `core/EnergyLog.kt`)**: 메뉴 "에너지".
+  LANcap이 월패드 대신 단지 서버의 에너지 페이지를 읽어(읽기만, 승인 2026-12-10) 10분마다 표본을 보냄.
   - 위: 항목(전기·가스·수도·온수·난방) 선택, 오늘 사용(자정 전 마지막 표본 대비), 최근 속도(서버 값이 바뀐 마지막 두 시각 사이의 증가 ÷ 시간,
     **서버 갱신 시각 기준**, 같은 값이 다시 오면 0이 아니라 "갱신 없음"), 검침값과 새 값을 처음 본 시각.
   - 아래: 이번 달 누적 선그래프(1일 0시 = `ENERGY|<이번 달>`의 검침량 − 사용량, 날마다 `EDAY` 첫 검침량, 지금 = 최신 `ELOG`).
     1일~첫 EDAY는 회색 점선(추정). 월말 예상(주황 점선) = 지금 누적 + 일평균 × (말일 24시 − 지금, 일 단위 소수).
     일평균 = 오늘부터 7일 전까지의 EDAY 중 가장 새것과 가장 오래된 것의 차이 ÷ 그 날 수(2일 이상, 아니면 "자료 부족"). 지난달 사용량은 회색 가로선.
-  - 난방 단위는 "㎥?"(미확인). 요청: 접속(CAPS)마다 `ELOG|<가진 최신 epoch>`, `EDAY|<가진 최신 날>`, `ENERGY|이번 달` → 답(END/FAIL) 뒤 `ENERGY|지난달`
-    (한 번에 하나, `FAIL|busy`는 10초 뒤 한 번 다시). 디버그: `ELOG`(상태), `DEMO|1`(체험 자료로 화면 보기).
-  - 링크가 며칠씩 유지되므로 30분마다 빠진 것만 다시 물음: 오늘의 EDAY가 없으면 `EDAY|<가진 최신 날>`, 이번 달·지난달 ENERGY가 없으면 그 달 (지난달 값을 그 달이 끝나기 전에 받았으면 달이 바뀐 뒤 다시 물음: 그때까지의 사용량일 뿐이므로). 체험 모드를 끄면 LANcap에 다시 접속함(체험 중에 버린 CAPS·표본·통화 상태를 새로 받음)
-    (LANcap은 새 ELOG 표본만 스스로 보냄). 검침량이 줄어든 구간(계량기 교체 등)에서는 일평균·월말 예상을 내지 않음.
+    그래프 위 요약: "이번 달 <누적> · 월말 예상 <값> · 지난달 <값>".
+  - 난방 단위는 "㎥?"(미확인).
+  - 요청 규칙:
+    - 접속(CAPS)마다 `ELOG|<가진 최신 epoch>`. 그 뒤 새 표본은 LANcap이 스스로 보냄.
+    - 접속 직후와 그 뒤 30분마다(링크가 며칠씩 유지됨) 빠진 것만 물음: 오늘의 EDAY가 없으면 `EDAY|<가진 최신 날>`,
+      이번 달·지난달 ENERGY가 없으면 그 달.
+    - 지난달 값을 그 달이 끝나기 전에 받았으면(그때까지의 사용량일 뿐) 달이 바뀐 뒤 다시 물음.
+    - ENERGY는 한 번에 하나(답 END/FAIL 또는 15초 뒤 다음). `FAIL|busy`는 10초 뒤 한 번만 다시. 기다리는 달이 아닌 답은 버림.
+  - 검침량이 줄어든 구간(계량기 교체 등)에서는 일평균·월말 예상을 내지 않고, 그래프 선은 축 아래로 내려가지 않음.
+  - 자료는 메모리에만 둠(표본 600개, 날 70개): 앱을 다시 시작하면 LANcap에서 다시 받음.
+  - 체험 모드를 끄면 LANcap에 다시 접속함(체험 중에는 LANcap 줄을 버리므로 CAPS·표본·통화 상태를 새로 받음, 실기기 확인 2026-12-10).
+  - 디버그: `ELOG`(상태), `DEMO|1`(체험 자료로 화면 보기).
   - "오늘 사용"은 자정 전 표본이나 오늘의 EDAY가 없으면 첫 표본부터 세고 "hh:mm 이후 (기록 시작)"으로 표시.
   - 공지(`NOTICE|…`)는 화면이 아직 없음: 디버그 `NOTICE|LIST`, `NOTICE|GET|all|<id>`, `NOTICES`(받은 원문)로만 확인.
-  - 실제 LANcap 자료로 확인(2026-12-10, 가로 화면): ELOG 실시간 표본, ENERGY 두 달, NOTICE 목록·본문. EDAY와 월말 예상은 자료가 쌓인 뒤 확인 필요.
-    세로 화면 배치는 실기기 미확인.
+  - 실제 LANcap 자료로 확인(2026-12-10, 가로 화면): ELOG 실시간 표본, ENERGY 두 달, NOTICE 목록·본문, 몇 시간 연결 유지 동안 거절 0줄.
+  - **확인 못 함**: EDAY와 월말 예상(LANcap이 2026-12-11 00시부터 쌓음, 2일 이상 필요), 30분 갱신과 달이 바뀐 뒤 재조회(단위 시험만),
+    세로 화면 배치.
+  - 관찰(2026-12-10): 단지 서버의 전기 검침값이 06:49~14:02 동안 그대로였음(서버가 드물게 갱신) → 그동안 "오늘 사용 0.0", "갱신 없음".
 - 시험: `link/LancapPeerTest`, `CallFlowTest`, `VideoPeerTest`가 127.0.0.1의 가짜 LANcap(`FakeLancap.kt`, 시험 키)과 실제 TCP로
   조각난 줄·폭주·순번 오류·재생·긴 줄·다른 키·재접속·받기/문 열기/끊기·재접속 중 통화 유지·새 줄들을 확인.
 - 가상 연동 시험(2026-12-08): LANcap 작업 트리의 `lancap-events`(브리지 방식, `INTERCOM_RELAY=1`)를 WSL 네트워크 네임스페이스에서
@@ -179,7 +194,8 @@ LANcap이 공동현관 통화(H.323)와 단지 서버의 입차 알림을 보고
   - 끊긴 링크를 `RETRY_MS`(5초) 뒤에 다시 붙여 LANcap의 5초 유예를 넘김 → 방금 끊긴 LANcap에 바로 다시 붙음.
   - 통화 중 영상(=음성) 링크가 다시 연결되지 않음 → 2초마다 다시 붙음.
   - 링크가 끊긴 동안 `DOOR|end`를 놓치면 팝업이 남음 → 다시 붙은 뒤 3초 안에 `RES|ANSWER|OK`가 없으면 끝난 통화로 닫음.
-  남은 한계: 울리기만 하는 팝업(받기 전)에서 링크가 끊겨 `DOOR|end`를 놓치면 팝업 시간 초과(180초)까지 남음.
+  울리기만 하는 팝업(받기 전)에서 링크가 끊겨 `DOOR|end`를 놓친 경우: 다시 붙은 뒤 `DOOR|idle`이 오면 닫음(2026-12-10).
+  `DOOR|idle`을 보내지 않는 옛 LANcap에서는 팝업 시간 초과(180초)까지 남음.
 - 실기기 확인(2026-12-07): PC 가짜 영상 서버(시험 H.263 CIF 15fps, `adb reverse`)로 팝업 영상(6초 144장)·사진 저장·
   `DOOR|talk` 팝업 닫기·`CAR|in` 기록·사진 크게 보기·재설치 뒤 기록 유지, 가로·세로. **실제 공동현관 호출로는 아직 확인 못 함.**
 
@@ -246,12 +262,15 @@ py -3 tools\android_panel.py shot shot.png
 
 | 명령 | 응답 |
 |---|---|
-| `NET` | `NET|mode|android`, `NET|lancap|…`, `NET|state|…`, `NET|ip|<탭 IP>|rssi|…|ew11|…`, `NET|done`. P4와 형식이 다름(`NET SCAN`·WiFi 끊김 이유·`NET|loc` 없음) |
+| `NET` | `NET|mode|android`, `NET|lancap|…|lines|…|rejected|…|sessions|…|caps|<기능 목록>|stat|…|hist_added|…`, `NET|state|…`, `NET|ip|<탭 IP>|rssi|…|ew11|…`, `NET|done`. P4와 형식이 다름(`NET SCAN`·WiFi 끊김 이유·`NET|loc` 없음) |
 | `DEV` / `ASSETS` | P4와 같은 형식 |
 | `AUTOSTART` | `ready` 또는 `needs_overlay_permission` |
 | `PERF` | 그리기 시간(마지막·최대)·프레임 수·힙·구간별 최대(`PERF\|section\|이름\|max_us\|n`: nav, page_*, sun_moon, hourly, weekly, moon, ring ..). 최댓값 초기화 |
 | `STATE` | `page`·`demo`·`elev`·`dir`·`calling`·`pending`·`ring`·`weather`·`place`·`wallpad_addr`·`lancap_rssi`·`bridge`·`lancap`·`dimmed`·`wakes`·`ghosts`·`ring_station`·`video`(IDLE/CONNECTING/LIVE/ENDED/FAILED)·`frames`·`photo`·`calls`·`ringtone`(벨소리 울림)·`talk`(NONE/ANSWERING/TALKING)·`hangup_s`(자동 끊기까지 초, -1 없음)·`talk_error`·`wifi_lock`(WiFi 저지연 잠금 잡음) |
 | `CALLS` | 최근 기록 8개(`CALLS|V|<epoch ms>|<문>|<장치>|<결과>|<사진>|<녹화>`, `CALLS|C|<epoch ms>|in|<hh:mm>|<4자리>`)와 영상 상태, `CALLS|decoder|<platform:이름/app>|forced_app|…|codecs|<라이브러리 읽힘>|no_picture|<그림 없이 끝난 수>|voice_in|<재생 프레임>|voice_out|<보낸 프레임>|mic|<-/on/no_permission/failed/ended:…>|clip|<-/on/ok/novoice/nopicture/failed:…>|encoder|<H.264 인코더>|clip_bytes|<마지막 녹화 크기>` |
+| `ELOG` | 에너지 자료: `ELOG|state|<-/wait/ok/fail:이유>|samples|<표본 수>|newest|<epoch>|days|<EDAY 수>|supported|<CAPS에 있음>` |
+| `DEMO|1` / `DEMO|0` | 체험 모드 켬 / 끔(설정 화면의 스위치와 같음, 끄면 LANcap에 다시 접속) |
+| `NOTICE|LIST`, `NOTICE|GET|all/own|<id>`, `NOTICES` | 공지 화면이 생길 때까지의 시험용: 단지 서버 공지 목록·본문을 LANcap에 요청(읽기만) / 받은 `NOTICE|…` 원문(최근 80줄) |
 | `VIDEOSOFT|1` / `VIDEOSOFT|0` | 시험용: 다음 호출부터 플랫폼 디코더가 있어도 앱 내장 H.263 디코더를 씀 / 되돌림 |
 | `VIDEOHOST|host:port` | 시험용: 영상 접속 주소를 바꿈(빈 값 = LANcap). 앱을 다시 시작하면 사라짐 |
 | `LANCAPHOST|host:port` | 시험용: LANcap 이벤트 링크를 비콘 대신 이 주소로(가짜 LANcap + `adb reverse`), 빈 값 = 비콘. 앱을 다시 시작하면 사라짐 |
@@ -274,12 +293,19 @@ py -3 tools\android_panel.py shot shot.png
 | `core/WifiSetup.kt` | LANcap Wi-Fi 설정 흐름(입력·주변 목록·설정 망·확인) |
 | `link/VideoLink.kt` | LANcap 호출 영상(TCP 8893)·H.263 디코딩(플랫폼 또는 앱)·음성 재생과 마이크 음성 보내기 |
 | `link/NativeCodecs.kt`, `cpp/` | 앱 내장 코덱: G.723.1(LGPL 2.1), H.263 디코더 (JNI `libhomecodec.so`) |
-| `core/CallLog.kt` | 방문 호출·차량 입차 기록(파일, 사진) |
+| `link/CallRecorder.kt` | 공동현관 통화 녹화(H.264 + AAC → MP4) |
+| `core/CallLog.kt` | 방문 호출·차량 입차 기록(파일, 사진·녹화, 1 GB 규칙) |
+| `core/EnergyLog.kt` | 에너지 표본·날 시작 값·월 사용량 보관과 계산(오늘 사용, 최근 속도, 월 그래프, 월말 예상) (`energy.cpp`) |
+| `core/Config.kt`, `core/SkyWork.kt` | 앱 전용 저장소의 설정, 해·달 경로와 식 계산 작업 |
 | `weather/Weather.kt`, `weather/MapTiles.kt` | Open-Meteo·IP 위치·지명 검색, Esri 지도 타일 (`weather.cpp`, `geo_map.cpp`) |
 | `astro/` | 해·달·행성·식 계산 (`astro.cpp`) |
 | `ui/Painter.kt`, `ui/Screens.kt`, `ui/MapView.kt`, `ui/MoonRender.kt` | 그리기 (`gfx.cpp`, 화면 함수들) |
 | `ui/PanelScreen.kt` | Compose 캔버스·터치(탭은 손을 뗄 때, 끌기·두 손가락 확대) |
 | `DebugServer.kt`, `MainActivity.kt` | 디버그 포트, 창(화면 켜짐·막대 숨김·밝기)·WiFi 잠금 |
+| `Chime.kt`, `BootReceiver.kt`, `AndroidNet.kt` | 벨소리, 부팅 뒤 자동 시작, 네트워크 상태·Wi-Fi 검색 |
+
+단위 시험(`app/src/test`, 93개, 2026-12-10 모두 통과): 버스 틀·명령, LANcap 링크(가짜 LANcap과 실제 TCP), 통화 흐름, 영상 링크,
+Wi-Fi 설정, 에너지 계산, 천문 계산, 벨소리.
 
 - 화면 자원(아이콘 128px 흰색 알파 PNG, 달 지도 `moon.bin`, 배경)은 `py -3 tools\make_android_assets.py`로 P4와 같은
   그리기 코드에서 만듭니다.
