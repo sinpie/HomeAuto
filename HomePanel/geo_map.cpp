@@ -77,6 +77,9 @@ size_t download(const char* url, uint8_t* buf, size_t cap) {
   NetworkClient* stream = http.getStreamPtr();
   if(!stream) { http.end(); tls.stop(); setError("지도 받기 중단"); return 0; }
   const int total = http.getSize();
+  // No length (chunked or close-delimited): the raw stream would carry chunk headers and a kept-alive connection would
+  // spin for the full 8 s. The tile servers send a length; anything else is refused quickly.
+  if(total <= 0) { http.end(); tls.stop(); setError("지도 응답 형식 오류"); return 0; }
   size_t got = 0;
   const uint32_t start = millis();
   while((total < 0 ? (http.connected() || stream->available()) : got < size_t(total)) && millis() - start < 8000) {

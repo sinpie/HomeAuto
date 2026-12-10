@@ -10,6 +10,8 @@
 #include <esp_heap_caps.h>
 #include <algorithm>
 #include "h263.h"
+#include "clip.h"
+#include "lancap_proto.h"
 #include <esp_wifi.h>
 #include <esp_hosted.h>
 #include <freertos/queue.h>
@@ -83,6 +85,19 @@ constexpr uint8_t CMD_PER_WINDOW = 8;
 struct Pace { CommandKind kind; uint8_t target; uint32_t lastAt, windowAt; uint8_t count; };
 Pace paces[12] = {};
 void startQueuedLocked();
+
+// The bus through LANcap (lancap_proto.h "RS485 bus"): while LANcap's CAPS lists "rs" the EW11 socket stays closed,
+// the lancap task feeds RS|P pairs to the parser below and the link task sends commands as RS|C lines.
+constexpr uint32_t RS_SILENT_MS = 45000;      // RS|S comes every 30 s
+constexpr uint32_t RS_RESULT_MS = 20000;      // LANcap answers a command within 15 s
+volatile bool rsMode = false;                 // subscribed (set by the lancap task)
+volatile bool rsActive = false;               // the link task took the bus from LANcap (below); else the EW11
+volatile uint8_t rsState = RS_OFF;
+volatile uint32_t rsSeenAt = 0;               // millis() of the last RS|S or RS|P
+volatile bool rsTx = false;                   // LANcap sends commands (RSBUS_TX)
+uint32_t rsCmdId = 0, rsWantId = 0;           // link task
+uint32_t rsResultId = 0; uint8_t rsResult = 0;   // under lock: 1 ok, 2 fail
+char rsWhy[12] = "";                          // under lock: the last failure's reason
 
 void startWifi() {
   ownDisconnect = true;  // the reason-8 event this causes is not the failure we want to see
@@ -444,9 +459,56 @@ void wifiService() {
   }
 }
 
+// RS mode: the running command goes out once as RS|C (LANcap retries on the bus), then its RS|R is awaited.
+void rsCommandStep() {
+  if(!cmdRequested && shared.queued) {
+    portENTER_CRITICAL(&lock);
+    if(!cmdRequested) startQueuedLocked();
+    portEXIT_CRITICAL(&lock);
+  }
+  if(!cmdRequested) return;
+  portENTER_CRITICAL(&lock);
+  const bool waiting = shared.command.state == CMD_SENDING;
+  const uint8_t attempts = shared.command.attempts;
+  const uint32_t startedAt = shared.command.at;
+  const uint8_t result = rsResultId == rsWantId ? rsResult : 0;
+  if(!waiting) cmdRequested = false;
+  portEXIT_CRITICAL(&lock);
+  if(!waiting) return;
+  const uint32_t now = millis();
+  auto finish = [&](bool ok) {
+    portENTER_CRITICAL(&lock);
+    CommandStatus& cmd = shared.command;
+    cmd.state = ok ? CMD_DONE : CMD_FAILED; cmd.at = now;
+    if(ok && cmd.kind == CMD_GAS_CLOSE) { shared.gas.seen = true; shared.gas.at = now; shared.gas.closedAt = uint64_t(esp_timer_get_time() / 1000); }
+    cmdRequested = false;
+    portEXIT_CRITICAL(&lock);
+  };
+  if(attempts == 0) {   // not sent yet (LANcap's command queue may be full for a moment)
+    if(now - startedAt > CMD_TOTAL_MS) { finish(false); return; }
+    char line[2 * LANCAP_RS_PACKET_MAX + 24];
+    rsCmdId = rsCmdId % 99999999u + 1;
+    const size_t n = lancapRsCommand(rsCmdId, cmdPacket, size_t(cmdLength - 1), line, sizeof(line));   // without the checksum
+    if(!n) { finish(false); return; }
+    portENTER_CRITICAL(&lock);
+    rsWantId = rsCmdId; rsResult = 0; rsResultId = 0;
+    portEXIT_CRITICAL(&lock);
+    if(lancapSend(line)) {
+      cmdSentAt = now;
+      portENTER_CRITICAL(&lock);
+      ++shared.command.attempts;
+      portEXIT_CRITICAL(&lock);
+    }
+    return;
+  }
+  if(result) finish(result == 1);
+  else if(now - cmdSentAt > RS_RESULT_MS) finish(false);   // no RS|R: the outcome is unknown, shown as failed
+}
+
 void linkTask(void*) {
   NetworkClient client;
   uint32_t lastByte = 0;
+  bool wasRs = false;
   WallpadLinkState state = WALLPAD_NOT_CONFIGURED;
   uint32_t stateIp = 0;
   auto publish = [&](WallpadLinkState s, uint32_t ip) {
@@ -475,6 +537,31 @@ void linkTask(void*) {
     const IPAddress ip = localIp();
     if(ip == IPAddress(0,0,0,0)) { failPending(); client.stop(); publish(WALLPAD_NO_IP, 0); vTaskDelay(pdMS_TO_TICKS(500)); continue; }
     updateRssi();
+    // LANcap carries the bus only while its port is open (RS|S up or quiet) and its lines keep coming; a port that
+    // is down or off, or 45 s of silence: the EW11 again (CAPS is not sent again when the port goes mid-connection).
+    const uint8_t rsNow = rsState;
+    if(rsMode && (rsNow == RS_UP || rsNow == RS_QUIET) && millis() - rsSeenAt < RS_SILENT_MS) {
+      if(!wasRs) {
+        rsActive = true;
+        wasRs = true;
+        failPending(); client.stop(); len = 0;
+        portENTER_CRITICAL(&lock);
+        sendSlot = false; justSent = false; queryHead = 0; shared.viaLancap = true;
+        portEXIT_CRITICAL(&lock);
+      }
+      const bool up = rsNow == RS_UP;
+      publish(up ? WALLPAD_CONNECTED : WALLPAD_CONNECTING, uint32_t(ip));
+      if(up) rsCommandStep(); else failPending();
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+    if(wasRs) {   // LANcap no longer carries the bus (link lost, or its CAPS dropped "rs"): the EW11 again
+      wasRs = false; rsActive = false;
+      failPending();
+      portENTER_CRITICAL(&lock);
+      shared.viaLancap = false; queryHead = 0;
+      portEXIT_CRITICAL(&lock);
+    }
     if(client.connected() && millis() - lastByte > SILENT_RECONNECT_MS) client.stop();  // EW11 gone
     if(!client.connected()) {
       publish(WALLPAD_CONNECTING, uint32_t(ip));
@@ -547,7 +634,6 @@ void linkTask(void*) {
 //   A command is sent only on a live, authenticated link and dropped at once if the link breaks: never later.
 namespace {
 constexpr int LANCAP_LINE = 64;               // plaintext event line, NUL included (<= 63 bytes)
-constexpr int LANCAP_FRAME = 192;             // framed line, NUL included (<= 191 bytes; a 63-byte line frames to 172)
 constexpr uint32_t LANCAP_STEP_MS = 5000;     // HELLO and OK must each arrive within this
 constexpr uint32_t LANCAP_SILENT_MS = 30000;  // LANcap pings every 10 s: drop after 30 s without a frame
 constexpr uint32_t LANCAP_RETRY_MS = 5000;    // after a failed or dropped connection
@@ -561,17 +647,10 @@ LancapTx* lancapTx = nullptr;                 // set only while a session is aut
 LancapStatus lancap = {};
 struct LancapLine { char text[LANCAP_LINE]; };
 
-bool lancapEvent(const char* s) {
-  return !strcmp(s, "PING") || !strcmp(s, "ELEVERR") || !strcmp(s, "OFFICEERR") ||
-         !strncmp(s, "ELEV|", 5) || !strncmp(s, "RING|", 5) || !strncmp(s, "OFFICE|", 7) ||
-         !strncmp(s, "WALLPAD|", 8) || !strncmp(s, "SET|", 4) ||
-         !strncmp(s, "WIFI|", 5) ||                               // WIFI|<dBm>: LANcap's own Wi-Fi signal
-         !strncmp(s, "DOOR|", 5) || !strncmp(s, "CAR|", 4) ||    // lobby door calls, car alerts
-         !strncmp(s, "RES|ANSWER|", 11) || !strncmp(s, "RES|OPEN|", 9);   // results of ANSWER / OPEN
-}
 void lancapSet(bool connected, uint32_t peer) {
   portENTER_CRITICAL(&lock);
   lancap.connected = connected; lancap.peer = peer;
+  if(connected) ++lancap.sessions;
   portEXIT_CRITICAL(&lock);
 }
 void lancapCount(bool accepted) {
@@ -601,36 +680,33 @@ bool fromHex(const char* s, size_t hexLen, uint8_t* out) {
   }
   return true;
 }
-void toHex(const uint8_t* b, size_t n, char* out) {
-  static const char digits[] = "0123456789abcdef";
-  for(size_t i = 0; i < n; ++i) { out[2*i] = digits[b[i] >> 4]; out[2*i+1] = digits[b[i] & 15]; }
-  out[2*n] = 0;
-}
-bool sameBytes(const uint8_t* a, const uint8_t* b, size_t n) {   // constant time
-  uint8_t d = 0;
-  for(size_t i = 0; i < n; ++i) d |= a[i] ^ b[i];
-  return d == 0;
-}
 void putBE(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+
+// An RS|.. line (lancap task): a status, a packet pair for the bus parser, or a command's result.
+void rsLine(const char* s) {
+  uint8_t q[LANCAP_RS_PACKET_MAX], r[LANCAP_RS_PACKET_MAX];
+  int qn = 0, rn = 0;
+  LancapRsState st; uint32_t n1, n2, id; bool flag; char why[12];
+  if(lancapRsPair(s, q, qn, r, rn)) {
+    rsSeenAt = millis();
+    if(!rsActive) return;
+    handlePacket(q, qn);            // the wallpad's packet first: the reply is read in its context
+    if(rn) handlePacket(r, rn);
+  } else if(lancapRsStatus(s, st, n1, n2, flag)) {
+    rsState = st; rsTx = flag; rsSeenAt = millis();
+  } else if(lancapRsResult(s, id, flag, why, sizeof(why))) {
+    portENTER_CRITICAL(&lock);
+    rsResultId = id; rsResult = flag ? 1 : 2;
+    memcpy(rsWhy, why, sizeof(rsWhy));
+    portEXIT_CRITICAL(&lock);
+  }
+}
 
 // One pad -> LANcap command frame (see the protocol comment). false: not sent.
 bool sendCommand(LancapTx& t, const char* text) {
-  const size_t n = strlen(text);
-  if(n == 0 || n >= size_t(LANCAP_LINE)) return false;
-  const uint32_t seq = ++t.seq;
-  uint8_t ct[LANCAP_LINE], msg[8 + LANCAP_LINE], mac[32];
-  for(size_t b = 0; b * 32 < n; ++b) {
-    uint8_t in[9], ks[32];
-    in[0] = 'P'; putBE(in + 1, seq); putBE(in + 5, uint32_t(b));
-    hmac256(t.kenc, 32, in, 9, ks);
-    for(size_t i = b * 32; i < n && i < b * 32 + 32; ++i) ct[i] = uint8_t(text[i]) ^ ks[i - b * 32];
-  }
-  memcpy(msg, "P2L|", 4); putBE(msg + 4, seq); memcpy(msg + 8, ct, n);
-  hmac256(t.kmac, 32, msg, 8 + n, mac);
-  char hexCt[2 * LANCAP_LINE + 1], hexTag[33], out[2 * LANCAP_LINE + 64];
-  toHex(ct, n, hexCt); toHex(mac, 16, hexTag);
-  const int len = snprintf(out, sizeof(out), "C|%lu|%s|%s\n", (unsigned long)seq, hexCt, hexTag);
-  return t.c->write(reinterpret_cast<const uint8_t*>(out), len) == size_t(len);
+  char out[2 * LANCAP_TEXT_MAX + 48];
+  const size_t len = lancapSeal(text, ++t.seq, t.kenc, t.kmac, out, sizeof(out));
+  return len && t.c->write(reinterpret_cast<const uint8_t*>(out), len) == len;
 }
 // Called while waiting for LANcap's lines: send a queued command, if any.
 void lancapPump() {
@@ -639,86 +715,52 @@ void lancapPump() {
   sendCommand(*lancapTx, cmd);
 }
 
-// One line (without \r\n) within timeoutMs. false: timeout, closed, or longer than cap-1.
-// pump: the event link's reader also sends queued commands meanwhile (only the lancap task may: that client is its own).
-bool readLine(NetworkClient& c, char* buf, int cap, uint32_t timeoutMs, bool pump = true) {
-  int len = 0;
+// A link's reader: TCP data in whatever chunks it comes, lines out (LancapLines). Bytes after a line stay in buf for
+// the next call, or for readExact() on the video link, whose binary records may come in the same chunk as its OK line.
+struct LineReader {
+  LancapLines lines;
+  uint8_t buf[256];
+  int pos = 0, len = 0;
+  void reset() { lines.reset(); pos = len = 0; }
+};
+LineReader eventReader, videoReader;   // the lancap task's, the video task's
+enum ReadResult : uint8_t { READ_LINE, READ_TOO_LONG, READ_FAIL };
+// One line (r.lines.line()) within timeoutMs. pump: the event link's reader also sends queued commands meanwhile
+// (only the lancap task may: that client is its own).
+ReadResult readLine(NetworkClient& c, LineReader& r, uint32_t timeoutMs, bool pump) {
   const uint32_t start = millis();
-  while(millis() - start < timeoutMs) {
-    const int ch = c.read();
-    if(ch < 0) {
-      if(!c.connected()) return false;
-      if(pump) lancapPump();
-      vTaskDelay(pdMS_TO_TICKS(10));
+  for(;;) {
+    while(r.pos < r.len) {
+      const LancapLines::Got g = r.lines.feed(char(r.buf[r.pos++]));
+      if(g == LancapLines::LINE) return READ_LINE;
+      if(g == LancapLines::LINE_TOO_LONG) return READ_TOO_LONG;
+    }
+    if(pump) lancapPump();
+    if(millis() - start >= timeoutMs) return READ_FAIL;
+    const int a = c.available();
+    if(a > 0) {
+      const int got = c.read(r.buf, std::min(a, int(sizeof(r.buf))));
+      r.pos = 0; r.len = got > 0 ? got : 0;
       continue;
     }
-    if(ch == '\r') continue;
-    if(ch == '\n') { buf[len] = 0; return true; }
-    if(len >= cap - 1) return false;
-    buf[len++] = char(ch);
+    if(!c.connected()) return READ_FAIL;
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
-  return false;
 }
 
-// HELLO -> AUTH -> OK. On success the session keys are in kenc/kmac. video: the video link's labels ("VP|", "VL|",
-// "venc|", "vmac|") instead of the event link's, so neither session can stand in for the other.
-bool handshake(NetworkClient& c, uint8_t kenc[32], uint8_t kmac[32], bool video = false) {
-  char line[LANCAP_FRAME];
-  if(!readLine(c, line, sizeof(line), LANCAP_STEP_MS, !video)) return false;
-  if(strncmp(line, "HELLO|LANcap|", 13) || strlen(line + 13) != 16) return false;
-  uint8_t nl[8], np[8], msg[5 + 16], mac[32];
-  if(!fromHex(line + 13, 16, nl)) return false;
+// HELLO -> AUTH -> OK (lancap_proto.h). On success the session keys are in kenc/kmac. video: the video link's labels,
+// so neither session can stand in for the other.
+bool handshake(NetworkClient& c, LineReader& r, uint8_t kenc[32], uint8_t kmac[32], bool video = false) {
+  r.reset();
+  uint8_t nl[8], np[8];
+  if(readLine(c, r, LANCAP_STEP_MS, !video) != READ_LINE || !lancapHello(r.lines.line(), nl)) return false;
   esp_fill_random(np, sizeof(np));
-  // Video labels: "VP|", "VL|", then "venc|", "vmac|" (lower case v, as lancap-events and fake_viewer.py use).
-  auto label = [&](const char* l) {
-    size_t n = 0;
-    if(video) msg[n++] = l[1] == '|' ? 'V' : 'v';
-    memcpy(msg + n, l, strlen(l));
-    return n + strlen(l);
-  };
-  size_t k = label("P|"); memcpy(msg + k, nl, 8); memcpy(msg + k + 8, np, 8);
-  hmac256(lancapKey, 32, msg, k + 16, mac);
-  char hexNp[17], hexMac[33], out[64];
-  toHex(np, 8, hexNp); toHex(mac, 16, hexMac);
-  const int n = snprintf(out, sizeof(out), "AUTH|%s|%s\n", hexNp, hexMac);
-  if(c.write(reinterpret_cast<const uint8_t*>(out), n) != size_t(n)) return false;
-  if(!readLine(c, line, sizeof(line), LANCAP_STEP_MS, !video)) return false;
-  uint8_t got[16];
-  if(strncmp(line, "OK|", 3) || strlen(line + 3) != 32 || !fromHex(line + 3, 32, got)) return false;
-  k = label("L|"); memcpy(msg + k, np, 8); memcpy(msg + k + 8, nl, 8);
-  hmac256(lancapKey, 32, msg, k + 16, mac);
-  if(!sameBytes(mac, got, 16)) return false;                  // not the LANcap that holds our key
-  k = label("enc|"); memcpy(msg + k, nl, 8); memcpy(msg + k + 8, np, 8);
-  hmac256(lancapKey, 32, msg, k + 16, kenc);
-  k = label("mac|"); memcpy(msg + k, nl, 8); memcpy(msg + k + 8, np, 8);
-  hmac256(lancapKey, 32, msg, k + 16, kmac);
-  return true;
-}
-
-// E|<seq>|<ct>|<tag> -> plaintext in out. false: wrong seq, bad tag, malformed or not printable.
-bool openFrame(const char* line, uint32_t seq, const uint8_t kenc[32], const uint8_t kmac[32], char* out, size_t cap) {
-  if(strncmp(line, "E|", 2)) return false;
-  char* end = nullptr;
-  const unsigned long s = strtoul(line + 2, &end, 10);
-  if(end == line + 2 || *end != '|' || s != seq) return false;
-  const char* ct = end + 1;
-  const char* bar = strchr(ct, '|');
-  if(!bar || strlen(bar + 1) != 32) return false;
-  const size_t n = size_t(bar - ct) / 2;
-  if(size_t(bar - ct) % 2 || n == 0 || n >= cap) return false;
-  uint8_t msg[8 + LANCAP_LINE], tag[16], mac[32];
-  if(!fromHex(ct, n * 2, msg + 8) || !fromHex(bar + 1, 32, tag)) return false;
-  memcpy(msg, "L2P|", 4); putBE(msg + 4, seq);
-  hmac256(kmac, 32, msg, 8 + n, mac);
-  if(!sameBytes(mac, tag, 16)) return false;                  // checked before decrypting
-  for(size_t b = 0; b * 32 < n; ++b) {
-    uint8_t in[8], ks[32];
-    putBE(in, seq); putBE(in + 4, uint32_t(b));
-    hmac256(kenc, 32, in, 8, ks);
-    for(size_t i = b * 32; i < n && i < b * 32 + 32; ++i) out[i] = char(msg[8 + i] ^ ks[i - b * 32]);
-  }
-  out[n] = 0;
-  for(size_t i = 0; i < n; ++i) if(out[i] < 0x20 || out[i] > 0x7e) return false;
+  char out[64];
+  const size_t n = lancapAuth(lancapKey, video, nl, np, out, sizeof(out));
+  if(!n || c.write(reinterpret_cast<const uint8_t*>(out), n) != n) return false;
+  if(readLine(c, r, LANCAP_STEP_MS, !video) != READ_LINE) return false;
+  if(!lancapOkValid(r.lines.line(), lancapKey, video, nl, np)) return false;   // not the LANcap that holds our key
+  lancapKeys(lancapKey, video, nl, np, kenc, kmac);
   return true;
 }
 
@@ -748,24 +790,43 @@ void lancapTask(void*) {
     if(!c.connect(from, uint16_t(port), 3000)) continue;
     c.setNoDelay(true);
     uint8_t kenc[32], kmac[32];
-    if(!handshake(c, kenc, kmac)) { c.stop(); lancapCount(false); lastTry = millis(); continue; }
+    if(!handshake(c, eventReader, kenc, kmac)) { c.stop(); lancapCount(false); lastTry = millis(); continue; }
     // Empty the command queue before "connected" is published: nothing queued earlier may go out in this
     // session, and a lancapSend() accepted from now on is not wiped.
     lancapRedialFlag = false;
     xQueueReset(lancapCmdQueue);
+    {   // the UI learns of the new session in order: old lines go, then the marker, then this session's lines
+      xQueueReset(lancapQueue);
+      LancapLine marker = {}; snprintf(marker.text, sizeof(marker.text), "%s", LANCAP_NEW_SESSION);
+      xQueueSend(lancapQueue, &marker, 0);
+    }
     LancapTx tx = {&c, 0, kenc, kmac};
     lancapTx = &tx;
     lancapSet(true, uint32_t(from));
     uint32_t seq = 1;
     const uint32_t since = millis();
-    char line[LANCAP_FRAME], text[LANCAP_LINE];
-    while(linkUp() && !lancapRedialFlag && readLine(c, line, sizeof(line), LANCAP_SILENT_MS)) {   // redial is noticed at the next line (PING every 10 s)
-      if(!openFrame(line, seq, kenc, kmac, text, sizeof(text))) { lancapCount(false); break; }   // gap, replay, forgery
+    char text[LANCAP_LINE];
+    while(linkUp() && !lancapRedialFlag) {   // redial is noticed at the next line (PING every 10 s)
+      const ReadResult rr = readLine(c, eventReader, LANCAP_SILENT_MS, true);
+      if(rr == READ_FAIL) break;
+      // A line too long to verify (a newer LANcap's): skipped, its number counts. Someone on the path who sends one
+      // only makes the next genuine line fail its number, which drops the link (as cutting it would).
+      if(rr == READ_TOO_LONG) { ++seq; lancapCount(false); continue; }
+      const LancapFrame f = lancapOpen(eventReader.lines.line(), seq, kenc, kmac, text, sizeof(text));
+      if(f == FRAME_BAD) { lancapCount(false); break; }   // gap, replay, forgery
       ++seq;
-      if(!lancapEvent(text)) { lancapCount(false); continue; }
+      if(f == FRAME_SKIP || !lancapKnownEvent(text)) { lancapCount(false); continue; }   // genuine, not for us
+      if(!strncmp(text, "RS|", 3)) { rsLine(text); lancapCount(true); continue; }   // the bus: taken here, not by the UI
+      if(!strncmp(text, "CAPS|", 5)) {   // (also passed on: the UI reads the other features)
+        const bool rs = lancapCapsHas(text, "rs");
+        if(rs && !rsMode) { rsState = RS_OFF; rsSeenAt = millis(); rsMode = sendCommand(tx, "RS|SUB|1"); }
+        else if(!rs) rsMode = false;
+      }
       LancapLine item; memcpy(item.text, text, sizeof(item.text));
-      lancapCount(xQueueSend(lancapQueue, &item, 0) == pdTRUE);
+      // The UI takes lines every 250 ms: when it is behind, wait for it (TCP holds LANcap back) rather than lose a ring.
+      lancapCount(xQueueSend(lancapQueue, &item, pdMS_TO_TICKS(2000)) == pdTRUE);
     }
+    rsMode = false; rsState = RS_OFF;   // the bus went with the link (the link task returns to the EW11)
     lancapSet(false, 0);       // first: lancapSend() refuses from here on
     lancapTx = nullptr;
     xQueueReset(lancapCmdQueue);   // a command that never got out is dropped, not sent later
@@ -782,14 +843,15 @@ void lancapTask(void*) {
 // After the handshake (video labels) LANcap sends binary records: length(4 BE, of what follows) seq(4 BE, 1, 2, ..)
 // ciphertext tag(16). tag = HMAC(kmac, "VID|" seq ciphertext) cut to 16, checked first; keystream block b =
 // HMAC(kenc, "V" seq b). Plaintext: S<station> (rings), F<flags><rtp ts 4><H.263 picture> (flags bit 0 intra),
-// E<reason> (no more pictures for this call), K (keepalive every 10 s), A.. (voice, stage 2: ignored). The panel sends
-// nothing after AUTH.
+// E<reason> (no more pictures for this call), K (keepalive every 10 s), A<G.723.1> (the caller's voice: recorded in the
+// call's clip, clip.cpp; the panel has no speaker). The panel sends nothing after AUTH.
 constexpr uint16_t VIDEO_PORT = 8893;
 constexpr uint32_t VIDEO_SILENT_MS = 30000;   // K every 10 s
-constexpr size_t VIDEO_RECORD_MAX = 70000;    // LANcap's own limit for a record
+constexpr size_t VIDEO_RECORD_MAX = LANCAP_VIDEO_RECORD_MAX;
 constexpr int VIDEO_BUFFERS = 3;              // shown, held by the UI, written: never the same one
 portMUX_TYPE videoLock = portMUX_INITIALIZER_UNLOCKED;
 volatile bool videoOn = false;
+volatile bool videoHidden = false;            // videoStop() while a clip records: the link stays until the clip ends
 volatile uint32_t videoGen = 0;               // a new start or stop: the running session ends
 TaskHandle_t videoTaskHandle = nullptr;
 H263Decoder videoDecoder;
@@ -806,9 +868,14 @@ void videoError(const char* e) {
   snprintf(video.error, sizeof(video.error), "%s", e);
   portEXIT_CRITICAL(&videoLock);
 }
-// Exactly n bytes within timeoutMs; false on timeout, close, or when this session is no longer wanted.
-bool readExact(NetworkClient& c, uint8_t* buf, size_t n, uint32_t timeoutMs, uint32_t gen) {
+// Exactly n bytes within timeoutMs; false on timeout, close, or when this session is no longer wanted. Bytes the
+// handshake's reader already took from the socket come first.
+bool readExact(NetworkClient& c, LineReader& r, uint8_t* buf, size_t n, uint32_t timeoutMs, uint32_t gen) {
   size_t got = 0;
+  if(r.pos < r.len) {
+    const size_t k = std::min(size_t(r.len - r.pos), n);
+    memcpy(buf, r.buf + r.pos, k); r.pos += int(k); got = k;
+  }
   const uint32_t start = millis();
   while(got < n) {
     if(!videoOn || gen != videoGen || millis() - start > timeoutMs) return false;
@@ -833,6 +900,17 @@ void videoTag(const uint8_t kmac[32], uint32_t seq, const uint8_t* ct, size_t n,
                   mbedtls_md_hmac_update(&ctx, ct, n) == 0 && mbedtls_md_hmac_finish(&ctx, out) == 0;
   mbedtls_md_free(&ctx);
   if(!ok) esp_fill_random(out, 32);
+}
+struct VideoKeys { const uint8_t* kmac; mbedtls_md_context_t* ks; };   // a session's tag key and keyed keystream HMAC
+void videoTagFn(void* ctx, uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]) {
+  videoTag(static_cast<VideoKeys*>(ctx)->kmac, seq, ct, n, out);
+}
+void videoKeystreamFn(void* ctx, uint32_t seq, uint32_t block, uint8_t out[32]) {
+  mbedtls_md_context_t* ks = static_cast<VideoKeys*>(ctx)->ks;
+  uint8_t in[9];
+  lancapVideoBlockInput(seq, block, in);
+  if(mbedtls_md_hmac_reset(ks) != 0 || mbedtls_md_hmac_update(ks, in, 9) != 0 || mbedtls_md_hmac_finish(ks, out) != 0)
+    esp_fill_random(out, 32);   // garbage, never a valid picture
 }
 // One decoded picture -> a free RGB565 buffer -> shown.
 void videoPublish() {
@@ -881,18 +959,30 @@ void videoTask(void*) {
     if(!peer || !linkUp()) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
     crumbVideo(2);
     if(!rec) rec = static_cast<uint8_t*>(psramAlloc(VIDEO_RECORD_MAX));
-    if(!rec || !videoMemory()) { videoError("no memory"); videoOn = false; continue; }
+    if(!rec || !videoMemory()) {
+      videoError("no memory");
+      portENTER_CRITICAL(&videoLock); if(gen == videoGen) videoOn = false; portEXIT_CRITICAL(&videoLock);   // not a newer call's
+      continue;
+    }
     crumbVideo(3);
     NetworkClient c;
     if(!c.connect(IPAddress(peer), VIDEO_PORT, 3000)) { videoError("connect failed"); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
     c.setNoDelay(true);
     uint8_t kenc[32], kmac[32];
     crumbVideo(4);
-    if(!handshake(c, kenc, kmac, true)) { c.stop(); videoError("handshake failed"); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
+    if(!handshake(c, videoReader, kenc, kmac, true)) { c.stop(); videoError("handshake failed"); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
     portENTER_CRITICAL(&videoLock);
     video.connected = true; video.error[0] = 0;
     portEXIT_CRITICAL(&videoLock);
     videoDecoder.reset();   // a new call: wait for its intra picture
+    // Keystream: one HMAC context for the session, keyed once (per block only reset/update/finish: about half the
+    // SHA-256 work of a fresh HMAC and no allocation; a 70 KB record is ~2200 blocks).
+    mbedtls_md_context_t ksCtx;
+    mbedtls_md_init(&ksCtx);
+    const bool ksOk = mbedtls_md_setup(&ksCtx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) == 0 &&
+                      mbedtls_md_hmac_starts(&ksCtx, kenc, 32) == 0;
+    VideoKeys vk = {kmac, &ksCtx};
+    const LancapVideoCrypto crypto = {&vk, videoTagFn, videoKeystreamFn};
     uint32_t seq = 0;
     bool ended = false;
     const char* why = "link closed";
@@ -900,37 +990,31 @@ void videoTask(void*) {
       uint8_t head[8];
       crumbVideo(5);
       const uint32_t tWait = micros();
-      if(!readExact(c, head, 8, VIDEO_SILENT_MS, gen)) { why = videoOn && gen == videoGen ? "silent or closed" : ""; break; }
-      const uint32_t len = uint32_t(head[0]) << 24 | head[1] << 16 | head[2] << 8 | head[3];
-      const uint32_t s = uint32_t(head[4]) << 24 | head[5] << 16 | head[6] << 8 | head[7];
-      if(len < 4 + 1 + 16 || len - 4 > VIDEO_RECORD_MAX) { why = "bad record length"; break; }
-      const size_t n = len - 4 - 16;   // ciphertext
-      if(!readExact(c, rec, n + 16, VIDEO_SILENT_MS, gen)) { why = videoOn && gen == videoGen ? "cut off" : ""; break; }
+      if(!readExact(c, videoReader, head, 8, VIDEO_SILENT_MS, gen)) { why = videoOn && gen == videoGen ? "silent or closed" : ""; break; }
+      uint32_t ctLen = 0, s = 0;
+      if(!lancapVideoHead(head, ctLen, s)) { why = "bad record length"; break; }
+      const size_t n = ctLen;
+      if(!readExact(c, videoReader, rec, n + 16, VIDEO_SILENT_MS, gen)) { why = videoOn && gen == videoGen ? "cut off" : ""; break; }
       if(s != seq + 1) { why = "sequence gap"; break; }
       seq = s;
       crumbVideo(6);
       const uint32_t tCrypto = micros();
-      uint8_t mac[32];
-      videoTag(kmac, s, rec, n, mac);
-      if(!sameBytes(mac, rec + n, 16)) { why = "bad tag"; break; }
-      for(size_t b = 0; b * 32 < n; ++b) {
-        uint8_t in[9], ks[32];
-        in[0] = 'V'; putBE(in + 1, s); putBE(in + 5, uint32_t(b));
-        hmac256(kenc, 32, in, 9, ks);
-        for(size_t i = b * 32; i < n && i < b * 32 + 32; ++i) rec[i] ^= ks[i - b * 32];
-      }
+      if(!ksOk) { why = "no memory"; break; }
+      if(!lancapVideoOpen(rec, n, s, crypto)) { why = "bad tag"; break; }
       const uint32_t tDone = micros();
       portENTER_CRITICAL(&videoLock);
       ++video.records; video.bytes += n;
       video.waitUs = tCrypto - tWait; video.cryptoUs = tDone - tCrypto;
       portEXIT_CRITICAL(&videoLock);
       if(rec[0] == 'E') { ended = true; why = ""; break; }
-      if(rec[0] != 'F' || n < 7) continue;    // S, K, A (voice, stage 2)
+      if(videoHidden && !clipRecording()) { ended = true; why = ""; break; }   // closed here and the clip is done
+      if(rec[0] == 'A' && n > 1) { clipVoice(rec + 1, n - 1); continue; }
+      if(rec[0] != 'F' || n < 7) continue;    // S, K
       const uint32_t t0 = micros();
       crumbVideo(7);
       const H263Result r = videoDecoder.decode(rec + 6, n - 6);
       crumbVideo(8);
-      if(r == H263_OK || r == H263_DAMAGED) videoPublish();
+      if(r == H263_OK || r == H263_DAMAGED) { if(!videoHidden) videoPublish(); clipPicture(videoDecoder); }
       crumbVideo(9);
       const uint32_t us = micros() - t0;
       portENTER_CRITICAL(&videoLock);
@@ -943,14 +1027,19 @@ void videoTask(void*) {
       vTaskDelay(1);   // let the other core-0 tasks run between pictures
     }
     crumbVideo(10);
+    clipSessionEnd();          // the clip (if any) ends with the session
+    mbedtls_md_free(&ksCtx);   // also wipes the keyed pads
     c.stop();
     memset(kenc, 0, sizeof(kenc)); memset(kmac, 0, sizeof(kmac));
     portENTER_CRITICAL(&videoLock);
     video.connected = false;
     if(*why) snprintf(video.error, sizeof(video.error), "%s", why);
     portEXIT_CRITICAL(&videoLock);
-    if(ended && gen == videoGen) videoOn = false;     // this call has no more pictures
-    else if(videoOn && gen == videoGen) vTaskDelay(pdMS_TO_TICKS(1000));   // dropped mid-call: try again
+    portENTER_CRITICAL(&videoLock);
+    const bool current = gen == videoGen;
+    if(ended && current) videoOn = false;             // this call has no more pictures (a newer call's flag stays)
+    portEXIT_CRITICAL(&videoLock);
+    if(!ended && videoOn && current) vTaskDelay(pdMS_TO_TICKS(1000));   // dropped mid-call: try again
   }
 }
 }  // namespace
@@ -968,7 +1057,7 @@ void crumbsBefore(uint32_t& v, uint32_t& u) {
 
 void videoStart() {
   portENTER_CRITICAL(&videoLock);
-  ++videoGen; videoOn = true; video.on = true; videoShown = -1;
+  ++videoGen; videoOn = true; videoHidden = false; video.on = true; videoShown = -1;
   video.pictures = video.damaged = video.waitedIntra = video.records = video.bytes = 0;
   video.decodeUs = video.decodeMaxUs = video.waitUs = video.cryptoUs = 0; video.error[0] = 0;
   portEXIT_CRITICAL(&videoLock);
@@ -976,7 +1065,10 @@ void videoStart() {
 }
 void videoStop() {
   portENTER_CRITICAL(&videoLock);
-  ++videoGen; videoOn = false; video.on = false; videoShown = -1;
+  // A clip still recording keeps the link (pictures no longer shown) until it reaches CLIP_MS or LANcap ends the call.
+  if(clipRecording() && videoOn) videoHidden = true;
+  else { ++videoGen; videoOn = false; }
+  video.on = false; videoShown = -1;
   portEXIT_CRITICAL(&videoLock);
 }
 uint32_t videoSeq() {
@@ -1009,7 +1101,8 @@ void lancapBegin(uint16_t port, const char* keyHex) {
   if(!keyHex || strlen(keyHex) != 64 || port == 0 || lancapQueue) return;
   if(!fromHex(keyHex, 64, lancapKey)) return;
   beaconPort = port;
-  QueueHandle_t events = xQueueCreate(16, sizeof(LancapLine)), commands = xQueueCreate(2, LANCAP_LINE);
+  lancapProtoInit(hmac256);
+  QueueHandle_t events = xQueueCreate(32, sizeof(LancapLine)), commands = xQueueCreate(2, LANCAP_LINE);
   if(!events || !commands) {   // out of memory: stay off, keep nothing half made
     if(events) vQueueDelete(events);
     if(commands) vQueueDelete(commands);
@@ -1129,11 +1222,16 @@ bool wifiUse(const char* ssid, const char* password) {
   return !busy;
 }
 
-void wifiForget() {
+bool wifiForget() {
+  portENTER_CRITICAL(&lock);
+  const bool busy = wifiShared.change == WIFI_CHANGE_TRYING;   // the trial may still save its profile: refuse
+  portEXIT_CRITICAL(&lock);
+  if(busy) return false;
   wifiStore("", "");
   portENTER_CRITICAL(&lock);
-  if(wifiShared.change != WIFI_CHANGE_TRYING) { wifiShared.change = WIFI_CHANGE_RESTART; wifiShared.fromSettings = false; }
+  wifiShared.change = WIFI_CHANGE_RESTART; wifiShared.fromSettings = false;
   portEXIT_CRITICAL(&lock);
+  return true;
 }
 
 void wallpadDiagnose(Print& out, const char* targetSsid, bool scan) {
@@ -1147,6 +1245,12 @@ void wallpadDiagnose(Print& out, const char* targetSsid, bool scan) {
              lc.enabled, beaconPort, lc.connected, IPAddress(lc.peer).toString().c_str(), (unsigned long)lc.lines,
              (unsigned long)lc.rejected, lc.lastAt ? (unsigned long)(millis() - lc.lastAt) : 0UL);
   out.printf("NET|state|%d|packets|%lu|bad|%lu\n", s.state, (unsigned long)s.packets, (unsigned long)s.badBytes);
+  {   // the bus through LANcap: mode (CAPS has rs), its state (0 off 1 down 2 quiet 3 up), tx allowed, last failure
+    char why[sizeof(rsWhy)];
+    portENTER_CRITICAL(&lock); memcpy(why, rsWhy, sizeof(why)); portEXIT_CRITICAL(&lock);
+    out.printf("NET|rs|mode|%d|state|%u|tx|%d|ago_ms|%lu|last_fail|%s\n", rsMode, unsigned(rsState), rsTx,
+               rsSeenAt ? (unsigned long)(millis() - rsSeenAt) : 0UL, *why ? why : "-");
+  }
   if(!useWifi) {
     out.printf("NET|eth|link|%d|ip|%s\n", ETH.linkUp(), ETH.localIP().toString().c_str());
     out.println("NET|done");
@@ -1172,13 +1276,20 @@ void wallpadDiagnose(Print& out, const char* targetSsid, bool scan) {
                (unsigned long)fw.major1, (unsigned long)fw.minor1, (unsigned long)fw.patch1);
   }
   if(scan) {
-    // Blocking scan; may abort a connection attempt in progress. Use only for diagnosis.
-    const int n = WiFi.scanNetworks();
-    out.printf("NET|scan|count|%d\n", n);
-    for(int i=0; i<n; ++i)
-      if(WiFi.SSID(i) == ws.ssid)   // the profile in use (targetSsid: the build's, kept for callers)
-        out.printf("NET|scan|target|rssi|%d|channel|%d|auth|%d\n", int(WiFi.RSSI(i)), int(WiFi.channel(i)), int(WiFi.encryptionType(i)));
-    WiFi.scanDelete();
+    // The link task scans (the settings screen's scan: one scan at a time, the results buffer is shared); wait for
+    // it here, a few seconds. Up to WIFI_SCAN_MAX networks, strongest first; the names are not printed.
+    (void)targetSsid;
+    if(ws.change == WIFI_CHANGE_TRYING) { out.println("NET|scan|busy|a_change_is_being_tried"); out.println("NET|done"); return; }
+    const uint32_t before = ws.scanSeq, start = millis();
+    wifiScan();
+    WifiSetup r = wifiSetup();
+    while(r.scanSeq == before && millis() - start < 15000) { delay(100); r = wifiSetup(); }
+    if(r.scanSeq == before) out.println("NET|scan|failed");
+    else {
+      out.printf("NET|scan|found|%d\n", r.count);
+      for(int i = 0; i < r.count; ++i)
+        if(!strcmp(r.nets[i].ssid, r.ssid)) out.printf("NET|scan|target|rssi|%d|open|%d\n", int(r.nets[i].rssi), r.nets[i].open);
+    }
   }
   out.println("NET|done");
 }

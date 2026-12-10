@@ -15,6 +15,8 @@ Layout (little endian, every section 4-byte aligned):
   type 4  moon map:   u16 level_count, u16 0, levels (u16 size, u16 0, u32 colour offset, u32 relief offset),
                       RGB565 size x size and int8 relief (x slope x 64) size x size per level
                       (tools/make_moon.py: the near side as seen from Earth, largest level first)
+  type 5  ring sound: u32 sample_rate, u32 sample_count, int16 mono samples (one ring, played over and over)
+                      (LANcap/ebyte/relay/make_ring.py: the same melody LANcap plays to the lobby station and the pads)
 """
 import struct
 import sys
@@ -63,6 +65,21 @@ def section_moon():
     return head + table + data
 
 
+RING_RATE = 48000   # the master rate of make_ring.py; the panel's I2S runs at this rate while it rings
+
+
+def section_ring():
+    """The lobby call's ring sound, rendered by LANcap's make_ring.py (not edited here: ask the LANcap session)."""
+    import importlib.util
+    src = ROOT/'LANcap'/'ebyte'/'relay'/'make_ring.py'
+    spec = importlib.util.spec_from_file_location('make_ring', src)
+    make_ring = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(make_ring)
+    samples = make_ring.render(RING_RATE)
+    pcm = struct.pack(f'<{len(samples)}h', *(int(max(-1.0, min(1.0, x)) * 32767) for x in samples))
+    return struct.pack('<II', RING_RATE, len(samples)) + pcm
+
+
 def section_font(font_id, height, glyphs, bitmap):
     table = b''.join(struct.pack('<IHxxI', code, advance, offset) for code, advance, offset in glyphs)
     return struct.pack('<HHI', font_id, height, len(glyphs)) + table + bitmap
@@ -87,7 +104,7 @@ def write_header():
 
 def pack():
     import make_font
-    sections = [(1, section_background()), (2, section_icons()), (4, section_moon())]
+    sections = [(1, section_background()), (2, section_icons()), (4, section_moon()), (5, section_ring())]
     for font_id, (height, glyphs, bitmap) in enumerate(make_font.build_all()):
         sections.append((3, section_font(font_id, height, glyphs, bitmap)))
     offset = 16 + 12 * len(sections)

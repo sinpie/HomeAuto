@@ -16,3 +16,7 @@ struct MoonLevel { uint16_t size; const uint16_t* pixels; const int8_t* relief; 
 constexpr int MOON_MAX_LEVELS = 8;
 extern MoonLevel MOON_MAP[MOON_MAX_LEVELS];
 extern int MOON_LEVEL_COUNT;           // 0 if missing (the moon is then drawn flat)
+// The lobby call's ring sound (LANcap's make_ring.py, the same melody the lobby station and the pads hear):
+// 16-bit mono, one ring, played over and over while it rings.
+extern const int16_t* RING_PCM;         // nullptr if missing (the panel then rings silently)
+extern uint32_t RING_SAMPLES, RING_RATE;

@@ -12,12 +12,17 @@
 #include "weather.h"
 #include "astro.h"
 #include "geo_map.h"
+#include "sound.h"
+#include "clip.h"
+#include "energy.h"
 
 // Wall panel UI: boiler, management office call, elevator call, one-way door calls.
 // Boiler state is read directly from the wallpad RS485 bus via the EW11 (read-only).
 // Elevator / office / door calls still come from the USB bridge (tools/ha_bridge.py).
 // Unknown values are shown as unknown; no command is assumed to succeed.
 
+// The loop task draws every page: PERF showed 2.1 KB of the default 8 KB left. (File scope: the core calls it.)
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 namespace {
 uint16_t* frame;
 uint16_t* background;  // PSRAM copy of BG_IMAGE (faster than reading flash every frame)
@@ -26,9 +31,9 @@ uint16_t* background;  // PSRAM copy of BG_IMAGE (faster than reading flash ever
 constexpr uint32_t REPLY_TIMEOUT_MS = 6000, NOTICE_MS = 4000, RING_SHOW_MS = 60000;
 constexpr int DEMO_HOME_FLOOR = 12;
 
-enum Page { HOME, WEATHER, BOILER, CONTROL, CALLS, SETTINGS, PAGE_COUNT };
-const char* pageNames[] = {"홈", "날씨", "보일러", "제어", "방문 호출", "설정"};
-const IconId pageIcons[] = {ICON_HOME, ICON_CLOUD_SUN, ICON_FLAME, ICON_POWER, ICON_BELL, ICON_GEAR};
+enum Page { HOME, WEATHER, BOILER, CONTROL, CALLS, ENERGY, SETTINGS, PAGE_COUNT };
+const char* pageNames[] = {"홈", "날씨", "보일러", "제어", "방문 호출", "에너지", "설정"};
+const IconId pageIcons[] = {ICON_HOME, ICON_CLOUD_SUN, ICON_FLAME, ICON_POWER, ICON_BELL, ICON_WX_BOLT, ICON_GEAR};
 // Visit log kinds: 0..2 the doors of RING|<n> (shown on the home card), 3 a lobby door LANcap has no RING index for,
 // 4/5 car alerts from LANcap (CAR|in / CAR|?: logged only, no popup).
 enum { DOOR_HOME, DOOR_LOBBY, DOOR_PARKING, DOOR_LOBBY_OTHER, LOG_CAR_IN, LOG_CAR, LOG_KINDS };
@@ -63,7 +68,9 @@ const char* wallpadStatusText();
 const WallpadSnapshot& devices();
 bool inside(int x,int y,int bx,int by,int w,int h);
 int navPages(int* out);
+void recViewerClose();
 bool controlVisible();
+bool energyVisible();
 uint32_t deviceSignature();
 struct Office { bool calling=false, pending=false; uint32_t requestedAt=0, startedAt=0, failedAt=0; } office;
 struct Ring { uint8_t door; uint64_t at; char note[40]; };   // UTF-8 (Hangul 3 bytes), longest "다른 기기에서 문 열림" = 30. e.g. "1234 · 18:32", "월패드에서 받음"
@@ -82,12 +89,18 @@ constexpr uint32_t SCREEN_DIM_MS = 60000, SCREEN_OFF_MS = 300000;
 constexpr int SCREEN_DIM_PERCENT = 10;
 ScreenPower screenPower = SCREEN_AWAKE;
 uint32_t lastActivity = 0;
+bool backlightPending = false;   // woken from dark: the backlight comes on after the next render
 // A touch or a call: the screen at its brightness again. true: it was dimmed or dark (the touch only woke it).
+extern bool dirty;
 bool screenWake() {
   lastActivity = millis();
   if(screenPower == SCREEN_AWAKE) return false;
+  const bool wasDark = screenPower == SCREEN_OFF;
   screenPower = SCREEN_AWAKE;
-  panelBrightness(activeRing >= 0 ? 100 : brightness);
+  // Dark: nothing was drawn meanwhile (render() skips), so the light comes on after the next render (render() does
+  // it), not over the old picture (an old time) for a frame.
+  if(wasDark) { dirty = true; backlightPending = true; }
+  else panelBrightness(activeRing >= 0 ? 100 : brightness);
   return true;
 }
 void screenIdle() {
@@ -221,8 +234,11 @@ uint32_t doorHangupLeftMs() {   // until the auto hang-up (0 = due); signed: doo
   return gone <= 0 ? DOOR_HANGUP_MS : gone >= int32_t(DOOR_HANGUP_MS) ? 0 : DOOR_HANGUP_MS - uint32_t(gone);
 }
 
+uint32_t soundTestAt = 0;   // SOUND TEST: one ring
+
 void addRing(int door) {   // a door call: logged, popup, screen woken
   addLog(door);
+  recViewerClose();   // playback would compete with the call's video on core 0
   if(doorTalk != TALK_NONE) return;   // this panel is in a lobby call: logged only, the call's screen stays
   const uint64_t now = rings[0].at;
   if(door < 3) lastRingAt[door] = now;
@@ -250,10 +266,21 @@ Ring* doorCallEntry() {
   return nullptr;
 }
 void lancapDoor(const char* s) {
+  // DOOR|idle (proposed to LANcap for a (re)connect: no lobby call now): a LANcap call's popup left from before a
+  // LANcap restart or a long link drop closes; nothing else happens. Older LANcap never sends it.
+  if(!strcmp(s, "idle")) {
+    doorStation[0] = 0;
+    if(activeFromLancap && activeRing >= 0) dismissRing();
+    return;
+  }
   char what[8] = "", st[12] = "", by[12] = "";
   if(sscanf(s, "%7[^|]|%11[^|]|%11s", what, st, by) < 2) return;
   if(!strcmp(what, "ring")) {
     if(doorTalk != TALK_NONE) return;   // in a call here (LANcap leaves a second call to the wallpad anyway)
+    // LANcap repeats the ringing call once after a (re)connect: the popup still shown is that call. Keep its log
+    // entry and recording; only bring the camera back if the link drop took it.
+    // (The video link is its own connection and retries by itself; restarting it would end the recording.)
+    if(activeRing >= 0 && activeFromLancap && !strcmp(st, doorStation)) { if(!videoStatus().on) videoStart(); return; }
     snprintf(doorStation, sizeof(doorStation), "%s", st);
     // The popup of the RING|n LANcap sent just before (or the bus's common-door bell) is this call; any other
     // popup (home door, ...) is a different visitor, so this one gets its own entry.
@@ -261,12 +288,19 @@ void lancapDoor(const char* s) {
     if(!same) addRing(DOOR_LOBBY_OTHER);   // no RING index for it
     activeFromLancap = true; doorCallAt = activeRingAt;
     videoStart();   // the door station's camera, while it rings
+    if(clockReady()) {   // its first 30 s go to the SD card (clip.cpp); the file name is the time it rang
+      struct timeval tv; gettimeofday(&tv, nullptr);
+      clipArm(uint64_t(tv.tv_sec) * 1000 + uint64_t(tv.tv_usec / 1000));
+    }
     return;
   }
   if(strcmp(st, doorStation)) return;   // not the call shown
   Ring* entry = doorCallEntry();
   const bool wallpad = !strcmp(by, "wallpad");
   if(!strcmp(what, "talk") || !strcmp(what, "open")) {
+    // Our own call goes on: DOOR|talk/open is for the other panels, and one repeated after a reconnect is not news
+    // (RES|ANSWER|LOST would end it here).
+    if(doorTalk == TALK_ON) return;
     if(entry) snprintf(entry->note, sizeof(entry->note), "%s에서 %s", wallpad ? "월패드" : "다른 기기",
                        what[0] == 't' ? "받음" : "문 열림");
   } else if(!strcmp(what, "end")) {
@@ -364,6 +398,7 @@ void callOffice() {
 }
 
 // ---------- shared widgets ----------
+int navStep(int count) { return count > 6 ? 62 : 66; }   // 7 entries still end above the date (y 548)
 void drawSidebar() {
   glass(12, 12, 184, 576, 26, 150);
   circle(46, 52, 22, ACCENT);
@@ -371,8 +406,9 @@ void drawSidebar() {
   text(80, 34, "우리집", TEXT, FONT_TITLE);
   int nav[PAGE_COUNT];
   const int count = navPages(nav);
+  const int step = navStep(count);
   for(int k=0; k<count; ++k) {
-    const int i = nav[k], y = 112 + k*66;
+    const int i = nav[k], y = 112 + k*step;
     const bool on = page==i;
     if(on) { shape(24, y, 160, 54, 16, WHITE, 30); shape(24, y+15, 4, 24, 2, ACCENT); }
     icon(pageIcons[i], S24, 42, y+15, on ? ACCENT : FAINT);
@@ -696,7 +732,7 @@ bool controlVisible() { ControlCard c[MAX_CARDS]; return controlCards(c) > 0; }
 // Sidebar entries: the control tab is listed only while some device answers.
 int navPages(int* out) {
   int n = 0;
-  for(int i=0; i<PAGE_COUNT; ++i) if(i != CONTROL || controlVisible()) out[n++] = i;
+  for(int i=0; i<PAGE_COUNT; ++i) if((i != CONTROL || controlVisible()) && (i != ENERGY || energyVisible())) out[n++] = i;
   return n;
 }
 uint32_t deviceSignature() {
@@ -715,9 +751,14 @@ uint32_t deviceSignature() {
   return sig;
 }
 
-bool wallpadLive() { return !demo && wallpad.state==WALLPAD_CONNECTED && wallpad.lastPacketAt && millis()-wallpad.lastPacketAt < 5000; }
+// Through LANcap an unchanged packet pair comes again only every 5 s (RSBUS_REFRESH): a longer silence is normal.
+bool wallpadLive() {
+  return !demo && wallpad.state==WALLPAD_CONNECTED && wallpad.lastPacketAt &&
+         millis()-wallpad.lastPacketAt < (wallpad.viaLancap ? 12000u : 5000u);
+}
 const char* wallpadStatusText() {
   if(demo) return "체험 모드";
+  if(wallpad.viaLancap && wallpad.state != WALLPAD_CONNECTED) return "LANcap 버스 응답 대기";
   switch(wallpad.state) {
     case WALLPAD_NOT_CONFIGURED: return "EW11 주소 설정 필요";
     case WALLPAD_NO_ETHERNET: return "이더넷 장치 오류";
@@ -856,12 +897,14 @@ void drawHome() {
   icon(ICON_BELL, S24, 648, 368, MUTED);
   text(682, 366, "방문 호출", TEXT);
   icon(ICON_CHEVRON, S24, 952, 368, FAINT);
-  for(int i=0; i<3; ++i) {
+  // The latest 3 entries of the calls page's log (bus door bells, LANcap lobby calls, car entries), newest first.
+  if(!ringCount) centerText(624, 440, 376, "호출 기록이 없습니다", FAINT, FONT_CAPTION);
+  for(int i=0; i<std::min(ringCount, 3); ++i) {
     const int y = 410 + i*38;
-    const bool fresh = recentCall(lastRingAt[i], 10*60000);
-    icon(doorIcons[i], S24, 648, y, fresh ? WARN : MUTED);
-    text(682, y-2, doorNames[i], TEXT, FONT_CAPTION);
-    char ago[24]; formatAgo(ago, sizeof(ago), lastRingAt[i]);
+    const bool fresh = recentCall(rings[i].at, 10*60000);
+    icon(doorIcons[rings[i].door], S24, 648, y, fresh ? WARN : MUTED);
+    text(682, y-2, doorNames[rings[i].door], TEXT, FONT_CAPTION);
+    char ago[24]; formatAgo(ago, sizeof(ago), rings[i].at);
     rightText(976, y-2, ago, fresh ? WARN : FAINT, FONT_CAPTION);
   }
   text(224, 554, demo ? "체험 모드: 실제 기기와 연결되지 않은 화면입니다"
@@ -1262,6 +1305,9 @@ void pickerCenter(double lat, double lon) {
   pickerNormalize();
 }
 void openPicker() {
+  // The map (tile cache ~5 MB PSRAM, 24 KB internal stack, JPEG engine) starts the first time the picker opens, not
+  // at boot: the picker is rarely used. Once started it stays (its tiles are reused).
+  mapBegin();
   pickerTouchReset = true;   // the tap that opened the picker is still on the glass
   float la, lo; char name[8];
   weatherLocation(la, lo, name, sizeof(name));
@@ -1730,14 +1776,14 @@ void drawWifiDrop(const WifiSetup& s) {   // over the keyboard area, opaque
   if(rows) divider(36, ry, 952);
   if(s.scanning) centerText(12, ry + WS_DROP_H / 2 - FONT_CAPTION.height / 2, 1000, "주변 네트워크 찾는 중", MUTED, FONT_CAPTION);
   else {
-    if(!rows) centerText(12, ry - 34, 1000, "찾은 네트워크가 없습니다", MUTED, FONT_CAPTION);
+    if(!rows) centerText(12, ry + WS_DROP_H + 16, 1000, "찾은 네트워크가 없습니다", MUTED, FONT_CAPTION);   // under 직접 입력
     text(96, ry + WS_DROP_H / 2 - FONT_BODY.height / 2, "직접 입력 (숨긴 네트워크)", ws.manual ? ACCENT : TEXT);
   }
 }
 void drawWifi() {
   const WifiSetup s = wifiSetup();
   ws.sig = wifiSignature(s);
-  glassBegin(background ? background : BG_IMAGE, -1);
+  glassBegin(background ? background : BG_IMAGE, PAGE_COUNT);   // its own glass cache (pages use 0..PAGE_COUNT-1)
   char line[128]; uint16_t ink;
   const bool busy = s.change == WIFI_CHANGE_TRYING;
   glass(12, 12, 1000, 84, 24, 230);
@@ -1758,7 +1804,7 @@ void drawWifi() {
   if(!s.wifi) {
     glass(12, 104, 1000, 152, 24, 230);
     centerText(12, 170, 1000, "이 패널은 유선으로 연결되어 있어 Wi-Fi를 바꾸지 않습니다", MUTED, FONT_CAPTION);
-    glassEnd();
+    if(!glassEnd()) drawWifi();   // the cached cards did not match: once more with real glass
     return;
   }
   glass(12, 104, 1000, 152, 24, 230);
@@ -1767,7 +1813,7 @@ void drawWifi() {
   button(24, WS_PASS_Y, 120, WS_FIELD_H, ws.show ? "가리기" : "보기", WHITE, 34, TEXT);
   drawWifiField(WS_PASS_X, WS_PASS_Y, WS_PASS_W, WS_FIELD_H, 1, "비밀번호 (8~63자, 암호 없으면 비움)", false);
   button(768, WS_PASS_Y, 232, WS_FIELD_H, "연결", busy ? GLASS : ACCENT, 256, busy ? FAINT : ON_ACCENT);
-  glassEnd();
+  if(!glassEnd()) { drawWifi(); return; }   // the cached cards did not match: once more with real glass
   if(ws.drop) drawWifiDrop(s); else drawKeyboard();
 }
 // Checks what was typed and hands it to the link task. false: a message says why.
@@ -1890,6 +1936,7 @@ void drawBoiler() {
   char note[128];
   if(demo) snprintf(note, sizeof(note), "체험 모드: 예시 값입니다");
   else if(wallpadLive()) snprintf(note, sizeof(note), "월패드에서 읽은 값 · 켜기/끄기와 설정 온도를 바꿀 수 있습니다");
+  else if(wallpad.viaLancap) snprintf(note, sizeof(note), "%s · LANcap RS485", wallpadStatusText());
   else snprintf(note, sizeof(note), "%s · EW11 %s", wallpadStatusText(), WALLPAD_HOST);
   text(224, 548, note, demo ? WARN : FAINT, FONT_CAPTION);
 }
@@ -2120,7 +2167,8 @@ void drawCalls() {
   if(ic.phase == INTERCOM_RINGING) phase = ic.ringDoor == 1 ? "현관 벨 울리는 중" : "1층 현관 벨 울리는 중";
   else if(ic.phase == INTERCOM_CALL) phase = "인터폰 통화 중";
   else if(ic.phase == INTERCOM_BUSY) phase = "다른 인터폰 사용 중";
-  rightText(968, 150, phase, ic.phase == INTERCOM_IDLE ? FAINT : WARN, FONT_CAPTION);
+  rightText(804, 150, phase, ic.phase == INTERCOM_IDLE ? FAINT : WARN, FONT_CAPTION);
+  button(820, 134, 160, 48, "녹화 보기", WHITE, 34, TEXT);
   if(!ringCount) { centerText(224, 314, 776, "호출 기록이 없습니다", FAINT); return; }
   for(int i=0; i<std::min(ringCount,5); ++i) {
     const int y = 192 + i*66;
@@ -2132,6 +2180,185 @@ void drawCalls() {
     char ago[24]; formatAgo(ago, sizeof(ago), rings[i].at);
     rightText(968, y+22, ago, MUTED, FONT_CAPTION);
   }
+}
+
+// ---------- energy (LANcap reads the complex server's meter page; energy.cpp has the data and the sums) ----------
+EnergyStore* energy = nullptr;   // PSRAM, from the first energy line on
+EnergyRequests energyReq = {};
+EnergyCaps energyCaps = {};
+int energyKind = 0;
+const char* const ENERGY_NAMES[ENERGY_KINDS] = {"전기", "가스", "수도", "온수", "난방"};
+EnergyStore* energyStore() {
+  if(!energy) {
+    energy = static_cast<EnergyStore*>(heap_caps_calloc(1, sizeof(EnergyStore), MALLOC_CAP_SPIRAM));
+    if(energy) energyClear(*energy);
+  }
+  return energy;
+}
+// Listed once LANcap says it reads the server (CAPS), or while values from it are kept.
+bool energyVisible() {
+  return energyCaps.elog || energyCaps.eday || energyCaps.energy || (energy && (energy->logN || energy->dayN));
+}
+// CAPS|1|<list>: what this LANcap can do (comma separated). The energy requests start from it.
+void energySetCaps(const char* s) {
+  if(strncmp(s, "1|", 2)) return;   // another version: none of it is known
+  const bool before = energyVisible();
+  energyCaps = EnergyCaps{};
+  char list[64]; snprintf(list, sizeof(list), "%s", s + 2);
+  for(char* t = strtok(list, ","); t; t = strtok(nullptr, ",")) {
+    if(!strcmp(t, "elog")) energyCaps.elog = true;
+    else if(!strcmp(t, "eday")) energyCaps.eday = true;
+    else if(!strcmp(t, "energy")) energyCaps.energy = true;
+  }
+  if(energyCaps.elog || energyCaps.eday || energyCaps.energy) energyStart(energyReq); else energyReq = EnergyRequests{};
+  if(energyVisible() != before) dirty = true;
+}
+void energyOnLine(const char* l) {
+  if(!energyStore()) return;
+  const bool before = energyVisible();
+  const EnergyEvent e = energyLine(*energy, l);
+  energyAnswer(energyReq, e, millis());
+  if((e.changed && page == ENERGY) || energyVisible() != before) dirty = true;
+}
+// Called every 250 ms: the next request, and the requests again each new day (after 01:05, when LANcap has the
+// day's first sample) and month.
+void energyTick(bool connected) {
+  if(!connected || !clockReady() || !energyStore()) return;
+  const uint32_t now = uint32_t(time(nullptr));
+  char cmd[40];
+  if(energyNext(energyReq, *energy, energyCaps, millis(), now, cmd, sizeof(cmd)) && lancapSend(cmd)) energySent(energyReq, millis());
+  if(!(energyCaps.elog || energyCaps.eday || energyCaps.energy)) return;
+  // All of it again on a new day (from 01:05) and at once on a new month (last month's figure was read while that
+  // month still ran). A round still running: after it.
+  static uint32_t dayKey = 0, monthKey = 0, missingAt = 0;
+  const uint32_t key = energyYmd(now - 3900), month = energyYmd(now) / 100;
+  if(!dayKey) { dayKey = key; monthKey = month; missingAt = millis(); }
+  if((key != dayKey || month != monthKey) && !energyReq.active) {
+    energyStart(energyReq); dayKey = key; monthKey = month; missingAt = millis();
+  }
+  // The link stays up for days: what did not arrive (no EDAY for today, a month that failed) is asked again every
+  // 30 min, only that.
+  if(!energyReq.active && millis() - missingAt > 30u * 60 * 1000) {
+    missingAt = millis();
+    const uint8_t missing = energyMissing(*energy, energyCaps, now);
+    if(missing) energyStart(energyReq, uint8_t(~missing));
+  }
+}
+const char* energyUnit(const char* u) {   // as shown: m3 -> ㎥
+  if(!strcmp(u, "m3")) return "㎥";
+  if(!strcmp(u, "m3?")) return "㎥?";
+  return u;
+}
+void energyNumber(char* out, size_t n, double v, const char* unit) {
+  if(isnan(v)) { snprintf(out, n, "-"); return; }
+  const double a = fabs(v);
+  snprintf(out, n, a == 0 ? "%.0f %s" : a < 1 ? "%.3f %s" : a < 10 ? "%.2f %s" : a < 1000 ? "%.1f %s" : "%.0f %s", v, energyUnit(unit));
+}
+void energyClock(char* out, size_t n, uint32_t epoch) {   // HH:MM, or M/D HH:MM when not today
+  time_t t = epoch; struct tm tm; localtime_r(&t, &tm);
+  time_t now = time(nullptr); struct tm today; localtime_r(&now, &today);
+  if(tm.tm_yday == today.tm_yday && tm.tm_year == today.tm_year) snprintf(out, n, "%02d:%02d", tm.tm_hour, tm.tm_min);
+  else snprintf(out, n, "%d/%d %02d:%02d", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+}
+// A line of discs: solid (opaque, overlapping) or dotted (one dot every `gap` px).
+void energyLine2(float x0, float y0, float x1, float y1, uint16_t c, float r, float gap = 0, unsigned alpha = 256) {
+  const float len = hypotf(x1 - x0, y1 - y0);
+  const float step = gap > 0 ? gap : 0.7f;
+  const int n = std::max(1, int(len / step));
+  for(int i = 0; i <= n; ++i) disc(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n, r, c, alpha);
+}
+constexpr int EN_CHIP_X = 224, EN_CHIP_Y = 126, EN_CHIP_W = 96, EN_CHIP_H = 48, EN_CHIP_GAP = 10;
+void drawEnergy() {
+  for(int k = 0; k < ENERGY_KINDS; ++k) {
+    const int x = EN_CHIP_X + k * (EN_CHIP_W + EN_CHIP_GAP);
+    const bool on = k == energyKind;
+    shape(x, EN_CHIP_Y, EN_CHIP_W, EN_CHIP_H, EN_CHIP_H / 2, on ? ACCENT : WHITE, on ? 256 : 30);
+    centerText(x, EN_CHIP_Y + (EN_CHIP_H - FONT_BODY.height) / 2, EN_CHIP_W, ENERGY_NAMES[k], on ? ON_ACCENT : TEXT);
+  }
+  glass(224, 190, 296, 342, 26);
+  glass(536, 190, 464, 342, 26);
+  text(224, 554, "단지 서버의 검침값 · LANcap이 10분마다 읽음 · 난방 단위는 확인 전", FAINT, FONT_CAPTION);
+  if(!energy || !clockReady()) {
+    centerText(536, 350, 464, clockReady() ? "에너지 기록을 기다리는 중" : "시계 맞추는 중", FAINT);
+    return;
+  }
+  const uint32_t now = uint32_t(time(nullptr));
+  EnergyView v; energyView(*energy, energyKind, now, v);
+  // status at the top right: when LANcap last read, when the server value last changed
+  char a[24], b[24], line[64];
+  if(v.latestAt) { energyClock(a, sizeof(a), v.latestAt); snprintf(line, sizeof(line), "읽음 %s", a); rightText(1000, 128, line, MUTED, FONT_CAPTION); }
+  if(v.changedAt) {
+    energyClock(b, sizeof(b), v.changedAt);
+    snprintf(line, sizeof(line), v.stale ? "갱신 없음 · 마지막 변화 %s" : "서버 갱신 %s", b);
+    rightText(1000, 150, line, FAINT, FONT_CAPTION);
+  }
+  // the numbers
+  struct Row { const char* label; char value[32]; const char* note; uint16_t noteInk; } rows[5] = {};
+  rows[0].label = "오늘 사용"; energyNumber(rows[0].value, sizeof(rows[0].value), v.today, v.unit);
+  if(v.todayReset) { rows[0].note = "계량기 초기화"; rows[0].noteInk = WARN; }
+  rows[1].label = "최근 속도";
+  if(isnan(v.rate)) snprintf(rows[1].value, sizeof(rows[1].value), "-");
+  else { char n[24]; energyNumber(n, sizeof(n), v.rate, v.unit); snprintf(rows[1].value, sizeof(rows[1].value), "%s/시간", n); }
+  if(v.stale) { rows[1].note = "갱신 없음"; rows[1].noteInk = FAINT; }
+  rows[2].label = "이번 달"; energyNumber(rows[2].value, sizeof(rows[2].value), v.monthUse, v.unit);
+  if(v.fromFirst) { rows[2].note = "첫 기록부터"; rows[2].noteInk = FAINT; }
+  rows[3].label = "월말 예상";
+  if(isnan(v.forecast)) snprintf(rows[3].value, sizeof(rows[3].value), "자료 부족");
+  else energyNumber(rows[3].value, sizeof(rows[3].value), v.forecast, v.unit);
+  rows[4].label = "지난달"; energyNumber(rows[4].value, sizeof(rows[4].value), v.lastMonth, v.unit);
+  for(int i = 0; i < 5; ++i) {
+    const int y = 206 + i * 64;
+    if(i) divider(248, y - 8, 248);
+    text(248, y, rows[i].label, MUTED, FONT_CAPTION);
+    if(rows[i].note) rightText(496, y, rows[i].note, rows[i].noteInk, FONT_CAPTION);
+    text(248, y + FONT_CAPTION.height + 2, rows[i].value, i == 3 && !isnan(v.forecast) ? ACCENT : TEXT);
+  }
+  // the month: use since day 1 (solid), on to the month's end (dotted), last month (a level line)
+  EnergyPoint pts[48];
+  const int n = energyGraph(*energy, energyKind, now, v, pts, 48);
+  const uint32_t ym = energyYmd(now) / 100;
+  const int days = energyDaysIn(ym);
+  constexpr int GX0 = 576, GX1 = 972, GY0 = 236, GY1 = 470;
+  text(560, 204, "이번 달 누적", MUTED, FONT_CAPTION);
+  if(n == 0) { centerText(536, 350, 464, "이번 달 기록이 아직 없습니다", FAINT); return; }
+  double top = isnan(v.forecast) ? 0 : v.forecast;
+  if(!isnan(v.lastMonth)) top = std::max(top, v.lastMonth);
+  for(int i = 0; i < n; ++i) top = std::max(top, double(pts[i].y));
+  top = top > 0 ? top * 1.1 : 1;
+  auto gx = [&](float d) { return GX0 + (GX1 - GX0) * d / days; };
+  auto gy = [&](double y) { return float(GY1 - (GY1 - GY0) * std::max(0.0, y) / top); };
+  divider(GX0, GY1, GX1 - GX0);
+  for(int d : {1, 10, 20, days}) {   // day labels
+    char t[8]; snprintf(t, sizeof(t), "%d", d);
+    centerText(int(gx(float(d - 1))) - 20, GY1 + 8, 40, t, FAINT, FONT_CAPTION);
+  }
+  const float nowX = gx(float(double(now - energyEpochOf(ym * 100 + 1)) / 86400.0));
+  for(int y = GY0; y < GY1; y += 6) plot(int(nowX), y, WHITE, 90);   // today
+  if(!isnan(v.lastMonth) && v.lastMonth > 0) {
+    const float y = gy(v.lastMonth);
+    energyLine2(GX0, y, GX1, y, MUTED, 1.0f, 5);
+    char t[40], val[24]; energyNumber(val, sizeof(val), v.lastMonth, v.unit); snprintf(t, sizeof(t), "지난달 %s", val);
+    text(GX0 + 4, int(y) - FONT_CAPTION.height - 2, t, MUTED, FONT_CAPTION);
+  }
+  for(int i = 1; i < n; ++i)
+    energyLine2(gx(pts[i - 1].x), gy(pts[i - 1].y), gx(pts[i].x), gy(pts[i].y), pts[i].estimate ? FAINT : ACCENT,
+                pts[i].estimate ? 1.6f : 2.0f, pts[i].estimate ? 6 : 0);
+  const EnergyPoint& last = pts[n - 1];
+  disc(gx(last.x), gy(last.y), 4.5f, ACCENT);
+  if(!isnan(v.forecast)) {
+    const float ex = gx(float(days)), ey = gy(v.forecast);
+    energyLine2(gx(last.x), gy(last.y), ex, ey, ACCENT, 1.8f, 7, 200);
+    disc(ex, ey, 4.5f, WHITE);
+    char t[24]; energyNumber(t, sizeof(t), v.forecast, v.unit);
+    rightText(GX1, int(ey) - FONT_CAPTION.height - 6, t, ACCENT, FONT_CAPTION);
+  } else rightText(984, 204, "예상: 자료 부족 (2일 이상 필요)", FAINT, FONT_CAPTION);   // the title's row: clear of the lines
+}
+bool energyTap(int x, int y) {
+  for(int k = 0; k < ENERGY_KINDS; ++k) {
+    const int cx = EN_CHIP_X + k * (EN_CHIP_W + EN_CHIP_GAP);
+    if(inside(x, y, cx, EN_CHIP_Y, EN_CHIP_W, EN_CHIP_H)) { if(k != energyKind) { energyKind = k; dirty = true; } return true; }
+  }
+  return false;
 }
 
 void drawSettings() {
@@ -2169,7 +2396,8 @@ void drawSettings() {
   const Font& small = FONT_SMALL.count ? FONT_SMALL : FONT_CAPTION;
   char top[3][32], bottom[3][40];
   uint16_t ink[3];
-  snprintf(top[0], sizeof(top[0]), "RS485 %s", *WALLPAD_HOST ? WALLPAD_HOST : "-.-.-.-");
+  if(wallpad.viaLancap) snprintf(top[0], sizeof(top[0]), "RS485 LANcap");
+  else snprintf(top[0], sizeof(top[0]), "RS485 %s", *WALLPAD_HOST ? WALLPAD_HOST : "-.-.-.-");
   if(wallpad.state==WALLPAD_CONNECTED) {
     char medium[16];
     if(wallpad.wifi) snprintf(medium, sizeof(medium), "WiFi %ddBm", wallpad.rssi); else snprintf(medium, sizeof(medium), "유선");
@@ -2273,10 +2501,128 @@ void ringTap(int x, int y) {
 
 // Debug timing (serial PERF): render time and the longest gap between loop passes.
 uint32_t perfRenderUs = 0, perfRenderMaxUs = 0, perfLoopGapMaxMs = 0, perfLoopAt = 0, perfRenders = 0;
+// ---------- lobby call recordings (microSD, clip.cpp) ----------
+// List: newest first, REC_ROWS a page. A row opens the viewer: the screenshot, and "영상 재생" when the clip is still
+// on the card (full card: clips go first, screenshots stay). Playback has no sound (no speaker).
+constexpr int REC_ROWS = 6, REC_ROW_Y = 116, REC_ROW_H = 64;
+struct RecScreen {
+  bool open = false, viewer = false;
+  int skip = 0;                 // rows before this page
+  ClipEntry rows[REC_ROWS]; int count = 0;
+  ClipEntry shown = {};         // the viewer's entry
+  uint32_t sig = 0, viewSeq = 0;
+} rv;
+uint32_t recSignature() {   // what the list screen shows
+  const ClipStatus s = clipStatus();
+  return s.serial * 31u + s.card * 7u + s.recording * 3u + s.writing * 5u + (s.freeKb >> 10) * 131u;
+}
+void recLoad() {
+  rv.count = clipList(rv.rows, REC_ROWS, rv.skip);
+  if(!rv.count && rv.skip) { rv.skip = std::max(0, rv.skip - REC_ROWS); rv.count = clipList(rv.rows, REC_ROWS, rv.skip); }
+}
+void recOpen() { rv = RecScreen(); rv.open = true; recLoad(); rv.sig = recSignature(); }
+void recViewerClose() { if(rv.viewer) clipViewClose(); rv.viewer = false; }
+void recClose() { recViewerClose(); rv.open = false; }
+void recWhen(char* out, size_t n, uint64_t id) {
+  const time_t t = time_t(id / 1000);
+  struct tm lt; localtime_r(&t, &lt);
+  snprintf(out, n, "%d월 %d일 %s요일 %02d:%02d:%02d", lt.tm_mon + 1, lt.tm_mday, WEEKDAYS[lt.tm_wday], lt.tm_hour, lt.tm_min, lt.tm_sec);
+}
+void drawRecordings() {
+  rv.sig = recSignature();
+  recLoad();
+  const ClipStatus s = clipStatus();
+  glassBegin(background ? background : BG_IMAGE, PAGE_COUNT + 1);   // its own glass cache (Wi-Fi uses PAGE_COUNT)
+  glass(12, 12, 1000, 84, 24, 230);
+  button(24, 26, 120, 56, "닫기", WHITE, 34, TEXT);
+  centerText(156, 22, 712, "방문 녹화", TEXT, FONT_TITLE);
+  char line[128];
+  if(!s.card) snprintf(line, sizeof(line), "SD 카드가 없거나 읽지 못했습니다");
+  else snprintf(line, sizeof(line), "%s영상 %u개 · 사진 %u개 · SD 카드 %lu MB 중 %lu MB 남음",
+                s.writing ? "저장 중 · " : s.recording ? "녹화 중 · " : "", unsigned(s.clips), unsigned(s.photos),
+                (unsigned long)(s.totalKb / 1024), (unsigned long)(s.freeKb / 1024));
+  centerText(156, 62, 712, line, s.card ? MUTED : WARN, FONT_CAPTION);
+  glass(12, 104, 1000, 484, 24, 230);
+  if(!rv.count) centerText(12, 300, 1000, s.card ? "녹화가 없습니다" : "공동현관 호출 녹화는 SD 카드에 저장됩니다", FAINT);
+  for(int i = 0; i < rv.count; ++i) {
+    const int y = REC_ROW_Y + i * REC_ROW_H;
+    if(i) divider(40, y, 944);
+    char when[64]; recWhen(when, sizeof(when), rv.rows[i].id);
+    text(48, y + 20, when, TEXT);
+    const bool video = rv.rows[i].videoBytes > 0;
+    char size[32];
+    snprintf(size, sizeof(size), "%s %lu KB", video ? "영상" : "사진만",
+             (unsigned long)((video ? rv.rows[i].videoBytes : rv.rows[i].photoBytes) + 1023) / 1024);
+    rightText(968, y + 24, size, video ? ACCENT : MUTED, FONT_CAPTION);
+  }
+  const bool prev = rv.skip > 0;
+  ClipEntry probe;
+  const bool more = clipList(&probe, 1, rv.skip + REC_ROWS) > 0;
+  button(24, 516, 160, 56, "이전", WHITE, 34, prev ? TEXT : FAINT);
+  button(840, 516, 160, 56, "다음", WHITE, 34, more ? TEXT : FAINT);
+  if(rv.count) {
+    char pg[24]; snprintf(pg, sizeof(pg), "%d - %d", rv.skip + 1, rv.skip + rv.count);
+    centerText(196, 532, 632, pg, MUTED, FONT_CAPTION);
+  }
+  if(!glassEnd()) drawRecordings();
+}
+void drawRecordingViewer() {
+  std::fill(frame, frame + SCREEN_W * SCREEN_H, rgb(0x05070F));
+  uint32_t seq, pos, dur;
+  const ClipView v = clipViewState(seq, pos, dur);
+  rv.viewSeq = seq;
+  int w = 0, h = 0;
+  const uint16_t* px = clipViewAcquire(w, h);
+  if(px) { blit(16 + (704 - w) / 2, 12 + (576 - h) / 2, px, w, h, w); clipViewRelease(); }
+  else centerText(16, 290, 704, v == VIEW_FAILED ? "열지 못했습니다" : "불러오는 중", v == VIEW_FAILED ? WARN : MUTED);
+  char when[64]; recWhen(when, sizeof(when), rv.shown.id);
+  text(744, 40, when, TEXT, FONT_CAPTION);
+  char state[64];
+  if(v == VIEW_PLAYING) snprintf(state, sizeof(state), "재생 중 %lu / %lu초 · 소리 없음", (unsigned long)(pos / 1000), (unsigned long)((dur + 999) / 1000));
+  else if(v == VIEW_PAUSED_END) snprintf(state, sizeof(state), "끝 · %lu초", (unsigned long)((dur + 999) / 1000));
+  else if(v == VIEW_PHOTO) snprintf(state, sizeof(state), rv.shown.videoBytes ? "첫 화면 사진" : "사진만 남음 (영상은 지워짐)");
+  else state[0] = 0;
+  text(744, 80, state, MUTED, FONT_CAPTION);
+  if(rv.shown.videoBytes)
+    button(744, 380, 264, 64, v == VIEW_PLAYING ? "사진 보기" : v == VIEW_PAUSED_END ? "다시 재생" : "영상 재생",
+           ACCENT, 256, ON_ACCENT);
+  button(744, 470, 264, 64, "닫기", WHITE, 34, TEXT);
+}
+void recTap(int x, int y) {
+  if(rv.viewer) {
+    if(rv.shown.videoBytes && inside(x, y, 744, 380, 264, 64)) {
+      flash(744, 380, 264, 64);
+      uint32_t seq, pos, dur;
+      if(clipViewState(seq, pos, dur) == VIEW_PLAYING) clipShowPhoto(rv.shown.id); else clipPlay(rv.shown.id);
+      return;
+    }
+    if(inside(x, y, 744, 470, 264, 64)) { flash(744, 470, 264, 64); recViewerClose(); }
+    return;
+  }
+  if(inside(x, y, 24, 26, 120, 56)) { flash(24, 26, 120, 56); recClose(); return; }
+  if(inside(x, y, 24, 516, 160, 56) && rv.skip > 0) { flash(24, 516, 160, 56); rv.skip = std::max(0, rv.skip - REC_ROWS); return; }
+  if(inside(x, y, 840, 516, 160, 56)) {
+    ClipEntry probe;
+    if(clipList(&probe, 1, rv.skip + REC_ROWS) > 0) { flash(840, 516, 160, 56); rv.skip += REC_ROWS; }
+    return;
+  }
+  for(int i = 0; i < rv.count; ++i) {
+    const int y0 = REC_ROW_Y + i * REC_ROW_H;
+    if(inside(x, y, 12, y0, 1000, REC_ROW_H)) {
+      flash(12, y0, 1000, REC_ROW_H);
+      rv.shown = rv.rows[i]; rv.viewer = true; rv.viewSeq = 0;
+      clipShowPhoto(rv.shown.id);
+      return;
+    }
+  }
+}
+
 void renderFrame();
 void render() {
+  if(screenPower == SCREEN_OFF) return;   // backlight off: no drawing (dirty stays set; the wake draws once)
   const uint32_t t0 = micros();
   renderFrame();
+  if(backlightPending) { backlightPending = false; panelBrightness(activeRing >= 0 ? 100 : brightness); }
   perfRenderUs = micros() - t0;
   perfRenderMaxUs = std::max(perfRenderMaxUs, perfRenderUs);
   ++perfRenders;
@@ -2286,15 +2632,6 @@ void renderFrame() {
   panelAcquireBack();   // the previous front buffer may still be on screen for a moment
   frame = panelBackBuffer();
   gfxSetTarget(frame);
-  if(picker.open) {
-    drawPicker();
-    if(activeRing>=0) drawRingOverlay();
-    drawFlash();
-    panelPresent();
-    shownMinute = minuteStamp();
-    dirty = false;
-    return;
-  }
   uint32_t t = micros();
   if(activeRing >= 0 && activeFromLancap && videoSeq()) {
     // Lobby camera: a plain dark call screen. Redrawn for every picture, so no page under it (page + full-screen dim
@@ -2314,8 +2651,30 @@ void renderFrame() {
     crumbUi(0);
     return;
   }
+  // The location picker and the Wi-Fi screen come after the lobby camera: under the call screen nothing of them is
+  // drawn (the map with a dimmed popup took about 100 ms a picture).
+  if(picker.open) {
+    drawPicker();
+    if(activeRing>=0) drawRingOverlay();
+    drawFlash();
+    panelPresent();
+    shownMinute = minuteStamp();
+    dirty = false;
+    crumbUi(0);
+    return;
+  }
   if(ws.open) {   // Wi-Fi settings: full screen, like the location picker
     drawWifi();
+    if(activeRing>=0) drawRingOverlay();
+    drawFlash();
+    panelPresent();
+    shownMinute = minuteStamp();
+    dirty = false;
+    crumbUi(0);
+    return;
+  }
+  if(rv.open) {   // lobby call recordings: full screen
+    if(rv.viewer) drawRecordingViewer(); else drawRecordings();
     if(activeRing>=0) drawRingOverlay();
     drawFlash();
     panelPresent();
@@ -2336,6 +2695,7 @@ void renderFrame() {
   else if(page==BOILER) drawBoiler();
   else if(page==CONTROL) drawControl();
   else if(page==CALLS) drawCalls();
+  else if(page==ENERGY) drawEnergy();
   else drawSettings();
   if(!glassEnd()) { renderFrame(); return; }   // cards changed: redraw with real glass once
   perfSection[2] = micros() - t; t = micros();
@@ -2361,6 +2721,7 @@ void tap(int x,int y) {
   if(activeRing>=0) { ringTap(x, y); return; }
   if(picker.open) { pickerTap(x, y); return; }
   if(ws.open) { wifiTap(x, y); return; }
+  if(rv.open) { recTap(x, y); return; }
   if(gasConfirm) {
     if(inside(x,y,320,366,180,60)) { flash(320,366,180,60); gasConfirm = false; }
     else if(inside(x,y,524,366,180,60)) {
@@ -2376,7 +2737,7 @@ void tap(int x,int y) {
   if(inside(x,y,600,14,400,94)) return;
   if(x<196 && y>=112) {
     int nav[PAGE_COUNT];
-    const int count = navPages(nav), k = (y-112)/66;
+    const int count = navPages(nav), k = (y-112)/navStep(count);
     if(k < count) page = nav[k];
     return;
   }
@@ -2386,6 +2747,10 @@ void tap(int x,int y) {
     if(inside(x,y,540,126,460,206)) page = WEATHER;
     else if(inside(x,y,224,348,384,184)) page = BOILER;
     else if(inside(x,y,624,348,376,184)) page = CALLS;
+  } else if(page==CALLS) {
+    if(inside(x,y,820,134,160,48)) { flash(820,134,160,48); recOpen(); }
+  } else if(page==ENERGY) {
+    energyTap(x, y);
   } else if(page==SETTINGS) {
     const int before = brightness;
     if(insideCircle(x,y,286,212,36)) { flash(258,184,56,56,28); brightness = std::max(10, brightness-10); panelBrightness(brightness); }
@@ -2409,8 +2774,10 @@ void sendScreenshot() {
   const size_t total = SCREEN_W*SCREEN_H*2;
   uint32_t progressAt = millis();
   for(size_t sent=0; sent<total; ) {
-    const size_t n = Serial.write(p+sent, std::min<size_t>(4096, total-sent));
-    if(n) { sent += n; progressAt = millis(); continue; }
+    // Paced: sent back to back, the core's USB interrupt handler has crashed the panel (store access fault / watchdog
+    // in hw_cdc_isr_handler, about one capture in five).
+    const size_t n = Serial.write(p+sent, std::min<size_t>(1024, total-sent));
+    if(n) { sent += n; progressAt = millis(); delay(1); continue; }
     if(millis() - progressAt > 10000) return;  // host stopped reading: give up, don't hang the UI
     delay(1);
   }
@@ -2418,14 +2785,30 @@ void sendScreenshot() {
 }
 
 void bridgeLine(const char* l, bool fromLancap);
+void energyDiagnose() {
+  Serial.printf("ENERGY|caps|%d%d%d|req|active|%d|step|%u|waiting|%d|store|%d|log|%d|day|%d|version|%lu\n",
+                energyCaps.elog, energyCaps.eday, energyCaps.energy, energyReq.active, unsigned(energyReq.step),
+                energyReq.waiting, energy != nullptr, energy ? energy->logN : 0, energy ? energy->dayN : 0,
+                (unsigned long)(energy ? energy->version : 0));
+  if(!energy || !clockReady()) return;
+  const uint32_t now = uint32_t(time(nullptr));
+  for(int k = 0; k < ENERGY_KINDS; ++k) {
+    EnergyView v; energyView(*energy, k, now, v);
+    Serial.printf("ENERGY|%c|latest|%.2f|today|%.2f|rate|%.3f|stale|%d|month|%.2f|first|%d|avg|%.3f|forecast|%.2f|last|%.2f|unit|%s\n",
+                  ENERGY_LETTERS[k], v.latest, v.today, v.rate, v.stale, v.monthUse, v.fromFirst, v.dailyAvg, v.forecast,
+                  v.lastMonth, v.unit);
+  }
+}
 void serialLine(const String& line) {
   const char* l = line.c_str();
   int a, b, c; char extra;
   if(line=="SHOT") { sendScreenshot(); perfLoopAt = millis(); return; }
   if(line=="NET") {
-    float la, lo; char place[48];
-    weatherLocation(la, lo, place, sizeof(place));
-    Serial.printf("NET|loc|%.5f|%.5f|place|%s|share_pending|%s\n", la, lo, place, *pendingShare ? pendingShare : "-");
+    if(frame) {   // LCD init failed: the weather task (and its mutex) was never started
+      float la, lo; char place[48];
+      weatherLocation(la, lo, place, sizeof(place));
+      Serial.printf("NET|loc|%.5f|%.5f|place|%s|share_pending|%s\n", la, lo, place, *pendingShare ? pendingShare : "-");
+    }
     wallpadDiagnose(Serial, WIFI_SSID, false); return;
   }
   if(line=="WIFI") {   // the settings-screen state (never the password)
@@ -2435,7 +2818,7 @@ void serialLine(const String& line) {
                   unsigned(w.reason), w.scanning, (unsigned long)w.scanSeq, w.count);
     return;
   }
-  if(line=="WIFI FORGET") { wifiForget(); Serial.println("WIFI|forgot|restart_to_use_build_profile"); return; }
+  if(line=="WIFI FORGET") { Serial.println(wifiForget() ? "WIFI|forgot|restart_to_use_build_profile" : "WIFI|busy|a_change_is_being_tried"); return; }
   if(line=="NET SCAN") { wallpadDiagnose(Serial, WIFI_SSID, true); return; }
   if(line=="VIDEO") {
     const VideoStatus v = videoStatus();
@@ -2463,6 +2846,45 @@ void serialLine(const String& line) {
     return;
   }
   if(line=="ASSETS") { Serial.printf("ASSETS|%s\n", assetsError()); return; }
+  if(line=="ENERGY") { energyDiagnose(); return; }
+  if(line.startsWith("ELINE ")) {   // test: an energy line as if LANcap had sent it (CAPS|.., ELOG|.., EDAY|.., ENERGY|..)
+    const char* t = l + 6;
+    if(!strncmp(t, "CAPS|", 5)) energySetCaps(t + 5); else energyOnLine(t);
+    Serial.println("ENERGY|line|taken");
+    return;
+  }
+  if(line=="CLIP") { clipDiagnose(); return; }
+  if(line.startsWith("CLIP DELETE ")) { clipDeleteTest(strtoull(line.c_str() + 12, nullptr, 10)); return; }
+  if(line.startsWith("CLIP FILL ")) { clipFill(uint32_t(std::max(0L, line.substring(10).toInt()))); return; }
+  if(line.startsWith("CLIP GET ")) {   // CLIP GET <id> mp4|jpg [offset bytes]
+    char kind[4] = ""; unsigned long long id = 0; unsigned off = 0, bytes = 0xffffffffu;
+    sscanf(line.c_str() + 9, "%llu %3s %u %u", &id, kind, &off, &bytes);
+    clipGet(id, strcmp(kind, "jpg") != 0, off, bytes);
+    return;
+  }
+  if(line.startsWith("CLIP TEST")) {
+    const int s = line.length() > 10 ? std::max(2, std::min(40, int(line.substring(10).toInt()))) : 10;
+    Serial.println(clipSelfTest(s) ? "CLIP|test|started" : "CLIP|test|busy");
+    return;
+  }
+  if(line.startsWith("CLIP PHOTO ") || line.startsWith("CLIP PLAY ")) {   // test: open the viewer on a recording
+    const uint64_t id = strtoull(line.c_str() + line.lastIndexOf(' ') + 1, nullptr, 10);
+    ClipEntry e[1]; ClipEntry hit = {};
+    for(int skip = 0; clipList(e, 1, skip) > 0; ++skip) if(e[0].id == id) { hit = e[0]; break; }
+    if(!hit.id) { Serial.println("CLIP|view|not_found"); return; }
+    if(!rv.open) recOpen();
+    rv.shown = hit; rv.viewer = true; rv.viewSeq = 0;
+    if(line.startsWith("CLIP PLAY ")) clipPlay(id); else clipShowPhoto(id);
+    dirty = true; Serial.println("CLIP|view|requested");
+    return;
+  }
+  if(line=="SOUND" || line=="SOUND TEST") {   // TEST: one ring (4.2 s) through the speaker
+    if(line=="SOUND TEST") soundTestAt = millis() | 1;
+    const SoundStatus st = soundStatus();
+    Serial.printf("SOUND|codec|%s|playing|%d|starts|%u|loops|%u|ring|%u|%u|error|%s\n", st.codec ? "ok" : "none",
+                  st.playing, unsigned(st.starts), unsigned(st.loops), unsigned(RING_RATE), unsigned(RING_SAMPLES), st.error);
+    return;
+  }
   if(line=="PERF") {
     auto stack = [](const char* name) { TaskHandle_t t = xTaskGetHandle(name); return t ? int(uxTaskGetStackHighWaterMark(t)) : -1; };
     Serial.printf("PERF|render_us|%lu|max|%lu|renders|%lu|loop_gap_max_ms|%lu\n", (unsigned long)perfRenderUs,
@@ -2500,6 +2922,13 @@ void bridgeLine(const char* l, bool fromLancap) {
   int a, b, c, d; char extra;
   if(fromLancap && !strncmp(l, "SET|", 4)) {   // shared settings apply in demo too (they are not live state)
     applySetting(l);
+    if(!demo) { lastLancap = millis(); if(!lancapLive) dirty = true; lancapLive = true; }
+    return;
+  }
+  // What LANcap can do and the meter values are kept in demo too (after it, the energy tab is still filled).
+  const bool caps = fromLancap && !strncmp(l, "CAPS|", 5);
+  if(caps || (fromLancap && (!strncmp(l, "ELOG|", 5) || !strncmp(l, "EDAY|", 5) || !strncmp(l, "ENERGY|", 7)))) {
+    if(caps) energySetCaps(l + 5); else energyOnLine(l);
     if(!demo) { lastLancap = millis(); if(!lancapLive) dirty = true; lancapLive = true; }
     return;
   }
@@ -2642,10 +3071,11 @@ void setup() {
   }
   frame = panelBackBuffer();
   touchOk = touchBegin();
+  if(!soundBegin()) Serial.printf("ERROR|sound|%s\n", soundStatus().error);   // after touchBegin: same I2C bus
+  if(!clipBegin()) Serial.println("ERROR|clip|no memory");   // lobby call recordings on the microSD card
   wallpadBegin(WALLPAD_HOST, WALLPAD_PORT, WIFI_SSID, WIFI_PASSWORD);
   lancapBegin(LANCAP_BEACON_PORT, LANCAP_KEY);
   weatherBegin(WEATHER_LAT, WEATHER_LON, WEATHER_PLACE, WEATHER_UTC_OFFSET);
-  mapBegin();   // tile cache and worker ready before the location picker opens
   { Preferences p; if(p.begin("panel", true)) { brightness = std::min(100, std::max(10, int(p.getUChar("bright", 80)))); p.end(); } }
   render();
   panelBrightness(brightness);
@@ -2663,6 +3093,9 @@ void loop() {
   }
   if(!frame) { delay(100); return; }
   checkTimeouts();
+  // The lobby call rings (DOOR|ring) until it is answered here or elsewhere, ends, or the LANcap link is gone.
+  soundRing((activeRing >= 0 && activeFromLancap && doorTalk == TALK_NONE && lancapLive) ||
+            (soundTestAt && millis() - soundTestAt < 4200));
   demoTick();
   if(millis()-lastWallpadPoll > 250) {
     lastWallpadPoll = millis();
@@ -2683,8 +3116,26 @@ void loop() {
     // The link to LANcap is gone: everything that came from it shows "-" at once (floor, call state, wallpad address),
     // not after the 30 s silence timeout.
     // Lines still queued from a link that is gone are dropped too (they would mark LANcap live again).
-    { char l[64]; for(int k = 0; k < 8 && lancapPop(l, sizeof(l)); ++k) if(lcs.connected) bridgeLine(l, true); }
-    if(!demo && !lcs.connected && lancapLive) {
+    // A burst (queue 32; ELOG|0 answers with ~288 lines): more per pass, the energy lines are cheap.
+    // The marker of a new connection comes in order with its lines: what LANcap said before no longer holds (its
+    // CAPS line says again what it can do), and the lines after it are live even if `lcs` was read just before.
+    bool lcLive = lcs.connected;
+    {
+      char l[64];
+      for(int k = 0; k < 64 && lancapPop(l, sizeof(l)); ++k) {
+        if(!strcmp(l, LANCAP_NEW_SESSION)) {
+          const LancapStatus fresh = lancapStatus();
+          lcLive = fresh.connected;
+          lancapShown = fresh.connected ? fresh.peer | 1u : 0; wallpadAddr[0] = 0; lancapRssi = 0;
+          energyCaps = EnergyCaps{}; energyReq = EnergyRequests{};
+          dirty = true;
+          continue;
+        }
+        if(lcLive) bridgeLine(l, true);
+      }
+    }
+    energyTick(lcLive);
+    if(!demo && !lcLive && lancapLive) {
       lancapLive = false; wallpadAddr[0] = 0; lancapRssi = 0;
       if(!usbBridge()) {
         const bool callLost = elev.pending; const int dir = elev.callDir;
@@ -2695,9 +3146,9 @@ void loop() {
     }
     // No wallpad address while LANcap is connected: ask again by reconnecting, every 60 s until it arrives
     // (LANcap sends it right after connecting, once it has seen the wallpad's traffic). Never during an elevator
-    // call: the reconnect would drop LANcap's answer to it.
+    // call or a door call: the reconnect would drop LANcap's answer to it.
     static uint32_t addrMissingAt = 0;
-    if(lcs.connected && !*wallpadAddr && !elev.pending && !elev.calling) {
+    if(lcLive && !*wallpadAddr && !elev.pending && !elev.calling && activeRing < 0 && doorTalk == TALK_NONE) {
       if(!addrMissingAt) addrMissingAt = millis();
       else if(millis() - addrMissingAt > 60000) { lancapRedial(); addrMissingAt = millis(); }
     } else addrMissingAt = 0;
@@ -2777,7 +3228,18 @@ void loop() {
     static uint32_t shownLines = 0;    // and the LANcap line counter
     if(settingsDue && lcs.lines != shownLines) { shownLines = lcs.lines; dirty = true; settingsTick = millis(); }
   }
-  if(ws.open && wifiSignature(wifiSetup()) != ws.sig) dirty = true;   // scan results, the change in progress
+  if(rv.open) {   // recordings: the list changed, or the viewer has a new picture (playing keeps the screen awake)
+    if(rv.viewer) {
+      uint32_t seq, pos, dur;
+      const ClipView v = clipViewState(seq, pos, dur);
+      if(seq != rv.viewSeq) dirty = true;
+      if(v == VIEW_PLAYING) lastActivity = millis();
+    } else if(recSignature() != rv.sig) dirty = true;
+  }
+  if(ws.open) {   // scan results, the change in progress (kept here too: under a call screen drawWifi() does not run)
+    const uint32_t sig = wifiSignature(wifiSetup());
+    if(sig != ws.sig) { ws.sig = sig; dirty = true; }
+  }
   screenIdle();
   static bool held = false;
   static uint32_t lastPressReport = 0;

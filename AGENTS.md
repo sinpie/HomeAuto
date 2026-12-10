@@ -8,6 +8,8 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 
 1. **월패드 버스 송신은 사용자 승인 범위 안에서만.** 현재 승인된 명령: 난방 켜기/끄기·설정 온도, 가스 잠그기,
    조명·콘센트 켜기/끄기, 환기. LANcap 중계의 공동현관 통화 받기·문 열기·끊기(`ANSWER`/`OPEN`/`HANGUP`, 음성 없음, 2026-12-08 승인).
+   LANcap에서 걸려 온 통화는 누가 걸었든(경비실·관리사무소·다른 세대 포함) 받기·끊기(2026-12-10 승인; 문 열기는 `INTERCOM_DOORS`의 공동현관만, 패드에서 거는 통화는 미승인).
+   LANcap이 월패드 대신 단지 서버의 공지·에너지 페이지를 조회(HTTP GET만, 패드가 요청할 때 + 이번 달 에너지 페이지의 주기 표본(시간차 사용량 탭용, 기본 10분), 2026-12-10 승인; 공지 삭제·보수 신청 등 서버 상태를 바꾸는 요청은 미승인).
    현관 스위치 흉내(엘리베이터 호출), 버스로 인터폰 문 열기, 미확인 헤더 탐색은 **사용자에게 먼저 물을 것**.
    새 명령은 `wallpad_link.cpp`의 빌더 함수로만 추가하고 `client.write`를 다른 곳에 두지 말 것.
 2. **비공개 정보를 커밋하지 말 것.** EW11 주소·WiFi 이름/비밀번호·날씨 위치는 `HomePanel/local_config.h`(git 제외).
@@ -46,13 +48,17 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 |---|---|
 | `SHOT` | 화면 원시 RGB565 (도구: `tools/screenshot.py`) |
 | `TAP|x|y` | 터치 흉내 |
-| `NET` / `NET SCAN` | 연결 방식·상태·패킷 수·WiFi 끊김 이유·LANcap 링크(연결·상대·줄 수·거절 수)·WiFi 보조 칩(C6) 절전·PHY·펌웨어 버전 / + 주변 WiFi 개수 |
+| `NET` / `NET SCAN` | 연결 방식·상태·패킷 수·WiFi 끊김 이유·LANcap 링크(연결·상대·줄 수·거절 수)·LANcap 경유 버스(`NET|rs`: 사용 여부·상태·송신 허용·마지막 실패 이유)·WiFi 보조 칩(C6) 절전·PHY·펌웨어 버전 / + 주변 WiFi 개수(8개까지)·쓰는 SSID 신호 |
 | `DEV` | 장치별 수신 상태, 마지막 명령 상태 |
 | `ASSETS` | 자원 로드 결과 |
 | `PERF` | 그리기 시간(구간별)·루프 멈춤·메모리·작업별 스택·지도 타일 통계 (최댓값 초기화), 마지막 재시작 이유·가동 시간, 재시작 직전 영상 작업·UI 단계(`before_reset`), 화면 절전 상태(`screen|awake/dim/off|idle_ms`) |
 | `PAN|dx|dy` | 지도 드래그 한 프레임 흉내(측정용) |
 | `WIFI` / `WIFI FORGET` | Wi-Fi 설정 화면 상태(방식·프로필 settings/build·연결·변경 진행·실패 이유·검색 수, SSID·비밀번호는 출력 안 함) / 화면에서 저장한 프로필 지우기(다시 시작하면 `local_config.h` 값) |
+| `SOUND` / `SOUND TEST` | 벨소리: 코덱(ES8311) 응답·재생 중·시작/반복 수·샘플·오류 / + 한 번 재생(4.2초) |
 | `VIDEO` | 공동현관 영상: 연결·크기·그림 수·손상·해독 시간·오류(미지원 annex 포함) |
+| `CLIP` | 방문 녹화(microSD): 카드·용량·영상/사진 수·녹화/저장 중·성공/실패·정리 삭제 수·마지막 결과, 단계별 내부 RAM, 최근 3건 |
+| `CLIP TEST <초>` / `CLIP GET <id> mp4\|jpg` / `CLIP DELETE <id>` / `CLIP FILL <MB>` | 시험 녹화(합성 그림·음성, 통화 중 금지) / 파일 꺼내기(`tools/clip_get.py`) / 녹화 지우기 / 카드 채우기(정리 규칙 시험, 0이면 지움) |
+| `ENERGY` / `ELINE <줄>` | 에너지 탭: LANcap 기능(CAPS)·요청 진행·보관 표본 수, 항목별 오늘·속도·이번 달·일평균·월말 예상·지난달 / 시험: LANcap이 보낸 것처럼 `ELOG\|..`·`EDAY\|..`·`ENERGY\|..`·`CAPS\|..` 한 줄 넣기(`CAPS`를 넣으면 실제 LANcap에 요청을 보냄) |
 
 ## PC 도구
 
@@ -62,12 +68,16 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 | `tools/screenshot.py` | 화면 캡처, 터치 흉내 |
 | `tools/assets_pack.py`, `make_font.py`, `make_assets.py`, `make_moon.py` | 화면 자원 생성 (달 지도 미리보기: `make_moon.py`가 로컬에 만드는 `tools/preview/moon_map.png`, git 제외) |
 | `tools/upload_p4.py` | 업로드(자원 포함) |
+| `tools/fetch_media_libs.py` | 녹화용 Espressif 부품(esp_h264·esp_audio_codec, 버전·SHA-256 고정)을 `.arduino/libraries`에 배치. **처음 빌드 전에 한 번** |
+| `tools/clip_get.py` | 패널 SD 카드의 녹화(mp4·jpg)를 USB 시리얼로 꺼내기(손상된 부분은 다시 요청) |
 | `tools/ha_bridge.py` | 선택: Home Assistant ↔ 패널 USB 브리지(엘리베이터·관리실·방문 호출) |
 | `tools/android_panel.py` | 안드로이드 탭 앱: 설정 넣기(`config`), 디버그 명령(`cmd`), 캡처, 터치 (adb forward 127.0.0.1:8890) |
 | `tools/make_android_assets.py` | 탭 앱 화면 자원(아이콘 PNG·달 지도·배경) |
 
 테스트: `py -3 -m unittest discover -s tools -p "test_*.py"`
 H.263 해독기(`HomePanel/h263.cpp`)를 고치면: `py -3 tools\h263_ref.py` (ffmpeg 해독 결과와 비교, WSL g++ 필요)
+LANcap 링크 틀(`HomePanel/lancap_proto.cpp`)·에너지 계산(`HomePanel/energy.cpp`)은 위 테스트에 포함(`test_lancap_proto.py`·`test_energy.py`, WSL g++ 필요).
+MP4 쓰기·읽기(`HomePanel/mp4.cpp`)를 고치면: `py -3 tools\mp4_ref.py` (ffmpeg로 만든 H.264+AAC를 담아 ffprobe·ffmpeg로 확인, WSL g++·ffmpeg 필요)
 
 안드로이드 탭 앱(`android/`, [android/README.md](android/README.md)): `gradlew assembleDebug testDebugUnitTest`.
 버스 송신은 `link/WallpadLink.kt`의 빌더로만(P4와 같은 승인 범위). 비공개 값은 APK에 넣지 말고 `android_panel.py config`로.

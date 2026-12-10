@@ -10,12 +10,14 @@ const uint8_t* ICON_BITMAP = nullptr;
 const uint32_t* ICON_OFFSETS = nullptr;
 MoonLevel MOON_MAP[MOON_MAX_LEVELS] = {};
 int MOON_LEVEL_COUNT = 0;
+const int16_t* RING_PCM = nullptr;
+uint32_t RING_SAMPLES = 0, RING_RATE = 0;
 Font FONT_CAPTION = {}, FONT_BODY = {}, FONT_TITLE = {}, FONT_DISPLAY = {}, FONT_TEXT = {}, FONT_SMALL = {};
 
 namespace {
 struct Header { char magic[4]; uint32_t version, total, count; };
 struct Entry { uint32_t type, offset, size; };
-enum : uint32_t { SECTION_BACKGROUND = 1, SECTION_ICONS = 2, SECTION_FONT = 3, SECTION_MOON = 4 };
+enum : uint32_t { SECTION_BACKGROUND = 1, SECTION_ICONS = 2, SECTION_FONT = 3, SECTION_MOON = 4, SECTION_RING = 5 };
 const char* error = "not loaded";
 
 uint16_t u16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
@@ -81,6 +83,11 @@ bool assetsBegin() {
           MOON_MAP[n++] = {size, reinterpret_cast<const uint16_t*>(s + off), reinterpret_cast<const int8_t*>(s + rel)};
         }
         MOON_LEVEL_COUNT = n;
+      }
+    } else if(e.type == SECTION_RING) {
+      const uint32_t rate = u32(s), count = u32(s+4);
+      if(rate >= 8000 && rate <= 48000 && count >= rate / 2 && count <= (e.size - 8) / 2) {
+        RING_PCM = reinterpret_cast<const int16_t*>(s + 8); RING_SAMPLES = count; RING_RATE = rate;
       }
     } else if(e.type == SECTION_FONT) {
       const uint16_t id = u16(s), height = u16(s+2);

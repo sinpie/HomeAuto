@@ -79,6 +79,7 @@ struct WallpadSnapshot {
   uint32_t packets;     // checksum-valid packets
   uint32_t badBytes;    // bytes that did not form a valid packet
   uint32_t lastPacketAt;
+  bool viaLancap;       // the bus comes through LANcap's RS|.. lines (its CAPS lists "rs"), not the EW11
   HeatZone zones[HEAT_ZONES];
   GasState gas;
   LightGroup lights[LIGHT_GROUPS];
@@ -142,7 +143,7 @@ WifiSetup wifiSetup();
 void wifiScan();                                       // Wi-Fi only; ignored while a scan or a change runs
 // Checks the input (name 1..32 bytes; password empty, 8..63 printable ASCII, or 64 hex digits). false: refused.
 bool wifiUse(const char* ssid, const char* password);
-void wifiForget();                                     // back to local_config.h after a restart
+bool wifiForget();   // back to local_config.h after a restart; false: a change is being tried (nothing forgotten)
 
 // Debug (serial "NET", "NET SCAN"): link details and the last WiFi disconnect reason.
 // With scan, also reports how many networks are visible and whether the configured
@@ -163,8 +164,12 @@ struct LancapStatus {
   uint32_t lines;        // event lines passed on
   uint32_t rejected;     // failed handshakes, bad frames, unknown lines
   uint32_t lastAt;       // millis() of the last accepted line
+  uint32_t sessions;     // authenticated connections so far (a new one: what LANcap said before no longer holds)
 };
 void lancapBegin(uint16_t beaconPort, const char* keyHex);   // keyHex: 64 hex characters, else off
+// lancapPop() gives this line first for every new authenticated connection, before any of its lines (lines of the
+// connection before it are thrown away). LANcap cannot send it: it is not an event the link passes on.
+constexpr char LANCAP_NEW_SESSION[] = "@NEW";
 bool lancapPop(char* line, size_t n);   // next event line for the UI (non-blocking)
 // Drop the LANcap link and connect again (within about 15 s). LANcap sends PING and the wallpad address right
 // after every connect, so this is how the panel asks again for an address it is missing (the link is one-way).

@@ -95,7 +95,7 @@ void circle(int cx,int cy,int r,uint16_t c,unsigned alpha) { shape(cx-r, cy-r, 2
 // when the page's glass cards are the same as last time; glass() then only records itself.
 namespace {
 constexpr size_t FRAME_BYTES = size_t(SCREEN_W) * SCREEN_H * 2;
-constexpr int GLASS_MAX = 24, GLASS_KEYS = 8;
+constexpr int GLASS_MAX = 24, GLASS_KEYS = 9;
 struct GlassRec { int16_t x, y, w, h, r; uint16_t alpha; };
 struct GlassCache { uint16_t* buf = nullptr; const uint16_t* background = nullptr; GlassRec rec[GLASS_MAX]; int n = 0; bool valid = false; };
 GlassCache caches[GLASS_KEYS];

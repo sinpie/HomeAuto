@@ -243,7 +243,7 @@ bool fetch() {
   next.fetchedAt = millis();
   next.lat = lat; next.lon = lon;
   memcpy(next.place, place, sizeof(next.place));
-  if(!next.valid) return false;   // a cut-off answer must not replace the forecast on screen
+  if(!next.valid) { error = "날씨 응답 오류"; return false; }   // a cut-off answer must not replace the forecast on screen
   // UV index from Open-Meteo's default model (small second request; 255 = unknown if it fails)
   {
     snprintf(url, sizeof(url), "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f"
@@ -252,8 +252,9 @@ bool fetch() {
     if(httpGet(url, uvBody)) {
       const char* uvDaily = section(uvBody.c_str(), "daily");
       float uv[WX_DAYS];
+      std::fill(uv, uv + WX_DAYS, -1.f);   // numbers() leaves a null entry untouched: it stays unknown (255)
       const int nuv = uvDaily ? numbers(uvDaily, nullptr, "uv_index_max", uv, WX_DAYS) : 0;
-      for(int i = 0; i < nuv && i < nd; ++i) next.days[i].uv = uint8_t(lroundf(std::max(0.f, uv[i])));
+      for(int i = 0; i < nuv && i < nd; ++i) if(uv[i] >= 0) next.days[i].uv = uint8_t(lroundf(uv[i]));
     }
   }
   xSemaphoreTake(mutex, portMAX_DELAY);
@@ -409,6 +410,8 @@ void task(void*) {
       if(!located) { located = true; startClock(); }
       eclipsesStale = true;
       nextAt = millis();
+      continue;   // the sun/moon paths for the new place first (top of the loop), then eclipses and the forecast;
+                  // otherwise the weather page would compute the paths itself on the UI core meanwhile
     }
     // after the first forecast (seconds of work; the weather comes first)
     const bool skyInputs = timeSet && (lat != 0 || lon != 0) && (data.valid || fetchTried);

@@ -25,7 +25,13 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
 - **LANcap(선택)**: 월패드↔아파트 망 이더넷 탭. 패널이 UDP 비콘(8892)으로 찾아 TCP로 접속, 공유 키 HMAC 상호 인증 뒤
   암호화·인증된 줄을 받음(`wallpad_link.cpp`의 lancap 태스크 → 큐 → UI). 받는 줄: `PING`, `ELEV`, `RING`, `OFFICE`,
   `WALLPAD`, `WIFI`(LANcap Wi-Fi 신호, 설정 화면 LANcap 칸), `DOOR`(공동현관 호출), `CAR`(차량 입차), `SET`(공유 설정), `ELEVERR`, `OFFICEERR`,
-  `RES|ANSWER|..`·`RES|OPEN|..`(통화 명령 결과). 나머지는 버림.
+  `RES|ANSWER|..`·`RES|OPEN|..`(통화 명령 결과), `CAPS`(LANcap 기능 목록), `ELOG`·`EDAY`·`ENERGY`(에너지 탭). `NOTICE`·`STAT`·`CALLER`·`HIST`는
+  받되 아직 쓰지 않음. 모르는 줄, 63바이트보다 긴 줄(259바이트까지 인증 확인, 더 길면 번호만 셈), 제어 문자·깨진 UTF-8 줄은
+  건너뛰고 링크는 유지(번호·태그가 틀리면 끊음). 올바른 UTF-8은 받음. 큐(32칸)가 차면 lancap 태스크가 2초까지 기다림.
+  새 연결마다 큐를 비우고 `@NEW` 표시 줄을 먼저 넣어 UI가 줄과 같은 순서로 새 연결을 앎(이전 연결의 CAPS·주소를 버림).
+  `DOOR|idle`(진행 중인 호출 없음)은 남은 호출 팝업을 닫고, 화면에 있는 호출의 `DOOR|ring` 반복은 기록·녹화를 새로 만들지 않음.
+  에너지 요청(`ELOG|<epoch>`, `EDAY|<yyyymmdd>`, `ENERGY|yyyy|mm` 이번 달·지난달)은 CAPS를 받은 뒤 하나씩, 날이 바뀐 뒤(01:05)와
+  달이 바뀔 때 전부 다시, 빠진 것(오늘 EDAY, END가 안 온 달)만 30분마다 다시.
   반대 방향은 엘리베이터 호출 명령(`CALL|D`/`CALL|U`), 공동현관 통화 명령(`ANSWER|<호출기>`·`OPEN`·`HANGUP`, 2단계·음성 없음,
   사용자 승인 2026-12-08)과 공유 설정(`SET|loc|위도|경도`): UI → 명령 큐(2칸) → 같은 세션으로
   암호화해 보냄, 끊기면 버림(공유 설정은 보낸 뒤 LANcap이 1초 넘게 지나 줄을 보낼 때까지 보관했다가, 그 전에 끊기면 새 링크에 다시 보냄).
@@ -41,6 +47,12 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
 - **설정 공유**: 패널(P4·탭)에서 위치를 고르면 `SET|loc|위도|경도`를 보내고, LANcap 브로커가 최신 값을 저장(`SETTINGS_FILE`)해
   다른 모든 패널에 전달, 나중에 연결한 패널에도 보냄. 받은 값은 적용만 하고 다시 보내지 않음. P4 → 탭, 탭 → P4 둘 다
   실기기 확인. 실제 LANcap 보드와 패널 사이 인증·수신은 확인됨.
+- **RS485 버스를 LANcap으로(EW11 없이)**: LANcap의 `CAPS`에 `rs`가 있으면 패널은 `RS|SUB|1`을 보내고 EW11 소켓을 닫음.
+  `RS|P|<질의>|<응답>` 쌍을 질의·응답 순서로 같은 패킷 해석 코드에 넣고, 명령은 같은 빌더·대기열을 거쳐 `RS|C|<id>|<본문 hex>`로
+  한 번만 보냄(버스 타이밍·다시 보내기·승인 범위 재검사는 LANcap). 성공은 `RS|R|<id>|ok`(장치가 확인함)로만, 20초 안에 답이 없으면 실패 표시.
+  `RS|S`가 `quiet`(포트는 열렸으나 조용)이면 "LANcap 버스 응답 대기". `RS|S`가 `down`/`off`이거나 45초 동안 RS 줄이 없거나, `rs`가 없거나
+  LANcap 링크가 끊기면 EW11 경로로 돌아가고, `up`/`quiet`가 다시 오면 RS 경로로. 두 경로로 동시에 보내지 않음.
+  줄 해석은 `lancap_proto.cpp`(PC 테스트 포함). 규격: `LANcap/ebyte/WALLPAD_PROXY.md` 7.4. **실제 `rs` 보드에서는 아직 미확인.**
 - **안드로이드 탭(선택, `android/`)**: 같은 화면을 태블릿에서. EW11·LANcap에 P4와 나란히 접속(EW11은 두 클라이언트에
   같은 버스 데이터를 줌, 실측). 디버그는 127.0.0.1:8890 + `adb forward`. 자세한 것은 [android/README.md](../android/README.md).
 - **디버그**: 같은 USB 시리얼로 화면 캡처(`SHOT`), 터치 흉내(`TAP|x|y`), 상태 조회(`NET`, `DEV`, `ASSETS`),
@@ -53,11 +65,17 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
 | `HomePanel.ino` | 비어 있음(진입점은 `app.cpp`; Arduino 자동 프로토타입 회피) |
 | `app.cpp` | UI 상태, 페이지(홈·날씨·보일러·제어·방문 호출·설정), 터치, USB 시리얼 프로토콜, `setup()`/`loop()` |
 | `gfx.cpp/.h` | 소프트웨어 렌더러: RGB565 알파 블렌딩, 안티앨리어싱 둥근 사각형(SDF), 4비트 글꼴·아이콘, 공용 색 |
+| `sound.cpp/.h` | 스피커: ES8311 코덱(I2C 0x18, 터치와 같은 버스)·I2S·앰프(GPIO11). 공동현관 호출이 울리는 동안만 켜고 `sound` 작업(코어 0, 우선순위 5)이 `assets.bin`의 벨소리를 반복 재생 |
 | `panel.cpp/.h` | MIPI-DSI(JD9165) 패널, 프레임 버퍼 2개 + vsync 전환, 백라이트(0 = 끔, 화면 절전은 `app.cpp`), GT911 터치(I2C) |
 | `assets.cpp/.h`, `assets_data.h`, `font_data.h` | `ffat` 파티션의 화면 자원(배경·아이콘·글꼴)을 mmap. `assets_data.h`는 생성 파일(아이콘 ID) |
 | `wallpad_link.cpp/.h` | 네트워크(WiFi/이더넷), EW11 TCP 연결, SDS 패킷 해석, 장치 상태, 명령 송신(화이트리스트, 장치별 마지막 값 대기열, 간격·횟수 제한), LANcap 링크(비콘 발견, HMAC-SHA256 인증·암호화, 이벤트 줄 수신, 엘리베이터 호출 명령 송신), Wi-Fi 설정(검색, 새 프로필 30초 시도 → 저장 또는 이전으로 복귀, Preferences `wifi`) |
 | `weather.cpp/.h` | 위치(저장값 → 설정값 → IP 추정), NTP, Open-Meteo 예보(ECMWF, 실패 시 2→30분 간격), 지명·장소 검색, 일식·월식 탐색, 해·달 경로(뜰 때~질 때 한 번, 72점: 해는 오늘, 달은 지금/다음) |
 | `astro.cpp/.h` | 해·달(Meeus 저정밀 급수)·행성(JPL 근사 요소, 세차 보정) 위치, 방위·고도, 뜨고 지는 시각, 달 위상, 일식·월식 탐색과 그리기용 기하 |
+| `clip.cpp/.h` | 방문 녹화: 영상 작업이 넘기는 그림(H.263 해독 결과)을 하드웨어 H.264로, 'A' 음성(G.723.1)을 8kHz로 모아 30초까지 PSRAM에 담고, `clip` 작업(코어 0, 우선순위 1)이 JPEG(하드웨어)·AAC·MP4로 SD 카드(SDMMC 4비트, 핀 43/44/39~42, LDO 4번)에 씀. 카드 정리 규칙, 목록, 사진 보기·재생(tinyh264) |
+| `lancap_proto.cpp/.h` | LANcap 링크 틀(아두이노 없음, PC 테스트 `tools/test_lancap_proto.py`): 줄 조립(TCP 조각과 무관, 너무 긴 줄 버림), `E|` 줄 확인·복호(번호·태그 확인 뒤; 길거나 제어 문자·깨진 UTF-8인 진짜 줄은 건너뜀, 링크 유지), `C|` 명령 봉인, HELLO/AUTH/OK, 영상 기록 머리·태그·키스트림 |
+| `energy.cpp/.h` | 에너지 탭 자료(아두이노 없음, PC 테스트 `tools/test_energy.py`): `ELOG`/`EDAY`/`ENERGY` 줄 해석·보관(PSRAM), 한국 시각 달력, 오늘 사용·최근 속도(서버 값이 바뀐 두 시각)·이번 달·일평균(최근 8일 키)·월말 예상·그래프 점, 요청 순서(하나씩, 15초 무응답 다음, busy 10초 뒤 한 번). 안드로이드 앱과 같은 정의 |
+| `mp4.cpp/.h` | MP4 쓰기(ftyp·mdat·moov, avc1+mp4a)·읽기(영상 표본 표). 아두이노 없이 PC에서도 빌드(`tools/mp4_ref.py`) |
+| `src/g723/` | G.723.1 해독기(FFmpeg, LGPL 2.1, 안드로이드 앱과 같은 코드). C++에서는 `g723_pcm.h`만 씀 |
 | `h263.cpp/.h` | H.263 기본형 해독기(I·P 그림, 반화소 움직임, GOB 머리말; sub-QCIF~4CIF). annex(UMV·SAC·AP·PB·H.263+)는 "미지원"으로 알림. 아두이노 없이 PC에서도 빌드(`tools/h263_ref.py`가 ffmpeg 결과와 비교) |
 | `geo_map.cpp/.h` | 위치 설정 지도: Esri 도로(≤13단계)/위성(14~17) 타일 JPEG를 하드웨어로 풀고, 위성 위에 도로·지명 PNG(ROM miniz로 해제)를 합성, PSRAM 40장 캐시. TLS 연결 재사용 |
 | `board_config.h` | 화면·핀 상수, `local_config.h`(비공개) 포함 |
@@ -96,7 +114,8 @@ HomePanel은 7인치 ESP32-P4 보드(GUITION JC1060P470C_I_W_Y)에서 돌아가�
 ```
 tools/make_assets.py (배경 사진 처리, 아이콘 그리기) ─┐
 tools/make_font.py   (UI 문구 → Noto Sans KR 4비트, 입력용 한글 전체) ─┤
-tools/make_moon.py   (달 표면 지도 + 기복, 256~16px 밉맵) ────────────┴→ tools/assets_pack.py → assets/assets.bin (+ HomePanel/assets_data.h)
+tools/make_moon.py   (달 표면 지도 + 기복, 256~16px 밉맵) ────────────┤
+LANcap/ebyte/relay/make_ring.py (공동현관 벨소리, 48kHz 모노) ────────┴→ tools/assets_pack.py → assets/assets.bin (+ HomePanel/assets_data.h)
 tools/upload_p4.py → 바뀌었을 때만 ffat 파티션(0x610000)에 기록 → 부팅 시 assets.cpp가 mmap
 ```
 
