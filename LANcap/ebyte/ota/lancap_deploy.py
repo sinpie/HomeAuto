@@ -26,7 +26,8 @@ _PARENTS = Path(__file__).resolve().parents
 ROOT = _PARENTS[3] if len(_PARENTS) > 3 else Path.cwd()
 OVERLAY = ROOT / "LANcap" / "ebyte" / "rootfs" / "overlay"
 PATTERNS = [("usr/local/sbin", "*", 0o755), ("etc/systemd/system", "lancap-*.service", 0o644),
-            ("etc/lancap", "lancap.conf", 0o644), ("etc/systemd/network", "*-lancap-*.network", 0o644)]
+            ("etc/lancap", "lancap.conf", 0o644), ("etc/systemd/network", "*-lancap-*.network", 0o644),
+            ("etc/systemd/system/dev-shm.mount.d", "*.conf", 0o644)]
 TEXT_NOTE = "lancap-ota (a binary) and the kernel are not part of this: use lancap_ota.py update"
 # Built, not in git (scripts/build-relay.sh in WSL): copied when present.
 _WORK = ROOT / "LANcap" / "ebyte" / "work"

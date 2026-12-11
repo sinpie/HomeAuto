@@ -36,6 +36,19 @@ def ffbin(name):
     return p
 
 
+_FPS_OPT = None
+
+
+def passthrough(ff):
+    """-fps_mode (ffmpeg 5.1 and later; 7.x dropped -vsync) or -vsync (older)"""
+    global _FPS_OPT
+    if _FPS_OPT is None:
+        r = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.1", "-fps_mode", "passthrough",
+                            "-f", "null", "-"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _FPS_OPT = ["-fps_mode", "passthrough"] if r.returncode == 0 else ["-vsync", "passthrough"]
+    return _FPS_OPT
+
+
 def read_lcr(path):
     """head, [(kind, ms, payload)]; a file cut short ends at its last whole record"""
     with open(path, "rb") as f:
@@ -139,7 +152,7 @@ def convert(path, out_dir, audio="mix", fps=15, quiet=False):
             w, h = int(wh[0]), int(wh[1])
             fsize = w * h * 3 // 2
             # decoded pictures, one per recorded picture, in order (no rate guessing)
-            dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-f", "h263", "-i", h263, "-vsync", "passthrough",
+            dec = subprocess.Popen([ff, "-hide_banner", "-loglevel", "error", "-f", "h263", "-i", h263, *passthrough(ff),
                                     "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], stdout=subprocess.PIPE)
             args += ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-"]
             maps += ["-map", f"{n_in}:v"]
@@ -180,11 +193,11 @@ def convert(path, out_dir, audio="mix", fps=15, quiet=False):
         if pics:
             # each picture is held until the next one arrived: the output frame at time t shows the last picture before t
             n_out = int(total * fps / 1000) + 1
-            cur, nxt, idx = None, None, 0
+            cur, nxt, idx, ndec = None, None, 0, 0
             err = []
 
             def pump():
-                nonlocal cur, nxt, idx
+                nonlocal cur, nxt, idx, ndec
                 try:
                     for j in range(n_out):
                         t = j * 1000 / fps
@@ -194,6 +207,7 @@ def convert(path, out_dir, audio="mix", fps=15, quiet=False):
                                 idx = len(pics)   # the decoder gave fewer pictures (a damaged one): the last one stays
                                 break
                             cur = fr
+                            ndec += 1
                             idx += 1
                         enc.stdin.write(cur if cur is not None else bytes(w * h) + bytes([128]) * (w * h // 2))
                 except (BrokenPipeError, OSError) as e:
@@ -207,7 +221,9 @@ def convert(path, out_dir, audio="mix", fps=15, quiet=False):
             th.start()
             th.join()
             dec.stdout.close()
-            dec.wait()
+            if dec.wait() != 0 and ndec == 0:
+                enc.wait()
+                raise RuntimeError(f"{path}: the pictures could not be decoded (ffmpeg {dec.returncode})")
         rc = enc.wait()
         if rc != 0:
             raise RuntimeError(f"{path}: ffmpeg failed ({rc})")

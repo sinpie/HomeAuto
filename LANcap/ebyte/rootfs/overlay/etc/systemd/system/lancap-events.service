@@ -15,6 +15,8 @@ RestartSec=5
 # board, measured 2026-12-09) can use a second core.
 CPUAffinity=0 2
 Nice=5
+# memory short (97 MB, no swap): the kernel kills the watchers first, the wallpad's own traffic last (2026-12-11)
+OOMScoreAdjust=-800
 
 [Install]
 WantedBy=multi-user.target

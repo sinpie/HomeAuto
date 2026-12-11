@@ -17,3 +17,12 @@ else
 fi
 rm -f /tmp/unknown_watch.$$
 echo "first kinds since start: $(journalctl -u lancap-events -b --no-pager -o cat 2>/dev/null | grep -c 'first packet kind')"
+# memory (97 MB, no swap): what is available, each LANcap service's share, the RAM file systems; LOW below 25 MB
+a=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+m=""
+for s in lancap-events lancap-relay lancap-wifi lancap-watch lancap-elev-watch; do
+	c=$(cat /sys/fs/cgroup/system.slice/$s.service/memory.current 2>/dev/null)
+	[ -n "$c" ] && m="$m ${s#lancap-}=$((c / 1024 / 1024))M"
+done
+t=$(df -m /tmp /run /var/log /dev/shm 2>/dev/null | awk 'NR > 1 {printf " %s=%sM", $6, $3}')
+echo "mem: $a MB available$([ "$a" -lt 25 ] && echo ' LOW'); services:$m; ram files:$t"

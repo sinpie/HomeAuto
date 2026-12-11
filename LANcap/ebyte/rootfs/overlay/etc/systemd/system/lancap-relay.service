@@ -17,6 +17,8 @@ Restart=always
 RestartSec=1
 WatchdogSec=3
 Nice=-10
+# memory short (97 MB, no swap): the kernel kills the watchers first, the wallpad's own traffic last (2026-12-11)
+OOMScoreAdjust=-900
 
 [Install]
 WantedBy=multi-user.target

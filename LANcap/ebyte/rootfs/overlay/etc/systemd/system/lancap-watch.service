@@ -10,6 +10,8 @@ Restart=on-failure
 RestartSec=30
 Nice=10
 MemoryMax=24M
+# memory short (97 MB, no swap): the kernel kills the watchers first, the wallpad's own traffic last (2026-12-11)
+OOMScoreAdjust=500
 
 [Install]
 WantedBy=multi-user.target
