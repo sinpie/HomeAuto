@@ -17,12 +17,16 @@ else
 fi
 rm -f /tmp/unknown_watch.$$
 echo "first kinds since start: $(journalctl -u lancap-events -b --no-pager -o cat 2>/dev/null | grep -c 'first packet kind')"
-# memory (97 MB, no swap): what is available, each LANcap service's share, the RAM file systems; LOW below 25 MB
+# memory (97 MB, no swap) against the budget of STATUS.md "메모리 예산": each part's MB now / its budget, OVER past it,
+# LOW when less than 25 MB is available
 a=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
 m=""
-for s in lancap-events lancap-relay lancap-wifi lancap-watch lancap-elev-watch; do
-	c=$(cat /sys/fs/cgroup/system.slice/$s.service/memory.current 2>/dev/null)
-	[ -n "$c" ] && m="$m ${s#lancap-}=$((c / 1024 / 1024))M"
+for sb in events:8 relay:4 wifi:4 watch:6 elev-watch:4 ssh:22; do
+	s=${sb%%:*}; b=${sb##*:}
+	case $s in ssh) d=/sys/fs/cgroup/system.slice/ssh.service ;; *) d=/sys/fs/cgroup/system.slice/lancap-$s.service ;; esac
+	c=$(cat $d/memory.current 2>/dev/null) || continue
+	c=$((c / 1024 / 1024))
+	m="$m $s=$c/$b$([ $c -gt $b ] && echo ' OVER')"
 done
-t=$(df -m /tmp /run /var/log /dev/shm 2>/dev/null | awk 'NR > 1 {printf " %s=%sM", $6, $3}')
-echo "mem: $a MB available$([ "$a" -lt 25 ] && echo ' LOW'); services:$m; ram files:$t"
+t=$(df -m /run /tmp /var/log /var/tmp /dev/shm 2>/dev/null | awk 'NR > 1 {printf " %s=%s/%s", $6, $3, $2}')
+echo "mem: $a MB available$([ "$a" -lt 25 ] && echo ' LOW'); MB now/budget:$m; RAM files now/limit:$t"

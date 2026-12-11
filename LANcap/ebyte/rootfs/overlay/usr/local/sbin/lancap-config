@@ -29,6 +29,10 @@ prep "$OTA_DEV" ota
 # /run holds the RAM journal (up to 8 MB, journald.conf) and systemd refuses daemon-reload with less than 16 MB free
 # there: its default size (20 % of 97 MB) left 15.4 MB (seen 2026-12-11). A bigger limit takes no memory by itself.
 mount -o remount,size=32m /run || echo "lancap-config: /run not made larger"
-# nothing uses /dev/shm: 4 MB instead of half the RAM (systemd mounts it itself, so the drop-in alone may not hold)
-mount -o remount,size=4m /dev/shm || echo "lancap-config: /dev/shm not made smaller"
+# memory budget (STATUS.md "메모리 예산"): the small RAM file systems at what they hold plus room. /dev/shm (unused) 1 MB
+# instead of half the RAM (systemd mounts it itself, so the drop-in alone may not hold), /var/log 2 MB (8 kB used),
+# /var/tmp 1 MB (unused). /tmp stays 16 MB: it is the diagnostics' room (captures), counted in the ssh share.
+mount -o remount,size=1m /dev/shm || echo "lancap-config: /dev/shm not made smaller"
+mount -o remount,size=2m /var/log || echo "lancap-config: /var/log not made smaller"
+mount -o remount,size=1m /var/tmp || echo "lancap-config: /var/tmp not made smaller"
 exit 0

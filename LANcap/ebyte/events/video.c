@@ -149,8 +149,8 @@ static int vsend(struct vconn *v, const unsigned char *pt, size_t n, int pic, in
 			v->sync = 0;
 		}
 		v->frames++;
-	} else if (v->out.len > 1048576) {
-		vdrop(v, "not reading (more than 1 MiB queued)");
+	} else if (v->out.len > 524288) {   /* memory budget: 8 viewers x 512 KiB (players stop at 300 kB) */
+		vdrop(v, "not reading (more than 512 KiB queued)");
 		return 0;
 	}
 	seal_video(&v->kenc, &v->kmac, ++v->seq, pt, n, &v->out);

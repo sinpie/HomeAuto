@@ -19,6 +19,8 @@ WatchdogSec=3
 Nice=-10
 # memory short (97 MB, no swap): the kernel kills the watchers first, the wallpad's own traffic last (2026-12-11)
 OOMScoreAdjust=-900
+# memory budget (STATUS.md "메모리 예산", 2026-12-11): 4 MB (peak 1.2 MB). No limit on purpose: the wallpad's traffic must never wait
+# for memory to be taken back (watched hourly instead)
 
 [Install]
 WantedBy=multi-user.target

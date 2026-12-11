@@ -17,6 +17,9 @@ CPUAffinity=0 2
 Nice=5
 # memory short (97 MB, no swap): the kernel kills the watchers first, the wallpad's own traffic last (2026-12-11)
 OOMScoreAdjust=-800
+# memory budget (STATUS.md "메모리 예산", 2026-12-11): 8 MB (peak 1.1 MB; worst case of its queues about 6.5 MB). Above it
+# the kernel takes back its cache first: never killed for it
+MemoryHigh=8M
 
 [Install]
 WantedBy=multi-user.target

@@ -13,6 +13,8 @@ RestartSec=5
 CPUAffinity=0
 Nice=5
 OOMScoreAdjust=-500
+# memory budget (STATUS.md "메모리 예산", 2026-12-11): 4 MB (peak 2.4 MB), soft
+MemoryHigh=4M
 
 [Install]
 WantedBy=multi-user.target

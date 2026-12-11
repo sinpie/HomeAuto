@@ -9,7 +9,8 @@ ExecStart=/usr/local/sbin/lancap-watch-run watch
 Restart=on-failure
 RestartSec=30
 Nice=10
-MemoryMax=24M
+# memory budget (STATUS.md "메모리 예산", 2026-12-11): 5 MB (peak 3.4 MB in 16 h); killed and restarted past 6 MB
+MemoryMax=6M
 # memory short (97 MB, no swap): the kernel kills the watchers first, the wallpad's own traffic last (2026-12-11)
 OOMScoreAdjust=500
 
