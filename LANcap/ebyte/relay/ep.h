@@ -31,7 +31,8 @@ struct cx {
 	char key[32];
 	unsigned char setup[SC_MAX];  /* this call's SETUP: its identifiers and call reference */
 	size_t setup_n;
-	unsigned char in[2][4096];    /* message bytes from the station [0], the wallpad [1] */
+	unsigned char in[2][4096 + 1600];   /* message bytes from the station [0], the wallpad [1]: a message is at most 4096
+	                                     * (EP_MSG_MAX), the rest is room for the next segment's start (review 2026-12-11) */
 	size_t inn[2];
 	int arq;                      /* 0 not sent, 1 waiting, 2 confirmed, 3 rejected or no answer */
 	uint16_t arq_seq;

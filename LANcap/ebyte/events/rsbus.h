@@ -10,7 +10,7 @@ struct rsbus {
 	unsigned char buf[64];
 	int len;
 	unsigned char qh, qc;   /* head and command of the last wallpad packet: a reply's length follows from it */
-	long packets, bad;      /* packets accepted, bytes that fit no packet */
+	unsigned long packets, bad;   /* packets accepted, bytes that fit no packet (unsigned: wraps, never overflows) */
 	void (*pkt)(void *ctx, const unsigned char *p, int n);
 	void *ctx;
 };

@@ -622,6 +622,8 @@ void relay_tick(void)
 		if (RL && DOOR.on && !strcmp(DOOR.ck, RL->ck)) {
 			char ck[32];
 			snprintf(ck, sizeof ck, "%s", RL->ck);
+			if (RL->state == RL_RELAY)
+				RL->state = RL_CLOSING;   /* door_end -> relay_end would send BYE after the DROP: "nothing more is sent" */
 			door_end(ck, why);
 		}
 		relay_cleanup();

@@ -168,7 +168,7 @@ static void state_sig(char *o, size_t n)
 
 static void status_line(char *l, size_t n)
 {
-	snprintf(l, n, "RS|S|%s|%ld|%ld|%d", state_now(), bus.packets % 1000000000L, bus.bad % 1000000000L, tx_now());
+	snprintf(l, n, "RS|S|%s|%lu|%lu|%d", state_now(), bus.packets % 1000000000UL, bus.bad % 1000000000UL, tx_now());
 }
 
 static void status_push(void)
@@ -755,7 +755,7 @@ void rs485_status(char *o, size_t n)
 	int nc = conns_snapshot(list);
 	for (int i = 0; i < nc; i++)
 		subs += list[i]->rs_sub;
-	snprintf(o, n, "%s on %s, %d baud 8%c1; %ld packets, %ld bad bytes; %d pairs known, %ld lines to %d pad(s); commands %s: %ld sent, %ld confirmed, %ld failed, %d waiting",
+	snprintf(o, n, "%s on %s, %d baud 8%c1; %lu packets, %lu bad bytes; %d pairs known, %ld lines to %d pad(s); commands %s: %ld sent, %ld confirmed, %ld failed, %d waiting",
 		 state_now(), dev, baud, parity, bus.packets, bus.bad, ncache, n_lines, subs,
 		 !tx_on ? "off (RSBUS_TX=0)" : kill_switch() ? "off (kill switch)" : "on", n_sent, n_ok, n_fail, nqueue + cur_on);
 }

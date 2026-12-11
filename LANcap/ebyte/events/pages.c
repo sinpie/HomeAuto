@@ -161,7 +161,7 @@ static int load_line(char *l, void *ctx)
 		   day >= 20000101 && day <= 20991231) {
 		D[nd].day = day;
 		for (int i = 0; i < 5; i++)
-			snprintf(D[nd].v[i], sizeof D[nd].v[i], "%s", is_number(v[i]) ? v[i] : "-");
+			snprintf(D[nd].v[i], sizeof D[nd].v[i], "%s", is_number(v[i]) && strlen(v[i]) <= 8 ? v[i] : "-");   /* EDAY stays <= 63 */
 		nd++;
 	}
 	return 0;

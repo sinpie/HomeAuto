@@ -177,6 +177,8 @@ void on_seg(struct flow *fl, struct leg *l, uint8_t flags, uint32_t seq, uint32_
 	if (!l->syn_rcvd)
 		return;
 	int need_ack = 0;
+	if (n && l->fin_rcvd)   /* data past the peer's own FIN: acknowledged, never copied (review 2026-12-11) */
+		n = 0, need_ack = 1;
 	if (n) {
 		need_ack = 1;
 		uint32_t skip = l->rcv_nxt - seq;   /* bytes we have already */

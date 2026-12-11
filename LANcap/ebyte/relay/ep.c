@@ -397,7 +397,7 @@ void ep_bytes(struct flow *fl, struct leg *l, const unsigned char *d, size_t n)
 	while (x->inn[s] - p >= 4) {
 		const unsigned char *h = x->in[s] + p;
 		size_t tl = (size_t)(h[2] << 8 | h[3]);
-		if (h[0] != 3 || tl < 7 || tl > sizeof x->in[s]) {
+		if (h[0] != 3 || tl < 7 || tl > 4096) {
 			if (!s && !x->setup_n) {
 				ep_splice(x, h, x->inn[s] - p, "the station does not speak TPKT");
 				return;
@@ -523,8 +523,11 @@ void ep_tick(void)
 				x->used = 0;
 			continue;
 		}
-		if (!x->setup_n)
+		if (!x->setup_n) {   /* connected but no SETUP: 4 such links would hold every slot for IDLE_MAX (review 2026-12-11) */
+			if (t - fl->born > 10)
+				flow_abort(fl, "no SETUP within 10 s of the connection");
 			continue;
+		}
 		if (!x->alerted && (x->arq >= 2 || t - x->t0 > 0.5)) {   /* the wallpad's ALERTING follows the server's ACF */
 			x->alerted = 1;
 			x->connect_at = t + 1.05;   /* and its CONNECT 1.05 s later, every call */

@@ -48,6 +48,7 @@
 #include "ctl.h"
 #include "stats.h"
 #include <linux/netlink.h>
+#include <fcntl.h>
 #include <linux/rtnetlink.h>
 #include <poll.h>
 
@@ -69,6 +70,8 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	setvbuf(stderr, NULL, _IOLBF, 0);
+	/* a slow journal must never stall the loop past the 3 s watchdog: a log line that does not fit is dropped (review 2026-12-11) */
+	fcntl(2, F_SETFL, fcntl(2, F_GETFL) | O_NONBLOCK);
 	srand((unsigned)time(NULL) ^ (unsigned)getpid());
 	struct port a = { .name = argv[1], .fd = -1 }, b = { .name = argv[2], .fd = -1 };
 	rs.ports[0] = &a;

@@ -342,7 +342,10 @@ def check(d):
     st.drain(0.1)
     # nothing more for this call afterwards
     # an ANSWER read after the end may be refused (RES|ANSWER|FAIL|nocall), never taken
-    r2 = [x for x in prx("A", (te or time.monotonic())) if x.startswith(("RES|ANSWER|OK", "DOOR|talk", "DOOR|ring"))]
+    # by order, not time: lines read in one go share a timestamp, so an OK sent before DOOR|end looked "after" it
+    rx = prx("A", t0)
+    after = rx[rx.index("DOOR|end|12") + 1:] if "DOOR|end|12" in rx else []
+    r2 = [x for x in after if x.startswith(("RES|ANSWER|OK", "DOOR|talk", "DOOR|ring"))]
     ok(not r2, "no talk or OK for that call after DOOR|end (%s)" % r2)
 
     # ---------------------------------------------------------------- 4: HANGUP races the station's RELEASE COMPLETE

@@ -34,7 +34,10 @@ int queue_lines(struct conn *c, const char *const *lines, int n)
 		}
 		len += l + 1;
 	}
-	if (len > 0xffff || c->bulk.len + len + 2 > QMAX)
+	/* the last kB is kept for the closing line of a reply (…|END|n, NOTICE|BEND): a full queue drops lines in the middle,
+	 * counted in n, but never the end the pad waits for (review 2026-12-11) */
+	int end = n == 1 && (strstr(lines[0], "|END|") || strstr(lines[0], "|BEND|") || strstr(lines[0], "|LEND|"));
+	if (len > 0xffff || c->bulk.len + len + 2 > (size_t)(end ? QMAX : QMAX - 1024))
 		return 0;
 	unsigned char h[2] = { (unsigned char)(len >> 8), (unsigned char)len };
 	buf_add(&c->bulk, h, 2);

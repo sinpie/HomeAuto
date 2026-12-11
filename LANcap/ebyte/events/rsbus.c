@@ -121,10 +121,10 @@ void rsbus_idle(struct rsbus *b)
 			accept(b, LENGTHS[i]);
 			return;
 		}
-	if (b->len >= 24) {
-		b->bad += b->len;
-		b->len = 0;
-	}
+	/* called after 30 ms of quiet: a packet's bytes come back to back, so what is left now can never become one (a
+	 * byte lost to a parity error, noise). Kept, it made the loop wake every 1 ms until the next byte (review 2026-12-11). */
+	b->bad += b->len;
+	b->len = 0;
 }
 
 void rsbus_query(struct rsbus *b, unsigned char head, unsigned char cmd)

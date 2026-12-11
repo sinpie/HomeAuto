@@ -157,8 +157,8 @@ int ep_ras_wallpad(const unsigned char *pl, size_t n)
 		size_t off = c == 15 ? 1 : 2;
 		if (n < off + 2)
 			return 0;
-		ep_ras(x, c == 9 ? K_ACF : K_DCF, (uint16_t)(pl[off] << 8 | pl[off + 1]), rs.wp_port);
-		return 1;
+		/* not answered (no splice, frame not built): passed on as usual rather than swallowed (review 2026-12-11) */
+		return ep_ras(x, c == 9 ? K_ACF : K_DCF, (uint16_t)(pl[off] << 8 | pl[off + 1]), rs.wp_port) == 0;
 	}
 	return 0;
 }
