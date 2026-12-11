@@ -2250,7 +2250,7 @@ EnergyStore* energy = nullptr;   // PSRAM, from the first energy line on
 EnergyRequests energyReq = {};
 EnergyCaps energyCaps = {};
 int energyKind = 0;
-int energyMode = 2;              // 0 요약, 1 일별, 2 월별 (shown first), 3 연간·계절
+int energyMode = 2;              // 0 요약, 1 일별, 2 월별 (every time the tab is opened), 3 연간·계절
 EnergyHist energyHist;           // past months, kept in NVS ("ehist")
 EnergyHistReq energyHistReq = {};
 uint32_t energyHistDirtyAt = 0;  // millis() | 1 of the first change not saved yet
@@ -3339,7 +3339,7 @@ void tap(int x,int y) {
   if(x<196 && y>=112) {
     int nav[PAGE_COUNT];
     const int count = navPages(nav), k = (y-112)/navStep(count);
-    if(k < count) page = nav[k];
+    if(k < count) { page = nav[k]; if(page == ENERGY) energyMode = 2; }   // the energy tab always opens on 월별 (user 2026-12-11)
     return;
   }
   if(page==CONTROL && controlTap(x, y)) return;
@@ -3348,7 +3348,7 @@ void tap(int x,int y) {
     if(inside(x,y,540,126,460,206)) page = WEATHER;
     else if(inside(x,y,224,348,384,184)) page = BOILER;
     else if(inside(x,y,624,348,376,184)) page = CALLS;
-    else if(homeEnergyLine && inside(x,y,224,538,776,54)) { page = ENERGY; energyMode = 0; energyKind = 0; }
+    else if(homeEnergyLine && inside(x,y,224,538,776,54)) { page = ENERGY; energyMode = 2; energyKind = 0; }
   } else if(page==CALLS) {
     if(inside(x,y,820,134,160,48)) { flash(820,134,160,48); recOpen(); }
     else for(int i = 0; i < std::min(ringCount, 5); ++i) {   // a call with a recording: play it
