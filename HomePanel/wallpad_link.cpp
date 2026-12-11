@@ -12,6 +12,8 @@
 #include "h263.h"
 #include "clip.h"
 #include "lancap_proto.h"
+#include "sound.h"
+#include "src/g723/g723_pcm.h"
 #include <esp_wifi.h>
 #include <esp_hosted.h>
 #include <freertos/queue.h>
@@ -668,9 +670,15 @@ void lancapSet(bool connected, uint32_t peer) {
   if(connected) ++lancap.sessions;
   portEXIT_CRITICAL(&lock);
 }
-void lancapCount(bool accepted) {
+void lancapCount(bool accepted, const char* why = "", const char* text = nullptr) {
   portENTER_CRITICAL(&lock);
-  if(accepted) { ++lancap.lines; lancap.lastAt = millis(); } else ++lancap.rejected;
+  if(accepted) { ++lancap.lines; lancap.lastAt = millis(); }
+  else {
+    ++lancap.rejected; lancap.rejAt = millis() | 1;
+    if(text) snprintf(lancap.rej, sizeof(lancap.rej), "%s:%.32s", why, text);
+    else snprintf(lancap.rej, sizeof(lancap.rej), "%s", why);
+    for(char* c = lancap.rej; *c; ++c) if(*c == '|' || uint8_t(*c) < 32) *c = '_';   // one field on the NET line
+  }
   portEXIT_CRITICAL(&lock);
 }
 
@@ -807,7 +815,7 @@ void lancapTask(void*) {
     c.setNoDelay(true);
     uint8_t kenc[32], kmac[32];
     lancapRedialFlag = false;   // asked of the session that just ended: this is the new one
-    if(!handshake(c, eventReader, kenc, kmac)) { c.stop(); lancapCount(false); lastTry = millis(); continue; }
+    if(!handshake(c, eventReader, kenc, kmac)) { c.stop(); lancapCount(false, "auth"); lastTry = millis(); continue; }
     // Empty the command queue before "connected" is published: nothing queued earlier may go out in this
     // session, and a lancapSend() accepted from now on is not wiped.
     lancapRedialFlag = false;
@@ -828,11 +836,12 @@ void lancapTask(void*) {
       if(rr == READ_FAIL) break;
       // A line too long to verify (a newer LANcap's): skipped, its number counts. Someone on the path who sends one
       // only makes the next genuine line fail its number, which drops the link (as cutting it would).
-      if(rr == READ_TOO_LONG) { ++seq; lancapCount(false); continue; }
+      if(rr == READ_TOO_LONG) { ++seq; lancapCount(false, "long"); continue; }
       const LancapFrame f = lancapOpen(eventReader.lines.line(), seq, kenc, kmac, text, sizeof(text));
-      if(f == FRAME_BAD) { lancapCount(false); break; }   // gap, replay, forgery
+      if(f == FRAME_BAD) { lancapCount(false, "bad"); break; }   // gap, replay, forgery
       ++seq;
-      if(f == FRAME_SKIP || !lancapKnownEvent(text)) { lancapCount(false); continue; }   // genuine, not for us
+      if(f == FRAME_SKIP) { lancapCount(false, "skip"); continue; }
+      if(!lancapKnownEvent(text)) { lancapCount(false, "unknown", text); continue; }   // genuine, not for us
       if(!strncmp(text, "RS|", 3)) { rsLine(text); lancapCount(true); continue; }   // the bus: taken here, not by the UI
       if(!strncmp(text, "CAPS|", 5)) {   // (also passed on: the UI reads the other features)
         const bool rs = lancapCapsHas(text, "rs");
@@ -878,6 +887,113 @@ uint16_t videoW = 0, videoH = 0;
 uint32_t videoPictureSeq = 0;
 VideoStatus video = {};                       // under videoLock
 
+// ---- LANcap recordings over the same link (WALLPAD_PROXY.md 7.5) ----
+void videoTag(const uint8_t kmac[32], const char* label, uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]);
+// The UI's wishes (under videoLock): the recording to play and from which second (serial: every start, seek or stop),
+// and the recordings whose first picture is wanted. Panel -> LANcap records: P<id>|<s>, T<id>, X.
+struct PlayWish { uint32_t id, startSec, serial; bool want; };
+PlayWish playWish = {};
+RecPlayStatus playStat = {};                  // under videoLock
+bool playShowing = false;                     // under videoLock: playback pictures go to the screen
+constexpr int THUMB_QUEUE = 8;
+uint32_t thumbQueue[THUMB_QUEUE]; int thumbCount = 0;   // under videoLock
+uint32_t thumbAsked = 0;                      // the T on the link, waiting for its Z (written under videoLock)
+uint32_t thumbAskedAt = 0;
+bool thumbGot = false;                        // its picture is in thumbPixels
+uint16_t* thumbPixels = nullptr;              // the finished thumbnail until the UI takes it (PSRAM)
+uint32_t thumbDoneId = 0; uint8_t thumbDoneHow = 0;   // under videoLock (see recThumbTake)
+volatile uint32_t linkLingerUntil = 0;        // millis() | 1: a recordings link stays up until then (0: none)
+uint32_t playAskedMs = 0;                     // under videoLock: when the UI asked to play (an answer is due within 15 s)
+int playPending = 0;                          // video task: P records sent and not answered yet (R, or a Z other than stop/end)
+uint32_t thumbModeId = 0;                     // video task: the recording the R of the thumbnail being received named
+void* voiceDec[2] = {};                       // G.723.1 decoders for a playback's two voices (PSRAM)
+int16_t voicePcm[G723_PCM_SAMPLES];
+// The session's sending side (video task only; set while a session is up).
+NetworkClient* vClient = nullptr;
+mbedtls_md_context_t* vKs = nullptr;          // keyed with kenc
+const uint8_t* vKmac = nullptr;
+uint32_t vUpSeq = 0, playSentSerial = 0, playAskedAt = 0;
+bool playOpen = false;                        // a P went out since the last X or end
+
+// Connect for: a call, a playback, thumbnails. Stay connected also for a thumbnail on the way and for the linger.
+bool linkWanted(bool connected) {
+  portENTER_CRITICAL(&videoLock);
+  bool w = videoOn || playWish.want || thumbCount > 0 || (connected && thumbAsked);
+  portEXIT_CRITICAL(&videoLock);
+  if(w) return true;
+  const uint32_t until = linkLingerUntil;
+  if(until && int32_t(until - millis()) > 0) return connected;
+  linkLingerUntil = 0;
+  return false;
+}
+// A play asked for and not answered (no link, a refused connect, LANcap silent): it ends after 15 s.
+void playTimeout() {
+  portENTER_CRITICAL(&videoLock);
+  if(playStat.state == RECPLAY_ASKING && playWish.want && millis() - playAskedMs > 15000) {
+    playStat.state = RECPLAY_ENDED; snprintf(playStat.end, sizeof(playStat.end), "noanswer"); playWish.want = false;
+  }
+  portEXIT_CRITICAL(&videoLock);
+}
+// One panel -> LANcap record (text, at most 48 bytes): length(4) seq(4) ciphertext tag(16); keystream block b =
+// HMAC(kenc, "U" seq b), tag = HMAC(kmac, "VUP|" seq ciphertext) cut to 16 (LANcap video.c vconn_read).
+bool videoUp(const char* text) {
+  const size_t n = strlen(text);
+  if(!vClient || !vKs || !vKmac || n < 1 || n > 48) return false;
+  uint8_t out[8 + 48 + 16];
+  const uint32_t s = ++vUpSeq;
+  putBE(out, uint32_t(4 + n + 16)); putBE(out + 4, s);
+  for(size_t b = 0; b * 32 < n; ++b) {
+    uint8_t in[9], k[32];
+    in[0] = 'U'; putBE(in + 1, s); putBE(in + 5, uint32_t(b));
+    if(mbedtls_md_hmac_reset(vKs) != 0 || mbedtls_md_hmac_update(vKs, in, 9) != 0 || mbedtls_md_hmac_finish(vKs, k) != 0)
+      return false;
+    for(size_t i = b * 32; i < n && i < b * 32 + 32; ++i) out[8 + i] = uint8_t(text[i]) ^ k[i - b * 32];
+  }
+  uint8_t tag[32];
+  videoTag(vKmac, "VUP|", s, out + 8, n, tag);
+  memcpy(out + 8 + n, tag, 16);
+  return vClient->write(out, 8 + n + 16) == 8 + n + 16;
+}
+void thumbFinish(uint8_t how) {   // the T on the link is answered (or given up): its result waits for the UI
+  portENTER_CRITICAL(&videoLock);
+  if(!thumbDoneId) { thumbDoneId = thumbAsked; thumbDoneHow = how; }
+  thumbAsked = 0;
+  portEXIT_CRITICAL(&videoLock);
+  thumbGot = false;
+}
+// Requests from the UI go out from here (the video task owns the socket): between records and while waiting.
+void videoPump() {
+  if(!vClient) return;
+  portENTER_CRITICAL(&videoLock);
+  const PlayWish w = playWish;
+  const uint32_t next = thumbCount ? thumbQueue[0] : 0;
+  const bool live = videoOn, resultWaiting = thumbDoneId != 0;
+  portEXIT_CRITICAL(&videoLock);
+  playTimeout();
+  if(w.serial != playSentSerial) {
+    playSentSerial = w.serial;
+    char t[32];
+    if(w.want) snprintf(t, sizeof(t), "P%lu|%lu", (unsigned long)w.id, (unsigned long)w.startSec);
+    else snprintf(t, sizeof(t), "X");
+    if(w.want || playOpen) videoUp(t);   // a failed write: the read fails next and the session ends
+    if(w.want) { ++playPending; playOpen = true; playAskedAt = millis(); }
+    else playOpen = false;
+    return;
+  }
+  if(thumbAsked) {
+    if(millis() - thumbAskedAt > 10000) thumbFinish(2);   // no answer: ask again later
+    return;
+  }
+  if(!next || w.want || live || resultWaiting) return;   // one at a time, after the UI took the last one
+  portENTER_CRITICAL(&videoLock);
+  if(thumbCount && thumbQueue[0] == next) { memmove(thumbQueue, thumbQueue + 1, size_t(thumbCount - 1) * 4); --thumbCount; }
+  thumbAsked = next;
+  portEXIT_CRITICAL(&videoLock);
+  thumbAskedAt = millis(); thumbGot = false;
+  char t[16]; snprintf(t, sizeof(t), "T%lu", (unsigned long)next);
+  videoUp(t);
+}
+
 void* psramAlloc(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
 void psramFree(void* p) { heap_caps_free(p); }
 void videoError(const char* e) {
@@ -895,10 +1011,11 @@ bool readExact(NetworkClient& c, LineReader& r, uint8_t* buf, size_t n, uint32_t
   }
   const uint32_t start = millis();
   while(got < n) {
-    if(!videoOn || gen != videoGen || millis() - start > timeoutMs) return false;
+    if(!linkWanted(true) || gen != videoGen || millis() - start > timeoutMs) return false;
     const int a = c.available();
     if(a <= 0) {
       if(!c.connected()) return false;
+      videoPump();
       vTaskDelay(pdMS_TO_TICKS(5));
       continue;
     }
@@ -907,11 +1024,12 @@ bool readExact(NetworkClient& c, LineReader& r, uint8_t* buf, size_t n, uint32_t
   }
   return true;
 }
-// HMAC(kmac, "VID|" seq ciphertext) without copying the ciphertext. On an error: random bytes (never verifies).
-void videoTag(const uint8_t kmac[32], uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]) {
+// HMAC(kmac, label seq ciphertext) without copying the ciphertext; label "VID|" (LANcap -> panel) or "VUP|" (panel ->
+// LANcap). On an error: random bytes (never verifies).
+void videoTag(const uint8_t kmac[32], const char* label, uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]) {
   mbedtls_md_context_t ctx;
   mbedtls_md_init(&ctx);
-  uint8_t head[8]; memcpy(head, "VID|", 4); putBE(head + 4, seq);
+  uint8_t head[8]; memcpy(head, label, 4); putBE(head + 4, seq);
   const bool ok = mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) == 0 &&
                   mbedtls_md_hmac_starts(&ctx, kmac, 32) == 0 && mbedtls_md_hmac_update(&ctx, head, 8) == 0 &&
                   mbedtls_md_hmac_update(&ctx, ct, n) == 0 && mbedtls_md_hmac_finish(&ctx, out) == 0;
@@ -920,7 +1038,7 @@ void videoTag(const uint8_t kmac[32], uint32_t seq, const uint8_t* ct, size_t n,
 }
 struct VideoKeys { const uint8_t* kmac; mbedtls_md_context_t* ks; };   // a session's tag key and keyed keystream HMAC
 void videoTagFn(void* ctx, uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]) {
-  videoTag(static_cast<VideoKeys*>(ctx)->kmac, seq, ct, n, out);
+  videoTag(static_cast<VideoKeys*>(ctx)->kmac, "VID|", seq, ct, n, out);
 }
 void videoKeystreamFn(void* ctx, uint32_t seq, uint32_t block, uint8_t out[32]) {
   mbedtls_md_context_t* ks = static_cast<VideoKeys*>(ctx)->ks;
@@ -930,7 +1048,7 @@ void videoKeystreamFn(void* ctx, uint32_t seq, uint32_t block, uint8_t out[32]) 
     esp_fill_random(out, 32);   // garbage, never a valid picture
 }
 // One decoded picture -> a free RGB565 buffer -> shown.
-void videoPublish(uint32_t gen) {
+void videoPublish(uint32_t gen, bool play) {
   const int w = videoDecoder.width(), h = videoDecoder.height();
   const int num = w <= 176 ? 2 : 1, den = w > 352 ? 2 : 1;
   int target = -1;
@@ -940,7 +1058,8 @@ void videoPublish(uint32_t gen) {
   if(target < 0) return;
   videoDecoder.toRgb565(videoPixels[target], VIDEO_BOX_W, num, den);
   portENTER_CRITICAL(&videoLock);
-  if(gen == videoGen && videoOn && !videoHidden) {   // not after a stop, a hide or a newer call's start
+  // not after a stop, a hide or a newer call's start; a playback's only while it is wanted on screen (never over a call)
+  if(play ? playShowing && !videoOn : gen == videoGen && videoOn && !videoHidden) {
     videoShown = target; videoW = uint16_t(w * num / den); videoH = uint16_t(h * num / den);
     if(++videoPictureSeq == 0) videoPictureSeq = 1;
     video.w = uint16_t(w); video.h = uint16_t(h);
@@ -948,6 +1067,9 @@ void videoPublish(uint32_t gen) {
   portEXIT_CRITICAL(&videoLock);
 }
 bool videoMemory() {
+  if(!thumbPixels) thumbPixels = static_cast<uint16_t*>(psramAlloc(size_t(REC_THUMB_W) * REC_THUMB_H * 2));
+  for(int i = 0; i < 2; ++i) if(!voiceDec[i]) voiceDec[i] = psramAlloc(g723_pcm_size());
+  if(!thumbPixels || !voiceDec[0] || !voiceDec[1]) return false;
   if(videoPixels[0]) return true;
   if(!videoDecoder.begin(psramAlloc, psramFree)) return false;
   for(int i = 0; i < VIDEO_BUFFERS; ++i) {
@@ -966,14 +1088,42 @@ RTC_NOINIT_ATTR uint32_t crumbVideoStage, crumbUiStage, crumbMagic;
 constexpr uint32_t CRUMB_MAGIC = 0x48504352;   // "HPCR": the values are ours (not power-on garbage)
 inline void crumbVideo(uint32_t stage) { crumbVideoStage = stage; }
 
+// The thumbnail of the picture just decoded (CIF / 4, QCIF / 2) into thumbPixels, through a free picture buffer.
+bool makeThumb() {
+  const int w = videoDecoder.width(), h = videoDecoder.height();
+  if(w <= 0 || h <= 0 || !thumbPixels) return false;
+  const int den = std::max(1, w / REC_THUMB_W);
+  int target = -1;
+  portENTER_CRITICAL(&videoLock);
+  for(int i = 0; i < VIDEO_BUFFERS; ++i) if(i != videoShown && i != videoHeld) { target = i; break; }
+  portEXIT_CRITICAL(&videoLock);
+  if(target < 0) return false;
+  videoDecoder.toRgb565(videoPixels[target], VIDEO_BOX_W, 1, den);
+  const int tw = std::min(REC_THUMB_W, w / den), th = std::min(REC_THUMB_H, h / den);
+  for(int y = 0; y < REC_THUMB_H; ++y)
+    for(int x = 0; x < REC_THUMB_W; ++x)
+      thumbPixels[y * REC_THUMB_W + x] = x < tw && y < th ? videoPixels[target][y * VIDEO_BOX_W + x] : 0;
+  return true;
+}
+void playVoice(int side, const uint8_t* p, size_t n) {   // a playback's A (caller) or B (home) record
+  if(!voiceDec[side]) return;
+  while(n > 0) {
+    const int used = g723_pcm_decode(voiceDec[side], p, int(n), voicePcm);
+    if(used <= 0) break;
+    p += used; n -= size_t(used);
+    soundVoicePush(side, voicePcm, G723_PCM_SAMPLES);
+  }
+}
+
 void videoTask(void*) {
   uint8_t* rec = nullptr;
   for(;;) {
     crumbVideo(1);
-    if(!videoOn) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
+    playTimeout();
+    if(!linkWanted(false)) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
     const uint32_t gen = videoGen;
     // Kept only for the recording (the popup was closed) and the clip is over: nothing to reconnect for.
-    if(videoHidden && !clipRecording()) {
+    if(videoOn && videoHidden && !clipRecording()) {
       portENTER_CRITICAL(&videoLock); if(gen == videoGen) videoOn = false; portEXIT_CRITICAL(&videoLock);
       continue;
     }
@@ -985,7 +1135,12 @@ void videoTask(void*) {
     if(!rec) rec = static_cast<uint8_t*>(psramAlloc(VIDEO_RECORD_MAX));
     if(!rec || !videoMemory()) {
       videoError("no memory");
-      portENTER_CRITICAL(&videoLock); if(gen == videoGen) videoOn = false; portEXIT_CRITICAL(&videoLock);   // not a newer call's
+      portENTER_CRITICAL(&videoLock);
+      if(gen == videoGen) videoOn = false;   // not a newer call's
+      playWish.want = false; thumbCount = 0;
+      if(playStat.state == RECPLAY_ASKING) { playStat.state = RECPLAY_ENDED; snprintf(playStat.end, sizeof(playStat.end), "err"); }
+      portEXIT_CRITICAL(&videoLock);
+      vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
     crumbVideo(3);
@@ -997,6 +1152,7 @@ void videoTask(void*) {
     if(!handshake(c, videoReader, kenc, kmac, true)) { c.stop(); videoError("handshake failed"); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
     portENTER_CRITICAL(&videoLock);
     video.connected = true; video.error[0] = 0;
+    playSentSerial = playWish.want ? playWish.serial - 1 : playWish.serial;   // a wish from before the link: sent now
     portEXIT_CRITICAL(&videoLock);
     videoDecoder.reset();   // a new call: wait for its intra picture
     // Keystream: one HMAC context for the session, keyed once (per block only reset/update/finish: about half the
@@ -1007,18 +1163,30 @@ void videoTask(void*) {
                       mbedtls_md_hmac_starts(&ksCtx, kenc, 32) == 0;
     VideoKeys vk = {kmac, &ksCtx};
     const LancapVideoCrypto crypto = {&vk, videoTagFn, videoKeystreamFn};
+    // The sending side (records to LANcap: its own keystream context keyed with kenc too).
+    mbedtls_md_context_t upCtx;
+    mbedtls_md_init(&upCtx);
+    const bool upOk = mbedtls_md_setup(&upCtx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) == 0 &&
+                      mbedtls_md_hmac_starts(&upCtx, kenc, 32) == 0;
+    vClient = upOk ? &c : nullptr; vKs = &upCtx; vKmac = kmac; vUpSeq = 0; playOpen = false; playPending = 0; thumbModeId = 0;
+    // What the pictures and voices on the link are: a call's (after S), a playback's (after R of the recording asked
+    // for), a thumbnail's (after R of the T on the link), or nothing wanted (after an R or Z nobody waits for).
+    enum { M_NONE, M_LIVE, M_PLAY, M_THUMB } mode = M_NONE;
     uint32_t seq = 0;
     bool ended = false;
     const char* why = "link closed";
     for(;;) {
       uint8_t head[8];
       crumbVideo(5);
+      videoPump();
       const uint32_t tWait = micros();
-      if(!readExact(c, videoReader, head, 8, VIDEO_SILENT_MS, gen)) { why = videoOn && gen == videoGen ? "silent or closed" : ""; break; }
+      if(!readExact(c, videoReader, head, 8, VIDEO_SILENT_MS, gen)) {
+        why = linkWanted(true) && gen == videoGen ? "silent or closed" : ""; break;
+      }
       uint32_t ctLen = 0, s = 0;
       if(!lancapVideoHead(head, ctLen, s)) { why = "bad record length"; break; }
       const size_t n = ctLen;
-      if(!readExact(c, videoReader, rec, n + 16, VIDEO_SILENT_MS, gen)) { why = videoOn && gen == videoGen ? "cut off" : ""; break; }
+      if(!readExact(c, videoReader, rec, n + 16, VIDEO_SILENT_MS, gen)) { why = linkWanted(true) && gen == videoGen ? "cut off" : ""; break; }
       if(s != seq + 1) { why = "sequence gap"; break; }
       seq = s;
       crumbVideo(6);
@@ -1030,19 +1198,95 @@ void videoTask(void*) {
       ++video.records; video.bytes += n;
       video.waitUs = tCrypto - tWait; video.cryptoUs = tDone - tCrypto;
       portEXIT_CRITICAL(&videoLock);
-      if(rec[0] == 'E') { ended = true; why = ""; break; }
-      if(videoHidden && !clipRecording()) { ended = true; why = ""; break; }   // closed here and the clip is done
-      if(rec[0] == 'A' && n > 1) { clipVoice(rec + 1, n - 1); continue; }
-      if(rec[0] != 'F' || n < 7) continue;    // S, K
+      const char t = char(rec[0]);
+      if(t == 'S') {   // a call rings (LANcap ends a playback first with Zcall; this is in case it did not)
+        if(mode == M_PLAY) soundVoice(false);
+        portENTER_CRITICAL(&videoLock);
+        if(playStat.state == RECPLAY_ASKING || playStat.state == RECPLAY_PLAYING) {
+          playStat.state = RECPLAY_ENDED; snprintf(playStat.end, sizeof(playStat.end), "call"); playWish.want = false;
+        }
+        portEXIT_CRITICAL(&videoLock);
+        mode = M_LIVE; playPending = 0; playOpen = false;
+        continue;
+      }
+      if(t == 'E') {   // a call's pictures are over
+        if(videoOn) { ended = true; why = ""; break; }
+        if(mode == M_LIVE) mode = M_NONE;
+        continue;
+      }
+      if(videoOn && videoHidden && !clipRecording()) { ended = true; why = ""; break; }   // closed here and the clip is done
+      if(t == 'R' && n >= 2 && n < 64) {   // R<id>|<total s>|<station>|<start s>
+        char r[64]; memcpy(r, rec + 1, n - 1); r[n - 1] = 0;
+        unsigned long id = 0, total = 0, start = 0; char st[16] = "";
+        if(sscanf(r, "%lu|%lu|%15[^|]|%lu", &id, &total, st, &start) != 4) { mode = M_NONE; continue; }
+        if(thumbAsked && id == thumbAsked) { mode = M_THUMB; thumbModeId = uint32_t(id); videoDecoder.reset(); continue; }
+        // Each P is answered by one R (or a refusing Z): only the answer to the last P sent plays.
+        if(playPending > 0) --playPending;
+        portENTER_CRITICAL(&videoLock);
+        const bool mine = playPending == 0 && playWish.want && playWish.id == id;
+        if(mine) {
+          playStat.id = uint32_t(id); playStat.state = RECPLAY_PLAYING; playStat.totalSec = uint32_t(total);
+          playStat.posMs = uint32_t(start) * 1000; playStat.end[0] = 0;
+        }
+        portEXIT_CRITICAL(&videoLock);
+        if(mine) {
+          mode = M_PLAY; videoDecoder.reset();
+          for(int i = 0; i < 2; ++i) g723_pcm_init(voiceDec[i]);
+          soundVoice(true);
+        } else { if(mode == M_PLAY) soundVoice(false); mode = M_NONE; }
+        continue;
+      }
+      if(t == 'Z') {   // Z<why>
+        char z[9] = ""; memcpy(z, rec + 1, std::min(n - 1, sizeof(z) - 1)); z[std::min(n - 1, sizeof(z) - 1)] = 0;
+        const bool oldOnesEnd = !strcmp(z, "stop") || !strcmp(z, "end");   // never the answer to a T or a P
+        if(mode == M_THUMB && thumbModeId != thumbAsked) { mode = M_NONE; continue; }   // a late answer to a T given up
+        if(thumbAsked && !oldOnesEnd && (mode == M_THUMB || playPending == 0)) {
+          thumbFinish(thumbGot && mode == M_THUMB ? 0 : !strcmp(z, "gone") || !strcmp(z, "thumb") ? 1 : 2);
+          if(mode == M_THUMB) mode = M_NONE;
+          continue;
+        }
+        if(!oldOnesEnd && playPending > 0) --playPending;   // a P refused (gone, busy, call, err)
+        // A "stop" or "end" while a P is still out is the playback before it (a seek ends that one first).
+        const bool last = playPending == 0 && (!oldOnesEnd || mode == M_PLAY);
+        if(last) {
+          portENTER_CRITICAL(&videoLock);
+          if(playStat.state == RECPLAY_ASKING || playStat.state == RECPLAY_PLAYING) {
+            playStat.state = RECPLAY_ENDED; snprintf(playStat.end, sizeof(playStat.end), "%s", z);
+            playWish.want = false;
+          }
+          portEXIT_CRITICAL(&videoLock);
+          playOpen = false;
+        }
+        if(mode == M_PLAY) { soundVoice(false); mode = M_NONE; }
+        continue;
+      }
+      if(t == 'A' || t == 'B') {
+        if(mode == M_PLAY && n > 1) playVoice(t == 'B', rec + 1, n - 1);
+        else if(t == 'A' && videoOn && mode != M_THUMB && n > 1) clipVoice(rec + 1, n - 1);   // the call's caller
+        continue;
+      }
+      if(t != 'F' || n < 7) continue;    // K
+      const bool play = mode == M_PLAY, thumb = mode == M_THUMB && thumbModeId == thumbAsked;
+      if(mode == M_THUMB && !thumb) continue;   // the picture of a T given up
+      if(!play && !thumb && !videoOn) continue;   // a call this panel does not show yet (videoStart reconnects)
+      if(thumb && thumbGot) continue;
       const uint32_t t0 = micros();
       crumbVideo(7);
       const H263Result r = videoDecoder.decode(rec + 6, n - 6);
       crumbVideo(8);
-      if(r == H263_OK || r == H263_DAMAGED) { if(!videoHidden) videoPublish(gen); clipPicture(videoDecoder); }
+      const bool ok = r == H263_OK || r == H263_DAMAGED;
+      if(ok && thumb) thumbGot = makeThumb();
+      else if(ok && play) {
+        videoPublish(gen, true);
+        const uint32_t ts = uint32_t(rec[2]) << 24 | uint32_t(rec[3]) << 16 | uint32_t(rec[4]) << 8 | rec[5];   // 90 kHz from the start
+        portENTER_CRITICAL(&videoLock);
+        if(playStat.state == RECPLAY_PLAYING) playStat.posMs = ts / 90;
+        portEXIT_CRITICAL(&videoLock);
+      } else if(ok) { if(!videoHidden) videoPublish(gen, false); clipPicture(videoDecoder); }
       crumbVideo(9);
       const uint32_t us = micros() - t0;
       portENTER_CRITICAL(&videoLock);
-      if(r == H263_OK || r == H263_DAMAGED) { ++video.pictures; video.decodeUs = us; if(us > video.decodeMaxUs) video.decodeMaxUs = us; }
+      if(ok) { ++video.pictures; video.decodeUs = us; if(us > video.decodeMaxUs) video.decodeMaxUs = us; }
       if(r == H263_DAMAGED) ++video.damaged;
       if(r == H263_NEED_INTRA) ++video.waitedIntra;
       if(r == H263_UNSUPPORTED) snprintf(video.error, sizeof(video.error), "unsupported %s", videoDecoder.unsupportedWhat());
@@ -1051,15 +1295,24 @@ void videoTask(void*) {
       vTaskDelay(1);   // let the other core-0 tasks run between pictures
     }
     crumbVideo(10);
+    vClient = nullptr; vKs = nullptr; vKmac = nullptr;
+    if(mode == M_PLAY) soundVoice(false);
+    if(thumbAsked) thumbFinish(2);
+    portENTER_CRITICAL(&videoLock);
+    if(playStat.state == RECPLAY_ASKING || playStat.state == RECPLAY_PLAYING) {   // the link dropped under it
+      playStat.state = RECPLAY_ENDED; snprintf(playStat.end, sizeof(playStat.end), "link");
+    }
+    playWish.want = false;
+    portEXIT_CRITICAL(&videoLock);
+    playOpen = false;
     clipSessionEnd();          // the clip (if any) ends with the session
     mbedtls_md_free(&ksCtx);   // also wipes the keyed pads
+    mbedtls_md_free(&upCtx);
     c.stop();
     memset(kenc, 0, sizeof(kenc)); memset(kmac, 0, sizeof(kmac));
     portENTER_CRITICAL(&videoLock);
     video.connected = false;
     if(*why) snprintf(video.error, sizeof(video.error), "%s", why);
-    portEXIT_CRITICAL(&videoLock);
-    portENTER_CRITICAL(&videoLock);
     const bool current = gen == videoGen;
     if(ended && current) videoOn = false;             // this call has no more pictures (a newer call's flag stays)
     portEXIT_CRITICAL(&videoLock);
@@ -1081,7 +1334,7 @@ void crumbsBefore(uint32_t& v, uint32_t& u) {
 
 void videoStart() {
   portENTER_CRITICAL(&videoLock);
-  ++videoGen; videoOn = true; videoHidden = false; video.on = true; videoShown = -1;
+  ++videoGen; videoOn = true; videoHidden = false; video.on = true; videoShown = -1; playShowing = false;
   video.pictures = video.damaged = video.waitedIntra = video.records = video.bytes = 0;
   video.decodeUs = video.decodeMaxUs = video.waitUs = video.cryptoUs = 0; video.error[0] = 0;
   portEXIT_CRITICAL(&videoLock);
@@ -1111,6 +1364,67 @@ const uint16_t* videoAcquire(int& w, int& h) {
 void videoRelease() {
   portENTER_CRITICAL(&videoLock);
   videoHeld = -1;
+  portEXIT_CRITICAL(&videoLock);
+}
+void recPlayStart(uint32_t id, uint32_t startSec) {
+  portENTER_CRITICAL(&videoLock);
+  if(!videoOn) {
+    playWish.id = id; playWish.startSec = startSec; playWish.want = true; ++playWish.serial;
+    if(playStat.id != id) { videoShown = -1; playStat.totalSec = 0; }   // another recording: no old picture
+    playStat.id = id; playStat.state = RECPLAY_ASKING; playStat.end[0] = 0; playStat.posMs = startSec * 1000;
+    playShowing = true; playAskedMs = millis();
+  } else {   // a call's pictures are on the link: no playback now
+    playStat.id = id; playStat.state = RECPLAY_ENDED; snprintf(playStat.end, sizeof(playStat.end), "call");
+  }
+  portEXIT_CRITICAL(&videoLock);
+  linkLingerUntil = (millis() + 20000) | 1;
+  if(videoTaskHandle) xTaskNotifyGive(videoTaskHandle);
+}
+void recPlayStop(bool keepPicture) {
+  portENTER_CRITICAL(&videoLock);
+  if(playWish.want) { playWish.want = false; ++playWish.serial; }
+  if(playStat.state == RECPLAY_ASKING || playStat.state == RECPLAY_PLAYING) {
+    playStat.state = RECPLAY_ENDED; snprintf(playStat.end, sizeof(playStat.end), "stop");
+  }
+  if(!keepPicture) {
+    if(playShowing && !videoOn) videoShown = -1;
+    playStat = RecPlayStatus{};
+  }
+  playShowing = false;   // pictures still on the way are not shown (a pause keeps the last one)
+  portEXIT_CRITICAL(&videoLock);
+  linkLingerUntil = (millis() + 20000) | 1;
+}
+RecPlayStatus recPlayStatus() {
+  portENTER_CRITICAL(&videoLock);
+  const RecPlayStatus s = playStat;
+  portEXIT_CRITICAL(&videoLock);
+  return s;
+}
+bool recThumbAsk(uint32_t id) {
+  if(!id) return false;
+  bool have = false, added = false;
+  portENTER_CRITICAL(&videoLock);
+  have = thumbAsked == id || thumbDoneId == id;
+  for(int i = 0; i < thumbCount && !have; ++i) have = thumbQueue[i] == id;
+  if(!have && thumbCount < THUMB_QUEUE) { thumbQueue[thumbCount++] = id; added = true; }
+  portEXIT_CRITICAL(&videoLock);
+  if(added) { linkLingerUntil = (millis() + 20000) | 1; if(videoTaskHandle) xTaskNotifyGive(videoTaskHandle); }
+  return have || added;
+}
+uint32_t recThumbTake(uint16_t* out, uint8_t& how) {
+  portENTER_CRITICAL(&videoLock);
+  const uint32_t id = thumbDoneId; how = thumbDoneHow;
+  portEXIT_CRITICAL(&videoLock);
+  if(!id) return 0;
+  if(how == 0) { if(thumbPixels) memcpy(out, thumbPixels, size_t(REC_THUMB_W) * REC_THUMB_H * 2); else how = 2; }
+  portENTER_CRITICAL(&videoLock);
+  thumbDoneId = 0;   // the next T may go (it writes thumbPixels only after this)
+  portEXIT_CRITICAL(&videoLock);
+  return id;
+}
+void recThumbForget() {
+  portENTER_CRITICAL(&videoLock);
+  thumbCount = 0;
   portEXIT_CRITICAL(&videoLock);
 }
 VideoStatus videoStatus() {
@@ -1268,6 +1582,8 @@ void wallpadDiagnose(Print& out, const char* targetSsid, bool scan) {
   out.printf("NET|lancap|enabled|%d|beacon|%u|connected|%d|peer|%s|lines|%lu|rejected|%lu|ago_ms|%lu\n",
              lc.enabled, beaconPort, lc.connected, IPAddress(lc.peer).toString().c_str(), (unsigned long)lc.lines,
              (unsigned long)lc.rejected, lc.lastAt ? (unsigned long)(millis() - lc.lastAt) : 0UL);
+  out.printf("NET|lancap_rej|last|%s|ago_ms|%lu\n", lc.rej[0] ? lc.rej : "-",
+             lc.rejAt ? (unsigned long)(millis() - lc.rejAt) : 0UL);
   out.printf("NET|state|%d|packets|%lu|bad|%lu\n", s.state, (unsigned long)s.packets, (unsigned long)s.badBytes);
   {   // the bus through LANcap: mode (CAPS has rs), its state (0 off 1 down 2 quiet 3 up), tx allowed, last failure
     char why[sizeof(rsWhy)];

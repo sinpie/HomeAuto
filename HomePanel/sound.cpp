@@ -186,14 +186,76 @@ bool makeTune(int tune) {
 }
 
 int failed = -1;   // a ringtone there was no memory for: not tried over and over
+
+// A recording's voices: one ring buffer per side (8 kHz), written by the video task, read here.
+constexpr uint32_t VOICE_CAP = 8192;              // ~1 s a side (power of two)
+constexpr uint32_t VOICE_PRIME = 1200;            // 150 ms in a side's buffer before it is heard (and after a gap)
+int16_t* voiceBuf[2] = {};
+uint32_t voiceW[2] = {}, voiceR[2] = {};          // positions (wrap freely; the index is & (VOICE_CAP - 1))
+volatile bool voiceWant = false, voiceOn = false;
+volatile uint32_t voiceSerial = 0;                // every soundVoice(true): what is buffered from before is dropped
+volatile uint32_t voiceSamples = 0, voiceDropped = 0;
+// Next 48 kHz sample of one side: 8 kHz linearly stretched six times. primed: heard since enough was buffered.
+int32_t voiceNext(int side, bool& primed, int& phase) {
+  const uint32_t w = __atomic_load_n(&voiceW[side], __ATOMIC_ACQUIRE), r = voiceR[side];
+  const uint32_t have = w - r;
+  if(!primed) { if(have < VOICE_PRIME) return 0; primed = true; phase = 0; }
+  if(have < 2) { primed = false; return 0; }   // ran dry: wait for the next 150 ms
+  const int16_t* b = voiceBuf[side];
+  const int32_t a = b[r & (VOICE_CAP - 1)], c = b[(r + 1) & (VOICE_CAP - 1)];
+  const int32_t v = a + (c - a) * phase / 6;
+  if(++phase == 6) { phase = 0; __atomic_store_n(&voiceR[side], r + 1, __ATOMIC_RELEASE); if(side == 0) ++voiceSamples; }
+  return v;
+}
+void voiceLoop(int16_t* buf) {   // while a recording plays and nothing rings
+  if(!voiceBuf[0] || !voiceBuf[1]) { while(voiceWant && !want) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)); return; }
+  for(int i = 0; i < 2; ++i) voiceR[i] = __atomic_load_n(&voiceW[i], __ATOMIC_ACQUIRE);   // only what comes from now
+  i2s.setPins(PIN_BCLK, PIN_WS, PIN_DOUT, -1, PIN_MCLK);
+  if(!i2s.begin(I2S_MODE_STD, RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+    error = "i2s start failed"; while(voiceWant && !want) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100)); return;
+  }
+  if(!codecStart()) {
+    error = "codec write failed"; codecStop(); i2s.end();
+    while(voiceWant && !want) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+    return;
+  }
+  error = ""; playing = true; voiceOn = true;
+  bool primed[2] = {false, false}; int phase[2] = {0, 0}; int stalls = 0; bool broke = false;
+  uint32_t seen = voiceSerial;
+  while(voiceWant && !want) {
+    if(seen != voiceSerial) {   // a new start (a seek) without a pause long enough to be seen: from the new position
+      seen = voiceSerial;
+      for(int i = 0; i < 2; ++i) { voiceR[i] = __atomic_load_n(&voiceW[i], __ATOMIC_ACQUIRE); primed[i] = false; }
+    }
+    const int vol = volumeWanted;
+    const int32_t gain = vol * vol * 32768 / 10000;   // Q15, like the ring
+    for(int i = 0; i < FRAMES; ++i) {
+      int32_t v = (voiceNext(0, primed[0], phase[0]) + voiceNext(1, primed[1], phase[1])) * gain >> 15;
+      v = std::max<int32_t>(-32768, std::min<int32_t>(32767, v));
+      buf[2*i] = buf[2*i + 1] = int16_t(v);
+    }
+    if(i2s.write(reinterpret_cast<const uint8_t*>(buf), FRAMES * 4) != size_t(FRAMES * 4)) {
+      vTaskDelay(pdMS_TO_TICKS(5));
+      if(++stalls > 40) { error = "i2s write stalled"; broke = true; break; }
+    } else stalls = 0;
+  }
+  memset(buf, 0, FRAMES * 4);
+  for(int k = 0; k < 8; ++k) i2s.write(reinterpret_cast<const uint8_t*>(buf), FRAMES * 4);   // DMA plays out
+  codecStop();
+  i2s.end();
+  playing = false; voiceOn = false;
+  // After a failure: not again for this playback. (After a normal stop the next one may already be wanted: on at once.)
+  if(broke) while(voiceWant && !want) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+}
 void playTask(void*) {
   static int16_t buf[2 * FRAMES];   // stereo: the same sample on both slots (the codec's DAC takes the left one)
   for(;;) {
-    while(!want) {   // idle: a newly chosen ringtone is made now, so the next ring starts at once
+    while(!want && !voiceWant) {   // idle: a newly chosen ringtone is made now, so the next ring starts at once
       const int t = tuneWanted;
       if(madeTune != t && failed != t) { if(!makeTune(t)) failed = t; continue; }
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     }
+    if(!want) { voiceLoop(buf); continue; }   // a recording's voices (a ring ends them)
     const int tune = tuneWanted;
     const int16_t* pcm = RING_PCM; uint32_t samples = RING_SAMPLES;
     // Not made yet (a ring within seconds of the start or of choosing it) or no memory: the melody in the assets, now.
@@ -232,12 +294,26 @@ void playTask(void*) {
 }
 }  // namespace
 
+void soundVoice(bool on) {
+  if(on) ++voiceSerial;
+  if(on == voiceWant) return;
+  voiceWant = on;
+  if(task) xTaskNotifyGive(task);
+}
+void soundVoicePush(int side, const int16_t* pcm, int n) {
+  if(!voiceWant || side < 0 || side > 1 || !voiceBuf[side] || n <= 0) return;
+  const uint32_t w = voiceW[side], r = __atomic_load_n(&voiceR[side], __ATOMIC_ACQUIRE);
+  if(w - r + uint32_t(n) > VOICE_CAP) { voiceDropped += uint32_t(n); return; }   // the speaker is behind: dropped
+  for(int i = 0; i < n; ++i) voiceBuf[side][(w + uint32_t(i)) & (VOICE_CAP - 1)] = pcm[i];
+  __atomic_store_n(&voiceW[side], w + uint32_t(n), __ATOMIC_RELEASE);
+}
 bool soundBegin() {
   pinMode(PIN_PA, OUTPUT);
   digitalWrite(PIN_PA, LOW);   // amplifier off unless it rings
   codecOk = rd(0xFD) == 0x83 && rd(0xFE) == 0x11;   // chip ID ES8311
   if(!codecOk) { error = "no codec"; return false; }
   codecStop();   // low power until the first ring
+  for(int i = 0; i < 2; ++i) voiceBuf[i] = static_cast<int16_t*>(heap_caps_malloc(VOICE_CAP * 2, MALLOC_CAP_SPIRAM));
   xTaskCreatePinnedToCore(playTask, "sound", 4096, nullptr, 5, &task, 0);
   return task != nullptr;
 }
@@ -260,4 +336,6 @@ uint32_t soundCycleMs() {
   return uint32_t(TUNES[t].cycle * 1000);
 }
 
-SoundStatus soundStatus() { return {codecOk, playing, starts, loops, error, tuneWanted, volumeWanted, madeMs}; }
+SoundStatus soundStatus() {
+  return {codecOk, playing, starts, loops, error, tuneWanted, volumeWanted, madeMs, voiceOn, voiceSamples, voiceDropped};
+}

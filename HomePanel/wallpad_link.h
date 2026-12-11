@@ -165,6 +165,8 @@ struct LancapStatus {
   uint32_t rejected;     // failed handshakes, bad frames, unknown lines
   uint32_t lastAt;       // millis() of the last accepted line
   uint32_t sessions;     // authenticated connections so far (a new one: what LANcap said before no longer holds)
+  uint32_t rejAt;        // millis() of the last rejection (0: none)
+  char rej[44];          // why: auth, long, bad, skip, or "unknown:" + the line's first 32 bytes (serial only)
 };
 void lancapBegin(uint16_t beaconPort, const char* keyHex);   // keyHex: 64 hex characters, else off
 // lancapPop() gives this line first for every new authenticated connection, before any of its lines (lines of the
@@ -199,6 +201,28 @@ struct VideoStatus {
   char error[32];                   // last connect/handshake/stream problem, or the annex not supported
 };
 VideoStatus videoStatus();
+
+// Call recordings kept on LANcap (WALLPAD_PROXY.md 7.5), over the same video link: it is up while a recording plays,
+// a thumbnail is wanted or a call rings (and 20 s after the last use). A lobby call always comes first (LANcap ends a
+// playback with Zcall; the UI closes the player when a call rings). Pictures of a playback come like a call's
+// (videoSeq / videoAcquire), its voices go to the speaker (sound.h soundVoice*).
+enum RecPlayState : uint8_t { RECPLAY_NONE, RECPLAY_ASKING, RECPLAY_PLAYING, RECPLAY_ENDED };
+struct RecPlayStatus {
+  uint32_t id;
+  RecPlayState state;
+  uint32_t posMs;       // where the last picture is, from the recording's start
+  uint32_t totalSec;    // its length (from LANcap's R record; 0 until then)
+  char end[12];         // ENDED: end, stop, call, gone, busy, err, link (dropped), noanswer
+};
+void recPlayStart(uint32_t id, uint32_t startSec);   // play from that second (again while playing: a seek)
+void recPlayStop(bool keepPicture);                 // stop (X); keepPicture: the last picture stays (pause)
+RecPlayStatus recPlayStatus();
+constexpr int REC_THUMB_W = 88, REC_THUMB_H = 72;   // a recording's first picture, small (CIF / 4)
+bool recThumbAsk(uint32_t id);                       // queue a thumbnail request; false: the queue is full
+// A thumbnail that came: its id (0: none waiting). how: 0 the picture is in out (REC_THUMB_W x REC_THUMB_H RGB565),
+// 1 the recording has no picture, 2 no answer now (ask again later).
+uint32_t recThumbTake(uint16_t* out, uint8_t& how);
+void recThumbForget();                               // drop the queued requests (the page with the rows closed)
 
 // Debug breadcrumbs kept across a panic restart (RTC memory, not cleared at boot): the video task's and the UI's last
 // stage. crumbUi() is set by app.cpp; crumbsBefore() gives the values the previous run left (read once at the first call).

@@ -34,11 +34,13 @@ constexpr int DEMO_HOME_FLOOR = 12;
 enum Page { HOME, WEATHER, BOILER, CONTROL, CALLS, ENERGY, SETTINGS, PAGE_COUNT };
 const char* pageNames[] = {"홈", "날씨", "보일러", "제어", "방문 호출", "에너지", "설정"};
 const IconId pageIcons[] = {ICON_HOME, ICON_CLOUD_SUN, ICON_FLAME, ICON_POWER, ICON_BELL, ICON_WX_BOLT, ICON_GEAR};
-// Visit log kinds: 0..2 the doors of RING|<n> (shown on the home card), 3 a lobby door LANcap has no RING index for,
-// 4/5 car alerts from LANcap (CAR|in / CAR|?: logged only, no popup).
-enum { DOOR_HOME, DOOR_LOBBY, DOOR_PARKING, DOOR_LOBBY_OTHER, LOG_CAR_IN, LOG_CAR, LOG_KINDS };
-const char* doorNames[LOG_KINDS] = {"현관", "1층 현관", "지하주차장 문", "공동현관", "차량 입차", "차량 알림"};
-const IconId doorIcons[LOG_KINDS] = {ICON_DOOR, ICON_BUILDING, ICON_PARKING, ICON_BUILDING, ICON_PARKING, ICON_PARKING};
+// Visit log kinds: 0..2 the doors of RING|<n> (shown on the home card; LANcap's classes 1f / b1 are 1 / 2), 3 a lobby
+// call whose place is not known (yet), 4/5 car alerts from LANcap (CAR|in / CAR|?: logged only, no popup), 6/7 calls
+// LANcap classes as the management office / any other video call (HIST|V, REC|L class field).
+enum { DOOR_HOME, DOOR_LOBBY, DOOR_PARKING, DOOR_LOBBY_OTHER, LOG_CAR_IN, LOG_CAR, DOOR_OFFICE, DOOR_CALL_OTHER, LOG_KINDS };
+const char* doorNames[LOG_KINDS] = {"현관", "1층 현관", "지하주차장", "공동현관", "차량 입차", "차량 알림", "관리소", "기타 영상통화"};
+const IconId doorIcons[LOG_KINDS] = {ICON_DOOR, ICON_BUILDING, ICON_PARKING, ICON_BUILDING, ICON_PARKING, ICON_PARKING,
+                                     ICON_HEADSET, ICON_HEADSET};
 const char* WEEKDAYS[7] = {"일", "월", "화", "수", "목", "금", "토"};
 
 struct Elevator { int floor=0, dir=0, callDir=0; bool calling=false, pending=false;   // callDir: direction of the call pressed (1 up, -1 down)
@@ -68,19 +70,51 @@ const char* wallpadStatusText();
 const WallpadSnapshot& devices();
 bool inside(int x,int y,int bx,int by,int w,int h);
 int navPages(int* out);
-void recViewerClose();
-bool recPlayCall(uint64_t clip);
-bool recHas(uint64_t clip);
+void playerClose();
 bool controlVisible();
 bool energyVisible();
 bool energyHomeText(char* out, size_t n);
 bool homeEnergyLine = false;   // the home page's bottom line is the energy line (a tap opens the summary)
 uint32_t deviceSignature();
 struct Office { bool calling=false, pending=false; uint32_t requestedAt=0, startedAt=0, failedAt=0; } office;
-struct Ring { uint8_t door; uint64_t at; char note[40]; uint64_t clip; };   // clip: its recording's id (0: none)
+// The visit log (calls page, home card), newest first: lobby calls, the bus's door bells, car entries. One list for every
+// source (user 2026-12-11: where a recording is kept does not matter to the user): what this panel saw, LANcap's
+// history (HIST), LANcap's recordings (REC) and this panel's own recordings on the SD card. The same call from several
+// sources is one entry: LANcap's call id, else a lobby entry of the same station within 90 s.
+// at: on nowMs()'s time base (ms since boot); an entry from before the boot holds a negative value (compare as int64_t).
+struct Ring {
+  uint8_t door; uint64_t at; char note[40];
+  uint64_t clip;          // this panel's recording on the SD card (its epoch ms, 0: none); clipHas: 1 video, 2 photo
+  uint32_t call;          // LANcap's call id (epoch s it rang = HIST|V epoch = the recording's id), 0: not known
+  uint32_t rec;           // LANcap's recording of it (0: none)
+  uint16_t recSec; uint8_t recFlags, clipHas;
+  char station[12];
+};
+enum : uint8_t { RF_VIDEO = 1, RF_CALLER = 2, RF_HOME = 4, RF_PAD = 8, RF_WALLPAD = 16, RF_OPEN = 32, RF_RUN = 64 };
 //   // UTF-8 (Hangul 3 bytes), longest "다른 기기에서 문 열림" = 30. e.g. "1234 · 18:32", "월패드에서 받음"
-Ring rings[8];
+constexpr int RING_MAX = 100;
+Ring* rings = nullptr;           // RING_MAX entries in PSRAM (setup)
 int ringCount = 0, activeRing = -1;
+uint32_t logSerial = 0;          // bumped on every change of the log (the calls page redraws)
+uint64_t lastLogAt = 0;          // the time of the newest entry addLog() made
+// LANcap's recordings (WALLPAD_PROXY.md 7.5) as its REC lines say.
+struct RecLink {
+  char state = 0;                // REC|S: 'o' ok (LANcap records the calls), 'f' off, 'e' err; 0: not said on this link
+  uint16_t count = 0; uint32_t usedMb = 0, totalMb = 0;
+  bool asking = false, more = true;   // a REC|LIST is out / older ones not listed yet
+  uint32_t oldest = 0;           // the oldest recording listed (the next page starts before it)
+  int pages = 0;
+  uint32_t delAsked = 0;         // our REC|DEL waiting for its REC|D
+} recl;
+bool histWanted = false;         // ask HIST once this LANcap session is up and the clock is set
+uint32_t histNewest = 0;         // the newest HIST epoch known (the next HIST asks only for the ones after it)
+// The player (one recording at a time, full screen): LANcap's over the video link, or this panel's from the SD card.
+struct Player {
+  bool open = false, lancap = false, paused = false, confirmDel = false;
+  uint32_t rec = 0; uint64_t clip = 0; uint8_t clipHas = 0;
+  uint64_t at = 0; uint8_t door = 0, flags = 0; uint16_t sec = 0; char note[40] = "";
+  uint32_t pausedMs = 0, viewSeq = 0, sig = 0;
+} pl;
 bool activeFromLancap = false;   // the popup is a LANcap lobby call: it closes when the call is answered elsewhere or ends
 bool activeRingLancap = false;   // the popup came from LANcap's RING|n (its DOOR|ring follows)
 uint32_t totalRings = 0, seenRings = 0;   // all calls ever / calls the calls page has shown
@@ -202,8 +236,26 @@ void shareLocation(float la, float lo) {
   snprintf(v, sizeof(v), "%.5f|%.5f", la, lo);
   shareSetting("loc", v);
 }
+// The month goals are the household's (shared): SET|egoal|<kWh>|<gas>|<water>|<hot water>|<heating>, 0 = none; this
+// panel has no heating goal and sends 0 for it.
+void shareGoals() {
+  char v[48];
+  snprintf(v, sizeof(v), "%u|%u|%u|%u|0", unsigned(cfg.goal[0]), unsigned(cfg.goal[1]), unsigned(cfg.goal[2]), unsigned(cfg.goal[3]));
+  shareSetting("egoal", v);
+}
 void applySetting(const char* l) {
   double la, lo; char extra;
+  unsigned long g[5];
+  if(sscanf(l, "SET|egoal|%lu|%lu|%lu|%lu|%lu%c", &g[0], &g[1], &g[2], &g[3], &g[4], &extra) == 5) {
+    if(!strncmp(pendingShare, "SET|egoal|", 10)) { pendingShare[0] = 0; shareLink = 0; }   // a newer value came
+    bool changed = false;
+    for(int k = 0; k < 4; ++k) {
+      const uint16_t v = uint16_t(std::min(k == 0 ? 2000UL : 200UL, g[k]));
+      if(cfg.goal[k] != v) { cfg.goal[k] = v; changed = true; }
+    }
+    if(changed) { cfgSave(); dirty = true; }
+    return;
+  }
   if(sscanf(l, "SET|loc|%lf|%lf%c", &la, &lo, &extra) != 2 || !(la >= -90 && la <= 90 && lo >= -180 && lo <= 180)) return;
   float cla, clo; char name[8];
   weatherLocation(cla, clo, name, sizeof(name));
@@ -213,6 +265,9 @@ void applySetting(const char* l) {
   dirty = true;
 }
 uint64_t nowMs() { return uint64_t(esp_timer_get_time() / 1000); }
+int64_t epochNowMs() { struct timeval tv; gettimeofday(&tv, nullptr); return int64_t(tv.tv_sec) * 1000 + tv.tv_usec / 1000; }
+uint64_t atOfEpochMs(int64_t e) { return uint64_t(int64_t(nowMs()) - (epochNowMs() - e)); }   // nowMs()'s time base
+int64_t epochMsOfAt(uint64_t at) { return epochNowMs() - int64_t(nowMs() - at); }
 bool recent(uint32_t at, uint32_t span) { return at && millis()-at < span; }
 bool recentCall(uint64_t at, uint64_t span) { return at && nowMs()-at < span; }
 uint32_t minuteStamp() { return clockReady() ? uint32_t(time(nullptr) / 60) : millis() / 60000; }
@@ -227,22 +282,32 @@ void formatFloor(char* out,size_t n,int floor) {
 }
 void formatAgo(char* out,size_t n,uint64_t at) {
   if(!at) { snprintf(out, n, "기록 없음"); return; }
-  const uint64_t s=(nowMs()-at)/1000;
+  const int64_t ago = int64_t(nowMs() - at);
+  const uint64_t s = ago < 0 ? 0 : uint64_t(ago) / 1000;
   if(s<60) snprintf(out, n, "방금");
   else if(s<3600) snprintf(out, n, "%lu분 전", (unsigned long)(s/60));
-  else snprintf(out, n, "%lu시간 전", (unsigned long)(s/3600));
+  else if(s<86400 || !clockReady()) snprintf(out, n, "%lu시간 전", (unsigned long)(s/3600));
+  else {   // a day or more (also an entry from LANcap's history): the date
+    const time_t t = time_t(epochMsOfAt(at) / 1000);
+    struct tm lt; localtime_r(&t, &lt);
+    snprintf(out, n, "%d월 %d일", lt.tm_mon + 1, lt.tm_mday);
+  }
 }
 void clearLiveState() { elev = Elevator(); office = Office(); }
 void refreshRooms();
 void setDemo(bool on) {
   // the call history while in demo is the demo's own: restored afterwards
-  static Ring savedRings[8]; static int savedCount = 0; static uint64_t savedLast[3];
+  static Ring* savedRings = nullptr; static int savedCount = 0;   // PSRAM, the first time
+  static uint64_t savedLast[3];
   static uint32_t savedTotal = 0, savedSeen = 0;
   if(on && !demo) {
-    memcpy(savedRings, rings, sizeof(rings)); savedCount = ringCount; memcpy(savedLast, lastRingAt, sizeof(lastRingAt));
+    if(!savedRings) savedRings = static_cast<Ring*>(heap_caps_calloc(RING_MAX, sizeof(Ring), MALLOC_CAP_SPIRAM));
+    if(savedRings) memcpy(savedRings, rings, sizeof(Ring) * RING_MAX);
+    savedCount = savedRings ? ringCount : 0; memcpy(savedLast, lastRingAt, sizeof(lastRingAt));
     savedTotal = totalRings; savedSeen = seenRings;
   } else if(!on && demo) {
-    memcpy(rings, savedRings, sizeof(rings)); ringCount = savedCount; memcpy(lastRingAt, savedLast, sizeof(lastRingAt));
+    if(savedRings) memcpy(rings, savedRings, sizeof(Ring) * RING_MAX);
+    ringCount = savedCount; memcpy(lastRingAt, savedLast, sizeof(lastRingAt));
     totalRings = savedTotal; seenRings = savedSeen; activeRing = -1;
   }
   demo = on; bridge = lancapLive = false; clearLiveState();
@@ -252,13 +317,32 @@ void setDemo(bool on) {
   Serial.println("SYNC");
   dirty = true;
 }
-// New visit log entry (newest first, 8 kept); the calls page marks it unseen.
+bool lobbyKind(int k) { return k == DOOR_LOBBY || k == DOOR_PARKING || k == DOOR_LOBBY_OTHER || k == DOOR_OFFICE || k == DOOR_CALL_OTHER; }
+int kindOfClass(const char* c, int fallback) {   // LANcap's class field (HIST|V, REC|L/N)
+  if(!strcmp(c, "1f")) return DOOR_LOBBY;
+  if(!strcmp(c, "b1")) return DOOR_PARKING;
+  if(!strcmp(c, "office")) return DOOR_OFFICE;
+  if(!strcmp(c, "other")) return DOOR_CALL_OTHER;
+  return fallback;
+}
+// A new entry at its place by time (newest first). Full: the oldest goes, and one older than all is not kept (nullptr).
+// Pointers into rings[] are good only until the next insert.
+Ring* logInsert(int kind, uint64_t at) {
+  int i = 0;
+  while(i < ringCount && int64_t(rings[i].at) >= int64_t(at)) ++i;
+  if(i >= RING_MAX) return nullptr;
+  const int keep = std::min(ringCount, RING_MAX - 1);
+  if(keep > i) std::move_backward(rings + i, rings + keep, rings + keep + 1);
+  rings[i] = Ring{};
+  rings[i].door = uint8_t(kind); rings[i].at = at;
+  ringCount = std::min(ringCount + 1, RING_MAX);
+  ++logSerial; dirty = true;
+  return &rings[i];
+}
+// New visit log entry, now; the calls page marks it unseen.
 void addLog(int kind, const char* note = "") {
-  const int keep = std::min(ringCount, 7);
-  std::move_backward(rings, rings+keep, rings+keep+1);
-  rings[0] = {uint8_t(kind), nowMs(), ""};
-  snprintf(rings[0].note, sizeof(rings[0].note), "%s", note);
-  ringCount = std::min(ringCount+1, 8);
+  lastLogAt = nowMs();
+  if(Ring* r = logInsert(kind, lastLogAt)) snprintf(r->note, sizeof(r->note), "%s", note);
   ++totalRings;
   dirty = true;
 }
@@ -284,9 +368,9 @@ uint32_t soundTestAt = 0;   // SOUND TEST: one ring
 
 void addRing(int door) {   // a door call: logged, popup, screen woken
   addLog(door);
-  recViewerClose();   // playback would compete with the call's video on core 0
+  playerClose();   // a call comes first (LANcap ends a playback for it; the call's video needs core 0)
   if(doorTalk != TALK_NONE) return;   // this panel is in a lobby call: logged only, the call's screen stays
-  const uint64_t now = rings[0].at;
+  const uint64_t now = lastLogAt;
   if(door < 3) lastRingAt[door] = now;
   if(activeFromLancap) videoStop();   // the lobby call's popup is replaced by this one
   activeRing = door; activeRingAt = now; activeFromLancap = false; activeRingLancap = false;
@@ -309,7 +393,8 @@ char doorStation[12] = "";   // station of the LANcap door call in progress
 uint32_t lancapSessionAt = 0;   // millis() of the LANcap session's start (its repeated DOOR|ring comes right after)
 uint64_t doorCallAt = 0;     // its log entry (by time: newer entries may come in during the call)
 Ring* doorCallEntry() {
-  for(int i = 0; i < ringCount; ++i) if(rings[i].at == doorCallAt && rings[i].door <= DOOR_LOBBY_OTHER) return &rings[i];
+  for(int i = 0; i < ringCount; ++i)
+    if(rings[i].at == doorCallAt && (lobbyKind(rings[i].door) || rings[i].door == DOOR_HOME)) return &rings[i];
   return nullptr;
 }
 void lancapDoor(const char* s) {
@@ -320,8 +405,14 @@ void lancapDoor(const char* s) {
     if(activeFromLancap && activeRing >= 0) dismissRing();
     return;
   }
-  char what[8] = "", st[12] = "", by[12] = "";
-  if(sscanf(s, "%7[^|]|%11[^|]|%11s", what, st, by) < 2) return;
+  // DOOR|ring|<station>|<id>, DOOR|talk|<station>|<by>|<id>, ... (the id: WALLPAD_PROXY.md 7.5; older LANcap: none)
+  char what[8] = "", st[12] = "", by[12] = "", last[16] = "";
+  const int nf = sscanf(s, "%7[^|]|%11[^|]|%11[^|]|%15[^|]", what, st, by, last);
+  if(nf < 2) return;
+  auto digits = [](const char* d) { if(!*d) return false; for(; *d; ++d) if(*d < '0' || *d > '9') return false; return true; };
+  uint32_t callId = 0;
+  if(nf >= 4 && digits(last)) callId = uint32_t(strtoul(last, nullptr, 10));
+  else if(nf == 3 && !strcmp(what, "ring") && digits(by)) { callId = uint32_t(strtoul(by, nullptr, 10)); by[0] = 0; }
   if(!strcmp(what, "ring")) {
     if(doorTalk != TALK_NONE) return;   // in a call here (LANcap leaves a second call to the wallpad anyway)
     // LANcap repeats the ringing call once after a (re)connect: the popup still shown is that call. Keep its log
@@ -338,8 +429,11 @@ void lancapDoor(const char* s) {
     const bool same = activeRing >= 0 && nowMs() - activeRingAt < 3000 && (activeRingLancap || activeRing == DOOR_LOBBY);
     if(!same) addRing(DOOR_LOBBY_OTHER);   // no RING index for it
     activeFromLancap = true; doorCallAt = activeRingAt;
+    if(Ring* r = doorCallEntry()) { r->call = callId; snprintf(r->station, sizeof(r->station), "%s", st); ++logSerial; }
     videoStart();   // the door station's camera, while it rings
-    if(clockReady() && cfg.record) {   // its first 30 s go to the SD card (clip.cpp); the file name is the time it rang
+    // Its first 30 s go to the SD card (clip.cpp; the file name is the time it rang) only when LANcap does not record
+    // the call itself (no REC|S|ok on this link when it rings; user decision 2026-12-11).
+    if(clockReady() && cfg.record && recl.state != 'o') {
       struct timeval tv; gettimeofday(&tv, nullptr);
       const uint64_t id = uint64_t(tv.tv_sec) * 1000 + uint64_t(tv.tv_usec / 1000);
       clipArm(id);
@@ -415,6 +509,161 @@ void lancapCar(const char* s) {
      strlen(hm) != 5 || hm[2] != ':') return;
   char note[24]; snprintf(note, sizeof(note), "%s · %s", plate, hm);
   addLog(strcmp(kind, "in") ? LOG_CAR : LOG_CAR_IN, note);
+}
+
+// ELEVLAST|<epoch>|<floor>|<dir>: the elevator's last move LANcap saw (7.6; 0 = none since it started). The card shows
+// the same floor and age on every panel; a fresher report of this panel's own (ELEV) wins.
+void lancapElevLast(const char* s) {
+  unsigned long e = 0; int fl = 0, dir = 0; char extra;
+  if(sscanf(s, "%lu|%d|%d%c", &e, &fl, &dir, &extra) != 3 || !e || !fl || fl < -9 || fl > 199 || dir < -1 || dir > 1) return;
+  if(!clockReady() || elev.pending || elev.calling) return;   // a call in progress shows its own state
+  if(elev.snapshot && !elevStale() && elev.floor == fl && elev.dir == dir) return;
+  const uint64_t at = atOfEpochMs(int64_t(e) * 1000);
+  const int64_t age = std::max<int64_t>(0, int64_t(nowMs() - at));
+  elev.floor = fl; elev.dir = dir; elev.changedAt = at; elev.snapshot = true;
+  elev.floorAt = millis() - uint32_t(std::min<int64_t>(age, 3600000));
+  dirty = true;
+}
+
+// ---------- LANcap's history and recordings in the visit log (WALLPAD_PROXY.md 7.2, 7.5, 7.6) ----------
+int splitBar(char* s, char** f, int max) {   // "a|b||c" -> its fields in place (empty ones kept)
+  int n = 0;
+  while(n < max) { f[n++] = s; char* b = strchr(s, '|'); if(!b) break; *b = 0; s = b + 1; }
+  return n;
+}
+// The lobby entry of this call: by LANcap's call id, else one of the same station (or one with none) within 90 s.
+Ring* visitFor(uint32_t call, uint64_t at, const char* station) {
+  if(call) for(int i = 0; i < ringCount; ++i) if(rings[i].call == call) return &rings[i];
+  for(int i = 0; i < ringCount; ++i) {
+    Ring& r = rings[i];
+    if(!lobbyKind(r.door) || (call && r.call)) continue;
+    const int64_t d = int64_t(r.at) - int64_t(at);
+    if(d > 90000 || d < -90000) continue;
+    if(*station && *r.station && strcmp(station, r.station)) continue;
+    return &r;
+  }
+  return nullptr;
+}
+void visitNote(Ring& r, const char* result, const char* by) {   // HIST|V's result and who took it
+  const char* who = !strcmp(by, "wallpad") ? "월패드에서 " : !strcmp(by, "panel") ? "패드에서 " : "";
+  if(!strcmp(result, "miss")) snprintf(r.note, sizeof(r.note), "받지 않음");
+  else if(!strcmp(result, "talk")) snprintf(r.note, sizeof(r.note), "%s받음", who);
+  else if(!strcmp(result, "open")) snprintf(r.note, sizeof(r.note), "%s문 열림", who);
+}
+// HIST|V|<epoch>|<station>|<miss|talk|open>|<wallpad|panel|->|<caller|->[|<class>], HIST|C|<epoch>|<in|?>|<plate>,
+// HIST|END|<n>. Entries LANcap kept while this panel was away (or before it started) join the log at their time.
+void lancapHist(const char* line) {
+  char b[64]; snprintf(b, sizeof(b), "%s", line);
+  char* f[9]; const int n = splitBar(b, f, 9);
+  if(!clockReady() || !strcmp(f[0], "END")) return;
+  const uint32_t e = n >= 2 ? uint32_t(strtoul(f[1], nullptr, 10)) : 0;
+  if(!e) return;   // LANcap's clock was not set then: no place in time
+  histNewest = std::max(histNewest, e);
+  const uint64_t at = atOfEpochMs(int64_t(e) * 1000);
+  if(!strcmp(f[0], "V") && (n == 6 || n == 7)) {   // after "HIST|": V e station result by caller [class]
+    const char* station = strcmp(f[2], "-") ? f[2] : "";
+    const int kind = kindOfClass(n == 7 ? f[6] : "", DOOR_LOBBY_OTHER);
+    Ring* r = visitFor(e, at, station);
+    if(!r) { if(!(r = logInsert(kind, at))) return; }
+    else if(lobbyKind(r->door) && kind != DOOR_LOBBY_OTHER) r->door = uint8_t(kind);
+    r->call = e;
+    if(*station) snprintf(r->station, sizeof(r->station), "%s", station);
+    // What this panel noted itself stays, unless the history knows more (answered after all, or the door opened).
+    if(!r->note[0] || (strcmp(f[3], "miss") && !strcmp(r->note, "받지 않음")) || (!strcmp(f[3], "open") && !strstr(r->note, "문")))
+      visitNote(*r, f[3], f[4]);
+  } else if(!strcmp(f[0], "C") && n == 4) {
+    const int kind = strcmp(f[2], "in") ? LOG_CAR : LOG_CAR_IN;
+    for(int i = 0; i < ringCount; ++i) {   // the CAR line this panel got live is the same entry
+      const int64_t d = int64_t(rings[i].at) - int64_t(at);
+      if((rings[i].door == LOG_CAR_IN || rings[i].door == LOG_CAR) && d < 120000 && d > -120000 &&
+         !strncmp(rings[i].note, f[3], strlen(f[3]))) return;
+    }
+    Ring* r = logInsert(kind, at);
+    if(!r) return;
+    const time_t t = time_t(e); struct tm lt; localtime_r(&t, &lt);
+    snprintf(r->note, sizeof(r->note), "%.8s · %02d:%02d", f[3], lt.tm_hour, lt.tm_min);
+  } else return;
+  ++logSerial; dirty = true;
+}
+uint8_t recFlagsOf(const char* s) {
+  uint8_t f = 0;
+  for(; *s; ++s) f |= *s == 'v' ? RF_VIDEO : *s == 'a' ? RF_CALLER : *s == 'b' ? RF_HOME : *s == 'p' ? RF_PAD :
+                     *s == 'w' ? RF_WALLPAD : *s == 'o' ? RF_OPEN : *s == 'r' ? RF_RUN : 0;
+  return f;
+}
+// REC|L / REC|N: <id>|<s>|<station>|<kB>|<flags>[|<class>] -> the recording joins its call's entry (or makes one).
+void recPut(char** f, int n) {
+  const uint32_t id = uint32_t(strtoul(f[1], nullptr, 10));
+  if(!id || !clockReady()) return;
+  const uint8_t flags = recFlagsOf(f[5]);
+  const char* station = strcmp(f[3], "-") ? f[3] : "";
+  const uint64_t at = atOfEpochMs(int64_t(id) * 1000);
+  const int kind = kindOfClass(n >= 7 ? f[6] : "", DOOR_LOBBY_OTHER);
+  if(!recl.oldest || id < recl.oldest) recl.oldest = id;
+  Ring* r = visitFor(id, at, station);
+  if(!r) {
+    if(!(r = logInsert(kind, at))) return;
+    const char* who = flags & RF_PAD ? "패드에서 " : flags & RF_WALLPAD ? "월패드에서 " : "";
+    if(flags & RF_OPEN) snprintf(r->note, sizeof(r->note), "%s문 열림", who);
+    else if(*who) snprintf(r->note, sizeof(r->note), "%s받음", who);
+    else snprintf(r->note, sizeof(r->note), "받지 않음");
+  } else if(lobbyKind(r->door) && kind != DOOR_LOBBY_OTHER) r->door = uint8_t(kind);
+  r->rec = id; r->call = id; r->recFlags = flags;
+  r->recSec = uint16_t(std::min(65535UL, strtoul(f[2], nullptr, 10)));
+  if(*station) snprintf(r->station, sizeof(r->station), "%s", station);
+  ++logSerial; dirty = true;
+}
+void recAskPage() {   // the next 10 recordings, older than the oldest listed (they need the clock to find their place)
+  if(recl.asking || !recl.more || recl.state != 'o' || recl.pages >= 30 || !clockReady()) return;
+  char l[40]; snprintf(l, sizeof(l), "REC|LIST|%lu|10", (unsigned long)recl.oldest);
+  if(lancapSend(l)) { recl.asking = true; ++recl.pages; }
+}
+void thumbDrop(uint32_t id);
+void lancapRec(const char* line) {
+  char b[64]; snprintf(b, sizeof(b), "%s", line);
+  char* f[9]; const int n = splitBar(b, f, 9);
+  if(!strcmp(f[0], "S") && n == 5) {   // S|<ok|off|err>|<n>|<used MB>|<total MB>
+    const char st = !strcmp(f[1], "ok") ? 'o' : !strcmp(f[1], "off") ? 'f' : !strcmp(f[1], "err") ? 'e' : 0;
+    const bool was = recl.state == 'o';
+    recl.state = st; recl.count = uint16_t(atoi(f[2]));
+    recl.usedMb = uint32_t(strtoul(f[3], nullptr, 10)); recl.totalMb = uint32_t(strtoul(f[4], nullptr, 10));
+    if(st == 'o' && !was) { recl.asking = false; recl.more = true; recl.oldest = 0; recl.pages = 0; recAskPage(); }
+  } else if((!strcmp(f[0], "L") || !strcmp(f[0], "N")) && (n == 6 || n == 7)) {
+    recPut(f, n);
+  } else if(!strcmp(f[0], "LEND") && n == 3) {
+    recl.asking = false; recl.more = atoi(f[2]) == 1;
+    // more pages while they can still go into the log (a full log keeps nothing older than its oldest entry)
+    const bool room = ringCount < RING_MAX || !recl.oldest ||
+                      int64_t(atOfEpochMs(int64_t(recl.oldest) * 1000)) >= int64_t(rings[RING_MAX - 1].at);
+    if(recl.more && room) recAskPage();
+  } else if(!strcmp(f[0], "D") && n == 3) {   // D|<id>|<ok|fail>
+    const uint32_t id = uint32_t(strtoul(f[1], nullptr, 10));
+    if(!strcmp(f[2], "ok")) {
+      for(int i = 0; i < ringCount; ++i)
+        if(rings[i].rec == id) { rings[i].rec = 0; rings[i].recSec = 0; rings[i].recFlags = 0; ++logSerial; dirty = true; }
+      thumbDrop(id);
+      if(pl.open && pl.lancap && pl.rec == id) playerClose();
+    } else if(recl.delAsked == id) notice("LANcap이 녹화를 지우지 못했습니다");
+    if(recl.delAsked == id) recl.delAsked = 0;
+  }
+}
+// This panel's own recordings on the SD card join the log too (at boot and whenever the card's list changes).
+void attachClips() {
+  for(int i = 0; i < ringCount; ++i) if(rings[i].clip) { rings[i].clip = 0; rings[i].clipHas = 0; }
+  if(!clockReady()) return;
+  ClipEntry e[8];
+  for(int skip = 0; skip < 96; skip += 8) {
+    const int n = clipList(e, 8, skip);
+    for(int k = 0; k < n; ++k) {
+      const uint64_t at = atOfEpochMs(int64_t(e[k].id));
+      Ring* r = visitFor(0, at, "");
+      if(!r && !(r = logInsert(DOOR_LOBBY_OTHER, at))) continue;
+      r->clip = e[k].id;
+      r->clipHas = uint8_t((e[k].videoBytes ? 1 : 0) | (e[k].photoBytes ? 2 : 0));
+    }
+    if(n < 8) break;
+  }
+  ++logSerial; dirty = true;
 }
 
 // ---------- commands (sent to bridge; state changes only on its reply) ----------
@@ -2218,30 +2467,101 @@ void drawControl() {
   text(224, 548, note, demo ? WARN : FAINT, FONT_CAPTION);
 }
 
+// The visit log page: one list (calls, bells, cars) with each call's recording wherever it is kept; a row with a
+// recording plays it. CALL_ROWS a page.
+constexpr int CALL_ROWS = 5, CALL_ROW_Y = 192, CALL_ROW_H = 66, CALL_THUMB_X = 884;
+int callsPage = 0;
+int callsPages() { return std::max(1, (ringCount + CALL_ROWS - 1) / CALL_ROWS); }
+// Thumbnails of LANcap's recordings (the first picture, T<id>), kept for the rows on screen and some more.
+constexpr int THUMB_SLOTS = 24;
+struct ThumbSlot { uint32_t id, used; uint8_t how; } thumbSlots[THUMB_SLOTS] = {};   // how: 0 picture, 1 none
+uint16_t* thumbPx = nullptr;   // PSRAM: THUMB_SLOTS pictures of REC_THUMB_W x REC_THUMB_H
+uint32_t thumbUse = 0, thumbRetryAt = 0;
+ThumbSlot* thumbFind(uint32_t id) { for(auto& t : thumbSlots) if(t.id && t.id == id) return &t; return nullptr; }
+void thumbDrop(uint32_t id) { for(auto& t : thumbSlots) if(t.id == id) t.id = 0; }
+void thumbTick(bool connected) {   // UI loop: take what came, ask for the rows on screen
+  if(!thumbPx) {
+    thumbPx = static_cast<uint16_t*>(heap_caps_malloc(size_t(THUMB_SLOTS) * REC_THUMB_W * REC_THUMB_H * 2, MALLOC_CAP_SPIRAM));
+    if(!thumbPx) return;
+  }
+  int slot = 0;   // the least recently used (an empty one first)
+  for(int i = 1; i < THUMB_SLOTS; ++i) if(thumbSlots[i].used < thumbSlots[slot].used) slot = i;
+  uint8_t how = 2;
+  const uint32_t id = recThumbTake(thumbPx + size_t(slot) * REC_THUMB_W * REC_THUMB_H, how);
+  if(id) {
+    if(how == 2) thumbRetryAt = millis() | 1;   // no answer now: again in a while
+    else { thumbDrop(id); thumbSlots[slot] = {id, ++thumbUse, how}; if(page == CALLS) dirty = true; }
+  }
+  static bool wasShown = false;
+  const bool shown = page == CALLS && !pl.open && activeRing < 0 && screenPower != SCREEN_OFF;
+  if(wasShown && !shown) recThumbForget();
+  wasShown = shown;
+  if(thumbRetryAt && millis() - thumbRetryAt < 15000) return;
+  thumbRetryAt = 0;
+  if(!shown || !connected || recl.state != 'o') return;
+  for(int i = 0; i < CALL_ROWS; ++i) {
+    const int k = callsPage * CALL_ROWS + i;
+    if(k >= ringCount) break;
+    const Ring& r = rings[k];
+    if(!r.rec || !(r.recFlags & RF_VIDEO) || (r.recFlags & RF_RUN)) continue;
+    if(ThumbSlot* t = thumbFind(r.rec)) { t->used = ++thumbUse; continue; }
+    recThumbAsk(r.rec);
+  }
+}
+void fmtDuration(char* out, size_t n, uint32_t s) { snprintf(out, n, "%lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60)); }
+void playMark(int cx, int cy, int r, uint16_t c) {   // a play triangle pointing right, centred on (cx, cy)
+  const int x0 = cx - r * 2 / 3;
+  for(int dy = -r; dy <= r; ++dy) span(x0, cy + dy, (r - abs(dy)) * 17 / 10, c, 256);
+}
 void drawCalls() {
   seenRings = totalRings;
+  const int pages = callsPages();
+  callsPage = std::min(callsPage, pages - 1);
   glass(224, 126, 776, 406, 26);
   icon(ICON_BELL, S24, 256, 150, MUTED);
-  text(290, 148, "출입문 호출 기록", TEXT);
+  text(290, 148, "방문 기록", TEXT);
   const IntercomState& ic = devices().intercom;
-  const char* phase = "일방 호출 · 최근 5건";
+  const char* phase = nullptr;
   if(ic.phase == INTERCOM_RINGING) phase = ic.ringDoor == 1 ? "현관 벨 울리는 중" : "1층 현관 벨 울리는 중";
   else if(ic.phase == INTERCOM_CALL) phase = "인터폰 통화 중";
   else if(ic.phase == INTERCOM_BUSY) phase = "다른 인터폰 사용 중";
-  rightText(804, 150, phase, ic.phase == INTERCOM_IDLE ? FAINT : WARN, FONT_CAPTION);
-  button(820, 134, 160, 48, "녹화 보기", WHITE, 34, TEXT);
-  if(!ringCount) { centerText(224, 314, 776, "호출 기록이 없습니다", FAINT); return; }
-  for(int i=0; i<std::min(ringCount,5); ++i) {
-    const int y = 192 + i*66;
+  if(phase) text(290 + textWidth("방문 기록", FONT_BODY) + 16, 154, phase, WARN, FONT_CAPTION);
+  if(ringCount > CALL_ROWS) {
+    button(752, 134, 80, 48, "이전", WHITE, 34, callsPage > 0 ? TEXT : FAINT);
+    char pg[16]; snprintf(pg, sizeof(pg), "%d / %d", callsPage + 1, pages);
+    centerText(832, 148, 72, pg, MUTED, FONT_CAPTION);
+    button(904, 134, 80, 48, "다음", WHITE, 34, callsPage + 1 < pages ? TEXT : FAINT);
+  }
+  if(!ringCount) { centerText(224, 314, 776, "기록이 없습니다", FAINT); return; }
+  for(int i = 0; i < CALL_ROWS; ++i) {
+    const int k = callsPage * CALL_ROWS + i;
+    if(k >= ringCount) break;
+    const Ring& r = rings[k];
+    const int y = CALL_ROW_Y + i * CALL_ROW_H;
     divider(256, y, 712);
     circle(282, y+33, 24, WHITE, 30);
-    iconCenter(doorIcons[rings[i].door], S32, 282, y+33, TEXT);
-    text(322, y+20, doorNames[rings[i].door], TEXT);
-    if(rings[i].note[0]) text(322 + textWidth(doorNames[rings[i].door], FONT_BODY) + 14, y+24, rings[i].note, MUTED, FONT_CAPTION);
-    char ago[24]; formatAgo(ago, sizeof(ago), rings[i].at);
-    rightText(968, y+22, ago, MUTED, FONT_CAPTION);
-    if(rings[i].clip && recHas(rings[i].clip))   // a tap on the row plays it
-      rightText(968 - textWidth(ago, FONT_CAPTION) - 16, y+22, "녹화", ACCENT, FONT_CAPTION);
+    iconCenter(doorIcons[r.door], S32, 282, y+33, TEXT);
+    text(322, y+20, doorNames[r.door], TEXT);
+    if(r.note[0]) text(322 + textWidth(doorNames[r.door], FONT_BODY) + 14, y+24, r.note, MUTED, FONT_CAPTION);
+    char ago[24]; formatAgo(ago, sizeof(ago), r.at);
+    const bool lan = r.rec != 0, mine = r.clip && r.clipHas;
+    if(!lan && !mine) { rightText(968, y+22, ago, MUTED, FONT_CAPTION); continue; }
+    rightText(CALL_THUMB_X - 16, y+22, ago, MUTED, FONT_CAPTION);
+    // the recording: its first picture (LANcap's) or a dark tile, a play mark and its length
+    const int tx = CALL_THUMB_X, ty = y + 3, th = 60;
+    const ThumbSlot* t = lan ? thumbFind(r.rec) : nullptr;
+    if(t && t->how == 0 && thumbPx)
+      blit(tx, ty, thumbPx + size_t(t - thumbSlots) * REC_THUMB_W * REC_THUMB_H + 6 * REC_THUMB_W, REC_THUMB_W, th, REC_THUMB_W);
+    else shape(tx, ty, REC_THUMB_W, th, 8, rgb(0x0B1020), 230);
+    if(lan && (r.recFlags & RF_RUN)) { centerText(tx, ty + 18, REC_THUMB_W, "녹화 중", WARN, FONT_SMALL); continue; }
+    circle(tx + REC_THUMB_W / 2, ty + th / 2, 16, BLACK, 150);
+    playMark(tx + REC_THUMB_W / 2 + 2, ty + th / 2, 8, WHITE);
+    if(lan && r.recSec) {
+      char d[12]; fmtDuration(d, sizeof(d), r.recSec);
+      const int dw = textWidth(d, FONT_SMALL) + 8, dh = FONT_SMALL.height + 2;
+      shape(tx + REC_THUMB_W - dw - 2, ty + th - dh - 2, dw, dh, 4, BLACK, 170);
+      text(tx + REC_THUMB_W - dw + 2, ty + th - dh - 1, d, WHITE, FONT_SMALL);
+    }
   }
 }
 
@@ -2980,6 +3300,7 @@ void settingsTap(int x, int y) {
       if(step) {
         const int k = r - SR_GOAL_E, unit = k == 0 ? 50 : 1, most = k == 0 ? 2000 : 200;
         flashStep(); cfg.goal[k] = uint16_t(std::min(most, std::max(0, int(cfg.goal[k]) + step * unit)));
+        if(cfg.goal[k] != before.goal[k]) shareGoals();   // every panel shows the same goals
       }
       break;
     case SR_PLACE: if(inside(x, y, 860, y0, 116, h)) { flash(868, cy - 24, 100, 48); openPicker(); } break;
@@ -3059,163 +3380,181 @@ void ringTap(int x, int y) {
 
 // Debug timing (serial PERF): render time and the longest gap between loop passes.
 uint32_t perfRenderUs = 0, perfRenderMaxUs = 0, perfLoopGapMaxMs = 0, perfLoopAt = 0, perfRenders = 0;
-// ---------- lobby call recordings (microSD, clip.cpp) ----------
-// List: newest first, REC_ROWS a page. A row opens the viewer: the screenshot, and "영상 재생" when the clip is still
-// on the card (full card: clips go first, screenshots stay). Playback has no sound (no speaker).
-constexpr int REC_ROWS = 6, REC_ROW_Y = 116, REC_ROW_H = 64;
-struct RecScreen {
-  bool open = false, viewer = false;
-  bool direct = false;          // the viewer was opened from the calls page: closing it goes back there
-  int index = 0;                // the viewer's entry, counted from the newest
-  int skip = 0;                 // rows before this page
-  ClipEntry rows[REC_ROWS]; int count = 0;
-  ClipEntry shown = {};         // the viewer's entry
-  uint32_t sig = 0, viewSeq = 0;
-} rv;
-uint32_t recSignature() {   // what the list screen shows
-  const ClipStatus s = clipStatus();
-  return s.serial * 31u + s.card * 7u + s.recording * 3u + s.writing * 5u + (s.freeKb >> 10) * 131u;
-}
-void recLoad() {
-  rv.count = clipList(rv.rows, REC_ROWS, rv.skip);
-  if(!rv.count && rv.skip) { rv.skip = std::max(0, rv.skip - REC_ROWS); rv.count = clipList(rv.rows, REC_ROWS, rv.skip); }
-}
-void recOpen() { rv = RecScreen(); rv.open = true; recLoad(); rv.sig = recSignature(); }
-void recViewerClose() {
-  if(rv.viewer) clipViewClose();
-  rv.viewer = false;
-  if(rv.direct) { rv.direct = false; rv.open = false; }   // opened from the calls page: back to it, not to the list
-}
-void recClose() { recViewerClose(); rv.open = false; }
-// The viewer on entry `index` (newest = 0): the clip plays at once, a screenshot whose clip is gone is shown.
-void recShow(const ClipEntry& e, int index) {
-  rv.shown = e; rv.index = index; rv.viewer = true; rv.viewSeq = 0;
-  flashUntil = 0;   // the tapped row's outline does not belong on the picture
-  if(e.videoBytes) clipPlay(e.id); else clipShowPhoto(e.id);
-}
-int recFind(uint64_t clip, ClipEntry& out);
-bool recStep(int delta) {   // the viewer's 이전 (newer) / 다음 (older)
-  ClipEntry e;
-  const int at = recFind(rv.shown.id, e);   // the list may have changed under the viewer (a new clip, a clean-up)
-  if(at >= 0) rv.index = at;
-  if(rv.index + delta < 0 || clipList(&e, 1, rv.index + delta) < 1) return false;
-  recShow(e, rv.index + delta);
-  return true;
-}
-int recFind(uint64_t clip, ClipEntry& out) {   // its place in the list, -1: not on the card (yet)
-  ClipEntry e[8];
-  for(int skip = 0; skip < 64; skip += 8) {
-    const int n = clipList(e, 8, skip);
-    for(int i = 0; i < n; ++i) if(e[i].id == clip) { out = e[i]; return skip + i; }
-    if(n < 8) break;
-  }
-  return -1;
-}
-bool recHas(uint64_t clip) { ClipEntry e; return recFind(clip, e) >= 0; }
-bool recPlayCall(uint64_t clip) {   // from a row of the calls page
-  ClipEntry e;
-  const int index = recFind(clip, e);
-  if(index < 0) return false;
-  recOpen(); rv.direct = true;
-  recShow(e, index);
-  return true;
-}
-void recWhen(char* out, size_t n, uint64_t id) {
-  const time_t t = time_t(id / 1000);
+// ---------- the player: a recording from the visit log, full screen ----------
+// LANcap's recordings play over the video link from any second (bar, 10 s back / on, a tap on the picture pauses)
+// with their voices on the speaker; this panel's own (SD card, when LANcap could not record) from the start, silent.
+bool playable(const Ring& r) { return (r.rec && !(r.recFlags & RF_RUN)) || (r.clip && r.clipHas); }
+void recWhen(char* out, size_t n, uint64_t at) {
+  const time_t t = time_t(epochMsOfAt(at) / 1000);
   struct tm lt; localtime_r(&t, &lt);
   snprintf(out, n, "%d월 %d일 %s요일 %02d:%02d:%02d", lt.tm_mon + 1, lt.tm_mday, WEEKDAYS[lt.tm_wday], lt.tm_hour, lt.tm_min, lt.tm_sec);
 }
-void drawRecordings() {
-  rv.sig = recSignature();
-  recLoad();
-  const ClipStatus s = clipStatus();
-  glassBegin(background ? background : BG_IMAGE, PAGE_COUNT + 1);   // its own glass cache (Wi-Fi uses PAGE_COUNT)
-  glass(12, 12, 1000, 84, 24, 230);
-  button(24, 26, 120, 56, "닫기", WHITE, 34, TEXT);
-  centerText(156, 22, 712, "방문 녹화", TEXT, FONT_TITLE);
-  char line[128];
-  if(!s.card) snprintf(line, sizeof(line), "SD 카드가 없거나 읽지 못했습니다");
-  else snprintf(line, sizeof(line), "%s영상 %u개 · 사진 %u개 · SD 카드 %lu MB 중 %lu MB 남음",
-                s.writing ? "저장 중 · " : s.recording ? "녹화 중 · " : "", unsigned(s.clips), unsigned(s.photos),
-                (unsigned long)(s.totalKb / 1024), (unsigned long)(s.freeKb / 1024));
-  centerText(156, 62, 712, line, s.card ? MUTED : WARN, FONT_CAPTION);
-  glass(12, 104, 1000, 484, 24, 230);
-  if(!rv.count) centerText(12, 300, 1000, s.card ? "녹화가 없습니다" : "공동현관 호출 녹화는 SD 카드에 저장됩니다", FAINT);
-  for(int i = 0; i < rv.count; ++i) {
-    const int y = REC_ROW_Y + i * REC_ROW_H;
-    if(i) divider(40, y, 944);
-    char when[64]; recWhen(when, sizeof(when), rv.rows[i].id);
-    text(48, y + 20, when, TEXT);
-    const bool video = rv.rows[i].videoBytes > 0;
-    char size[32];
-    snprintf(size, sizeof(size), "%s %lu KB", video ? "영상" : "사진만",
-             (unsigned long)((video ? rv.rows[i].videoBytes : rv.rows[i].photoBytes) + 1023) / 1024);
-    rightText(968, y + 24, size, video ? ACCENT : MUTED, FONT_CAPTION);
-  }
-  const bool prev = rv.skip > 0;
-  ClipEntry probe;
-  const bool more = clipList(&probe, 1, rv.skip + REC_ROWS) > 0;
-  button(24, 516, 160, 56, "이전", WHITE, 34, prev ? TEXT : FAINT);
-  button(840, 516, 160, 56, "다음", WHITE, 34, more ? TEXT : FAINT);
-  if(rv.count) {
-    char pg[24]; snprintf(pg, sizeof(pg), "%d - %d", rv.skip + 1, rv.skip + rv.count);
-    centerText(196, 532, 632, pg, MUTED, FONT_CAPTION);
-  }
-  if(!glassEnd()) drawRecordings();
+void playerStop() {
+  if(!pl.open) return;
+  if(pl.lancap) recPlayStop(false); else clipViewClose();
 }
-void drawRecordingViewer() {
+void playerStart(const Ring& r) {
+  const Ring e = r;   // r may be an entry of the log: copied before anything changes
+  playerStop();
+  pl = Player();
+  pl.open = true; pl.at = e.at; pl.door = e.door; pl.flags = e.recFlags; pl.sec = e.recSec;
+  snprintf(pl.note, sizeof(pl.note), "%s", e.note);
+  pl.rec = e.rec; pl.clip = e.clip; pl.clipHas = e.clipHas;
+  pl.lancap = e.rec && !(e.recFlags & RF_RUN);
+  flashUntil = 0;   // the tapped row's outline does not belong on the picture
+  if(pl.lancap) recPlayStart(pl.rec, 0); else if(pl.clipHas & 1) clipPlay(pl.clip); else clipShowPhoto(pl.clip);
+  dirty = true;
+}
+void playerClose() { playerStop(); pl.open = false; pl.confirmDel = false; dirty = true; }
+int playerIndex() {
+  for(int i = 0; i < ringCount; ++i)
+    if(pl.lancap ? rings[i].rec == pl.rec : (pl.clip && rings[i].clip == pl.clip)) return i;
+  return -1;
+}
+int playerNeighbour(int d) {   // -1 newer, +1 older: the next entry with a recording (-1: none)
+  const int i = playerIndex();
+  if(i < 0) return -1;
+  for(int j = i + d; j >= 0 && j < ringCount; j += d) if(playable(rings[j])) return j;
+  return -1;
+}
+struct PlayerView { uint32_t posMs, totalMs; bool playing, ended, seekable; const char* status; };
+PlayerView playerView() {
+  PlayerView v = {0, 0, false, false, false, ""};
+  if(pl.lancap) {
+    const RecPlayStatus s = recPlayStatus();
+    v.totalMs = (s.totalSec ? s.totalSec : pl.sec) * 1000u;
+    v.posMs = pl.paused ? pl.pausedMs : s.posMs;
+    v.playing = !pl.paused && (s.state == RECPLAY_PLAYING || s.state == RECPLAY_ASKING);
+    v.ended = !pl.paused && s.state == RECPLAY_ENDED;
+    v.seekable = true;
+    if(pl.paused) v.status = "멈춤";
+    else if(s.state == RECPLAY_ASKING) v.status = "불러오는 중";
+    else if(v.ended) {
+      v.status = !strcmp(s.end, "end") ? "끝" : !strcmp(s.end, "stop") ? "멈춤" : !strcmp(s.end, "call") ? "통화가 와서 멈춤" :
+                 !strcmp(s.end, "gone") ? "녹화가 없습니다" : !strcmp(s.end, "busy") ? "지금은 재생할 수 없음" :
+                 !strcmp(s.end, "link") ? "연결이 끊겼습니다" : !strcmp(s.end, "noanswer") ? "LANcap 응답 없음" : "재생 실패";
+      if(!strcmp(s.end, "end")) v.posMs = v.totalMs;
+    }
+  } else {
+    uint32_t seq, pos, dur;
+    const ClipView c = clipViewState(seq, pos, dur);
+    v.posMs = pos; v.totalMs = dur; v.playing = c == VIEW_PLAYING || c == VIEW_LOADING; v.ended = c == VIEW_PAUSED_END;
+    v.status = c == VIEW_LOADING ? "불러오는 중" : c == VIEW_FAILED ? "열지 못했습니다" : c == VIEW_PAUSED_END ? "끝" :
+               c == VIEW_PHOTO ? (pl.clipHas & 1 ? "첫 화면 사진" : "사진만 남음 (영상은 지워짐)") : "";
+  }
+  if(v.totalMs && v.posMs > v.totalMs) v.posMs = v.totalMs;
+  return v;
+}
+// A picture twice as large (352 x 288 -> 704 x 576), straight into the frame.
+void blit2x(int x0, int y0, const uint16_t* px, int w, int h, int stride) {
+  if(x0 < 0 || x0 + 2 * w > SCREEN_W) return;
+  for(int y = 0; y < h; ++y) {
+    const int fy = y0 + 2 * y;
+    if(fy < 0 || fy + 1 >= SCREEN_H) continue;
+    uint16_t* o = frame + fy * SCREEN_W + x0;
+    const uint16_t* s = px + y * stride;
+    for(int x = 0; x < w; ++x) o[2 * x] = o[2 * x + 1] = s[x];
+    memcpy(o + SCREEN_W, o, size_t(w) * 4);
+  }
+}
+constexpr int PL_X = 744, PL_W = 264;
+void drawPlayer() {
   std::fill(frame, frame + SCREEN_W * SCREEN_H, rgb(0x05070F));
-  uint32_t seq, pos, dur;
-  const ClipView v = clipViewState(seq, pos, dur);
-  rv.viewSeq = seq;
+  const PlayerView v = playerView();
   int w = 0, h = 0;
-  const uint16_t* px = clipViewAcquire(w, h);
-  if(px) { blit(16 + (704 - w) / 2, 12 + (576 - h) / 2, px, w, h, w); clipViewRelease(); }
-  else centerText(16, 290, 704, v == VIEW_FAILED ? "열지 못했습니다" : "불러오는 중", v == VIEW_FAILED ? WARN : MUTED);
-  char when[64]; recWhen(when, sizeof(when), rv.shown.id);
-  text(744, 40, when, TEXT, FONT_CAPTION);
-  char state[64];
-  if(v == VIEW_PLAYING) snprintf(state, sizeof(state), "재생 중 %lu / %lu초 · 소리 없음", (unsigned long)(pos / 1000), (unsigned long)((dur + 999) / 1000));
-  else if(v == VIEW_PAUSED_END) snprintf(state, sizeof(state), "끝 · %lu초", (unsigned long)((dur + 999) / 1000));
-  else if(v == VIEW_PHOTO) snprintf(state, sizeof(state), rv.shown.videoBytes ? "첫 화면 사진" : "사진만 남음 (영상은 지워짐)");
-  else state[0] = 0;
-  text(744, 80, state, MUTED, FONT_CAPTION);
-  ClipEntry probe;
-  button(744, 290, 126, 64, "이전", WHITE, 34, rv.index > 0 ? TEXT : FAINT);
-  button(882, 290, 126, 64, "다음", WHITE, 34, clipList(&probe, 1, rv.index + 1) > 0 ? TEXT : FAINT);
-  if(rv.shown.videoBytes)
-    button(744, 380, 264, 64, v == VIEW_PLAYING ? "사진 보기" : v == VIEW_PAUSED_END ? "다시 재생" : "영상 재생",
-           ACCENT, 256, ON_ACCENT);
-  button(744, 470, 264, 64, "닫기", WHITE, 34, TEXT);
+  if(pl.lancap) {
+    pl.viewSeq = videoSeq();
+    const uint16_t* px = videoAcquire(w, h);
+    if(px) { blit2x(16 + (704 - 2 * w) / 2, 12 + (576 - 2 * h) / 2, px, w, h, VIDEO_BOX_W); videoRelease(); }
+    else centerText(16, 290, 704, !(pl.flags & RF_VIDEO) ? "그림 없이 소리만 녹화됨" : *v.status ? v.status : "불러오는 중", MUTED);
+  } else {
+    uint32_t seq, pos, dur; clipViewState(seq, pos, dur); pl.viewSeq = seq;
+    const uint16_t* px = clipViewAcquire(w, h);
+    if(px) { blit(16 + (704 - w) / 2, 12 + (576 - h) / 2, px, w, h, w); clipViewRelease(); }
+    else centerText(16, 290, 704, *v.status ? v.status : "불러오는 중", MUTED);
+  }
+  char line[112];
+  recWhen(line, sizeof(line), pl.at);
+  text(PL_X, 24, line, TEXT, FONT_CAPTION);
+  snprintf(line, sizeof(line), "%s%s%s", doorNames[pl.door], pl.note[0] ? " · " : "", pl.note);
+  text(PL_X, 56, line, MUTED, FONT_CAPTION);
+  const char* voice = !pl.lancap ? "소리 없음 (이 패드 녹화)" :
+                      (pl.flags & (RF_CALLER | RF_HOME)) == (RF_CALLER | RF_HOME) ? "소리: 방문자 · 집" :
+                      pl.flags & RF_CALLER ? "소리: 방문자" : pl.flags & RF_HOME ? "소리: 집" : "소리 없음";
+  text(PL_X, 88, voice, FAINT, FONT_CAPTION);
+  // where it is: the bar (a tap moves there) and the time
+  const float f = v.totalMs ? std::min(1.0f, float(v.posMs) / float(v.totalMs)) : 0;
+  shape(PL_X, 150, PL_W, 8, 4, WHITE, 40);
+  if(f > 0) shape(PL_X, 150, std::max(8, int(PL_W * f)), 8, 4, v.seekable ? ACCENT : MUTED, 256);
+  if(v.seekable) circle(PL_X + int(PL_W * f), 154, 11, ACCENT);
+  char a[16], b[16]; fmtDuration(a, sizeof(a), v.posMs / 1000); fmtDuration(b, sizeof(b), (v.totalMs + 999) / 1000);
+  snprintf(line, sizeof(line), "%s / %s", a, b);
+  text(PL_X, 176, line, TEXT, FONT_CAPTION);
+  if(*v.status) rightText(PL_X + PL_W, 176, v.status, v.playing ? ACCENT : MUTED, FONT_CAPTION);
+  const uint16_t seekInk = v.seekable ? TEXT : FAINT;
+  button(PL_X, 228, 80, 64, "-10초", WHITE, 34, seekInk);
+  button(PL_X + 92, 228, 80, 64, v.playing ? "멈춤" : v.ended ? "다시" : "재생", ACCENT, 256, ON_ACCENT);
+  button(PL_X + 184, 228, 80, 64, "+10초", WHITE, 34, seekInk);
+  button(PL_X, 312, 126, 64, "이전", WHITE, 34, playerNeighbour(-1) >= 0 ? TEXT : FAINT);
+  button(PL_X + 138, 312, 126, 64, "다음", WHITE, 34, playerNeighbour(1) >= 0 ? TEXT : FAINT);
+  button(PL_X, 396, PL_W, 64, "삭제", WHITE, 34, WARN);
+  button(PL_X, 480, PL_W, 64, "닫기", WHITE, 34, TEXT);
+  if(pl.confirmDel) {
+    dimFrame();
+    glass(272, 196, 480, 260, 28, 236);
+    centerText(272, 228, 480, "이 녹화를 지울까요?", TEXT, FONT_TITLE);
+    centerText(272, 290, 480, pl.lancap ? "LANcap에서 지우면 모든 패드에서 지워집니다" : "이 패드의 SD 카드에서 지워집니다",
+               MUTED, FONT_CAPTION);
+    button(296, 366, 200, 64, "취소", WHITE, 34, TEXT);
+    button(528, 366, 200, 64, "지우기", WARN, 256, ON_WARN);
+  }
 }
-void recTap(int x, int y) {
-  if(rv.viewer) {
-    if(rv.shown.videoBytes && inside(x, y, 744, 380, 264, 64)) {
-      flash(744, 380, 264, 64);
+uint64_t clipDeleteId = 0; uint32_t clipDeleteAt = 0;   // this panel's recording to remove once its viewer is closed
+void playerSeek(int32_t sec) {
+  const PlayerView v = playerView();
+  const int32_t last = v.totalMs >= 1000 ? int32_t(v.totalMs / 1000) - 1 : 0;
+  sec = std::max<int32_t>(0, std::min(sec, last));
+  pl.paused = false;
+  recPlayStart(pl.rec, uint32_t(sec));
+}
+void playerTap(int x, int y) {
+  if(pl.confirmDel) {
+    if(inside(x, y, 296, 366, 200, 64)) { flash(296, 366, 200, 64); pl.confirmDel = false; }
+    else if(inside(x, y, 528, 366, 200, 64)) {
+      flash(528, 366, 200, 64);
+      if(pl.lancap) {
+        char l[32]; snprintf(l, sizeof(l), "REC|DEL|%lu", (unsigned long)pl.rec);
+        if(lancapSend(l)) { recl.delAsked = pl.rec; notice("녹화를 지우는 중"); }
+        else notice("LANcap 연결이 없어 지우지 못했습니다");
+      } else { clipDeleteId = pl.clip; clipDeleteAt = millis(); }
+      playerClose();
+    }
+    return;
+  }
+  const PlayerView v = playerView();
+  const bool middle = inside(x, y, PL_X + 92, 228, 80, 64);
+  if(middle || inside(x, y, 16, 12, 704, 576)) {   // play / pause: the middle button or the picture
+    if(middle) flash(PL_X + 92, 228, 80, 64);
+    if(pl.lancap) {
+      if(v.playing) { pl.pausedMs = v.posMs; pl.paused = true; recPlayStop(true); }
+      else playerSeek(v.ended && !strcmp(recPlayStatus().end, "end") ? 0 : int32_t(v.posMs / 1000));
+    } else {
       uint32_t seq, pos, dur;
-      if(clipViewState(seq, pos, dur) == VIEW_PLAYING) clipShowPhoto(rv.shown.id); else clipPlay(rv.shown.id);
-      return;
+      if(clipViewState(seq, pos, dur) == VIEW_PLAYING) clipShowPhoto(pl.clip); else if(pl.clipHas & 1) clipPlay(pl.clip);
     }
-    if(inside(x, y, 744, 290, 126, 64)) { if(recStep(-1)) flash(744, 290, 126, 64); return; }
-    if(inside(x, y, 882, 290, 126, 64)) { if(recStep(1)) flash(882, 290, 126, 64); return; }
-    if(inside(x, y, 744, 470, 264, 64)) { flash(744, 470, 264, 64); if(rv.direct) recClose(); else recViewerClose(); }
     return;
   }
-  if(inside(x, y, 24, 26, 120, 56)) { flash(24, 26, 120, 56); recClose(); return; }
-  if(inside(x, y, 24, 516, 160, 56) && rv.skip > 0) { flash(24, 516, 160, 56); rv.skip = std::max(0, rv.skip - REC_ROWS); return; }
-  if(inside(x, y, 840, 516, 160, 56)) {
-    ClipEntry probe;
-    if(clipList(&probe, 1, rv.skip + REC_ROWS) > 0) { flash(840, 516, 160, 56); rv.skip += REC_ROWS; }
+  if(v.seekable && inside(x, y, PL_X - 12, 126, PL_W + 24, 56)) {
+    const int at = std::max(0, std::min(PL_W, x - PL_X));
+    playerSeek(int32_t(int64_t(at) * (v.totalMs / 1000) / PL_W));
     return;
   }
-  for(int i = 0; i < rv.count; ++i) {
-    const int y0 = REC_ROW_Y + i * REC_ROW_H;
-    if(inside(x, y, 12, y0, 1000, REC_ROW_H)) {
-      flash(12, y0, 1000, REC_ROW_H);
-      recShow(rv.rows[i], rv.skip + i);
-      return;
-    }
-  }
+  if(inside(x, y, PL_X, 228, 80, 64)) { if(v.seekable) { flash(PL_X, 228, 80, 64); playerSeek(int32_t(v.posMs / 1000) - 10); } return; }
+  if(inside(x, y, PL_X + 184, 228, 80, 64)) { if(v.seekable) { flash(PL_X + 184, 228, 80, 64); playerSeek(int32_t(v.posMs / 1000) + 10); } return; }
+  if(inside(x, y, PL_X, 312, 126, 64)) { const int j = playerNeighbour(-1); if(j >= 0) { flash(PL_X, 312, 126, 64); playerStart(rings[j]); } return; }
+  if(inside(x, y, PL_X + 138, 312, 126, 64)) { const int j = playerNeighbour(1); if(j >= 0) { flash(PL_X + 138, 312, 126, 64); playerStart(rings[j]); } return; }
+  if(inside(x, y, PL_X, 396, PL_W, 64)) { flash(PL_X, 396, PL_W, 64); pl.confirmDel = true; return; }
+  if(inside(x, y, PL_X, 480, PL_W, 64)) { flash(PL_X, 480, PL_W, 64); playerClose(); return; }
 }
 
 void renderFrame();
@@ -3274,8 +3613,8 @@ void renderFrame() {
     crumbUi(0);
     return;
   }
-  if(rv.open) {   // lobby call recordings: full screen
-    if(rv.viewer) drawRecordingViewer(); else drawRecordings();
+  if(pl.open) {   // a recording: full screen
+    drawPlayer();
     if(activeRing>=0) drawRingOverlay();
     drawFlash();
     panelPresent();
@@ -3322,7 +3661,7 @@ void tap(int x,int y) {
   if(activeRing>=0) { ringTap(x, y); return; }
   if(picker.open) { pickerTap(x, y); return; }
   if(ws.open) { wifiTap(x, y); return; }
-  if(rv.open) { recTap(x, y); return; }
+  if(pl.open) { playerTap(x, y); return; }
   if(gasConfirm) {
     if(inside(x,y,320,366,180,60)) { flash(320,366,180,60); gasConfirm = false; }
     else if(inside(x,y,524,366,180,60)) {
@@ -3339,7 +3678,7 @@ void tap(int x,int y) {
   if(x<196 && y>=112) {
     int nav[PAGE_COUNT];
     const int count = navPages(nav), k = (y-112)/navStep(count);
-    if(k < count) { page = nav[k]; if(page == ENERGY) energyMode = 2; }   // the energy tab always opens on 월별 (user 2026-12-11)
+    if(k < count) { page = nav[k]; if(page == ENERGY) energyMode = 2; if(page == CALLS) callsPage = 0; }   // the energy tab always opens on 월별 (user 2026-12-11)
     return;
   }
   if(page==CONTROL && controlTap(x, y)) return;
@@ -3347,13 +3686,18 @@ void tap(int x,int y) {
   if(page==HOME) {
     if(inside(x,y,540,126,460,206)) page = WEATHER;
     else if(inside(x,y,224,348,384,184)) page = BOILER;
-    else if(inside(x,y,624,348,376,184)) page = CALLS;
+    else if(inside(x,y,624,348,376,184)) { page = CALLS; callsPage = 0; }
     else if(homeEnergyLine && inside(x,y,224,538,776,54)) { page = ENERGY; energyMode = 2; energyKind = 0; }
   } else if(page==CALLS) {
-    if(inside(x,y,820,134,160,48)) { flash(820,134,160,48); recOpen(); }
-    else for(int i = 0; i < std::min(ringCount, 5); ++i) {   // a call with a recording: play it
-      const int y0 = 192 + i*66;
-      if(inside(x, y, 224, y0, 776, 66) && rings[i].clip && recPlayCall(rings[i].clip)) { flash(240, y0 + 2, 744, 62); break; }
+    const int pages = callsPages();
+    if(ringCount > CALL_ROWS && inside(x,y,752,134,80,48)) { if(callsPage > 0) { flash(752,134,80,48); --callsPage; } }
+    else if(ringCount > CALL_ROWS && inside(x,y,904,134,80,48)) { if(callsPage + 1 < pages) { flash(904,134,80,48); ++callsPage; } }
+    else for(int i = 0; i < CALL_ROWS; ++i) {   // a row with a recording plays it
+      const int k = callsPage * CALL_ROWS + i, y0 = CALL_ROW_Y + i * CALL_ROW_H;
+      if(k >= ringCount || !inside(x, y, 224, y0, 776, CALL_ROW_H)) continue;
+      if(playable(rings[k])) { flash(240, y0 + 2, 744, 62); playerStart(rings[k]); }
+      else if(rings[k].rec && (rings[k].recFlags & RF_RUN)) notice("아직 녹화 중입니다 · 통화가 끝나면 볼 수 있습니다");
+      break;
     }
   } else if(page==ENERGY) {
     energyTap(x, y);
@@ -3361,7 +3705,7 @@ void tap(int x,int y) {
     settingsTap(x, y);
   }
 }
-bool settingsFront() { return page == SETTINGS && activeRing < 0 && !picker.open && !ws.open && !rv.open && !gasConfirm; }
+bool settingsFront() { return page == SETTINGS && activeRing < 0 && !picker.open && !ws.open && !pl.open && !gasConfirm; }
 
 // ---------- serial: bridge protocol + debug ----------
 void sendScreenshot() {
@@ -3456,6 +3800,28 @@ void serialLine(const String& line) {
     return;
   }
   if(line=="CLIP") { clipDiagnose(); return; }
+  if(line=="REC") {   // LANcap's recordings and the player (WALLPAD_PROXY.md 7.5)
+    int thumbs = 0; for(const auto& t : thumbSlots) if(t.id) ++thumbs;
+    int withRec = 0, withClip = 0; for(int i = 0; i < ringCount; ++i) { withRec += rings[i].rec != 0; withClip += rings[i].clip != 0; }
+    Serial.printf("REC|state|%c|count|%u|used_mb|%lu|total_mb|%lu|asking|%d|more|%d|pages|%d|oldest|%lu|hist_newest|%lu|"
+                  "log|%d|with_rec|%d|with_clip|%d|thumbs|%d\n", recl.state ? recl.state : '-', unsigned(recl.count),
+                  (unsigned long)recl.usedMb, (unsigned long)recl.totalMb, recl.asking, recl.more, recl.pages,
+                  (unsigned long)recl.oldest, (unsigned long)histNewest, ringCount, withRec, withClip, thumbs);
+    const RecPlayStatus p = recPlayStatus();
+    Serial.printf("REC|play|open|%d|lancap|%d|id|%lu|state|%d|pos_ms|%lu|total_s|%lu|end|%s|paused|%d\n", pl.open, pl.lancap,
+                  (unsigned long)p.id, int(p.state), (unsigned long)p.posMs, (unsigned long)p.totalSec, p.end, pl.paused);
+    return;
+  }
+  if(line=="CALLS") {   // the visit log's newest entries (no station numbers)
+    for(int i = 0; i < std::min(ringCount, 15); ++i) {
+      const Ring& r = rings[i];
+      Serial.printf("CALLS|%d|kind|%d|ago_s|%lld|call|%lu|rec|%lu|sec|%u|flags|%u|clip|%llu|has|%u|note|%s\n", i, r.door,
+                    (long long)(int64_t(nowMs() - r.at) / 1000), (unsigned long)r.call, (unsigned long)r.rec, unsigned(r.recSec),
+                    unsigned(r.recFlags), (unsigned long long)r.clip, unsigned(r.clipHas), r.note);
+    }
+    Serial.printf("CALLS|count|%d|page|%d\n", ringCount, callsPage);
+    return;
+  }
   if(line.startsWith("CLIP DELETE ")) { clipDeleteTest(strtoull(line.c_str() + 12, nullptr, 10)); return; }
   if(line.startsWith("CLIP FILL ")) { clipFill(uint32_t(std::max(0L, line.substring(10).toInt()))); return; }
   if(line.startsWith("CLIP GET ")) {   // CLIP GET <id> mp4|jpg [offset bytes]
@@ -3475,10 +3841,10 @@ void serialLine(const String& line) {
     ClipEntry e[1]; ClipEntry hit = {};
     for(int skip = 0; clipList(e, 1, skip) > 0; ++skip) if(e[0].id == id) { hit = e[0]; break; }
     if(!hit.id) { Serial.println("CLIP|view|not_found"); return; }
-    if(!rv.open) recOpen();
-    rv.shown = hit; rv.viewer = true; rv.viewSeq = 0;
-    if(line.startsWith("CLIP PLAY ")) clipPlay(id); else clipShowPhoto(id);
-    dirty = true; Serial.println("CLIP|view|requested");
+    Ring r = {}; r.door = DOOR_LOBBY_OTHER; r.at = clockReady() ? atOfEpochMs(int64_t(id)) : nowMs(); r.clip = id;
+    r.clipHas = uint8_t((hit.videoBytes && line.startsWith("CLIP PLAY ") ? 1 : 0) | (hit.photoBytes ? 2 : 0));
+    playerStart(r);
+    Serial.println("CLIP|view|requested");
     return;
   }
   if(line=="SOUND" || line=="SOUND TEST") {   // TEST: one ring (4.2 s) through the speaker
@@ -3488,6 +3854,7 @@ void serialLine(const String& line) {
                   st.playing, unsigned(st.starts), unsigned(st.loops), unsigned(RING_RATE), unsigned(RING_SAMPLES), st.error);
     Serial.printf("SOUND|on|%d|tune|%d|volume|%d|cycle_ms|%lu|made_ms|%lu\n", cfg.ringOn, st.tune, st.volume,
                   (unsigned long)soundCycleMs(), (unsigned long)st.madeMs);
+    Serial.printf("SOUND|voice|%d|samples|%lu|dropped|%lu\n", st.voice, (unsigned long)st.voiceSamples, (unsigned long)st.voiceDropped);
     return;
   }
   if(line=="PERF") {
@@ -3590,6 +3957,9 @@ void bridgeLine(const char* l, bool fromLancap) {
   else if(fromLancap && !strncmp(l, "DOOR|", 5)) { lancapDoor(l + 5); return; }
   else if(fromLancap && !strncmp(l, "RES|", 4)) { lancapRes(l + 4); return; }
   else if(fromLancap && !strncmp(l, "CAR|", 4)) { lancapCar(l + 4); return; }
+  else if(fromLancap && !strncmp(l, "HIST|", 5)) { lancapHist(l + 5); return; }
+  else if(fromLancap && !strncmp(l, "REC|", 4)) { lancapRec(l + 4); return; }
+  else if(fromLancap && !strncmp(l, "ELEVLAST|", 9)) { lancapElevLast(l + 9); return; }
   else return;
   if(memcmp(&elevBefore, &elev, sizeof(elev)) || memcmp(&officeBefore, &office, sizeof(office))) dirty = true;
 }
@@ -3665,6 +4035,8 @@ void checkTimeouts() {
 }
 
 void setup() {
+  rings = static_cast<Ring*>(heap_caps_calloc(RING_MAX, sizeof(Ring), MALLOC_CAP_SPIRAM));   // the visit log
+  if(!rings) rings = static_cast<Ring*>(calloc(RING_MAX, sizeof(Ring)));
   { uint32_t v, u; crumbsBefore(v, u); }   // keep what the previous run left before anything writes new ones
   Serial.begin(115200);
   incoming.reserve(128);
@@ -3739,6 +4111,7 @@ void loop() {
           lcLive = fresh.connected; lancapSessionAt = millis();
           lancapShown = fresh.connected ? fresh.peer | 1u : 0; wallpadAddr[0] = 0; lancapRssi = 0;
           energyCaps = EnergyCaps{}; energyReq = EnergyRequests{};
+          recl = RecLink{}; histWanted = true;   // REC|S says again whether LANcap records; HIST brings what was missed
           dirty = true;
           continue;
         }
@@ -3746,8 +4119,20 @@ void loop() {
       }
     }
     energyTick(lcLive);
+    if(histWanted && lcLive && clockReady() && !demo && millis() - lancapSessionAt > 1500) {
+      char hl[32]; snprintf(hl, sizeof(hl), "HIST|%lu", (unsigned long)histNewest);
+      if(lancapSend(hl)) histWanted = false;
+    }
+    if(lcLive && recl.state == 'o' && clockReady() && !recl.pages) recAskPage();   // REC|S came before the clock was set
+    {   // the SD card's list changed (a new recording, a clean-up, a removal): its recordings join the log again
+      static uint32_t clipSerialSeen = 0xFFFFFFFFu;
+      const uint32_t cs = clipStatus().serial;
+      if(cs != clipSerialSeen && clockReady() && !demo) { clipSerialSeen = cs; attachClips(); }
+    }
+    if(clipDeleteId && millis() - clipDeleteAt > 300) { clipDeleteTest(clipDeleteId); clipDeleteId = 0; }
+    thumbTick(lcLive);
     if(!demo && !lcLive && lancapLive) {
-      lancapLive = false; wallpadAddr[0] = 0; lancapRssi = 0;
+      lancapLive = false; wallpadAddr[0] = 0; lancapRssi = 0; recl.state = 0;
       if(!usbBridge()) {
         const bool callLost = elev.pending; const int dir = elev.callDir;
         clearLiveState();
@@ -3840,17 +4225,14 @@ void loop() {
     static uint32_t shownLines = 0;    // and the LANcap line counter
     if(settingsDue && lcs.lines != shownLines) { shownLines = lcs.lines; dirty = true; settingsTick = millis(); }
   }
-  if(rv.open) {   // recordings: the list changed, or the viewer has a new picture (playing keeps the screen awake)
-    if(rv.viewer) {
-      uint32_t seq, pos, dur;
-      const ClipView v = clipViewState(seq, pos, dur);
-      if(seq != rv.viewSeq) dirty = true;
-      if(v == VIEW_PLAYING) lastActivity = millis();
-    } else { const uint32_t sig = recSignature(); if(sig != rv.sig) { rv.sig = sig; dirty = true; } }   // once per change
-  } else if(page == CALLS) {
-    static uint32_t clipSerial = 0;
-    const uint32_t serial = clipStatus().serial;
-    if(serial != clipSerial) { clipSerial = serial; dirty = true; }
+  if(pl.open) {   // the player: a new picture, the second shown, its state (playing keeps the screen awake)
+    const PlayerView v = playerView();
+    uint32_t seq = 0, pos, dur;
+    if(pl.lancap) seq = videoSeq(); else clipViewState(seq, pos, dur);
+    const uint32_t sig = seq * 31u + v.posMs / 1000 * 7u + v.playing * 3u + v.ended * 5u + uint32_t(uintptr_t(v.status)) +
+                         (v.totalMs / 1000) * 131u + pl.paused * 11u;
+    if(sig != pl.sig) { pl.sig = sig; dirty = true; }
+    if(v.playing) lastActivity = millis();
   }
   if(ws.open) {   // scan results, the change in progress (kept here too: under a call screen drawWifi() does not run)
     const uint32_t sig = wifiSignature(wifiSetup());
@@ -3881,7 +4263,7 @@ void loop() {
   }
   if(idleHomePending) {   // dimmed with "home when idle" on
     idleHomePending = false;
-    if(!picker.open && !ws.open && !rv.open && !gasConfirm && page != HOME) { page = HOME; settingsScroll = 0; dirty = true; }
+    if(!picker.open && !ws.open && !pl.open && !gasConfirm && page != HOME) { page = HOME; settingsScroll = 0; dirty = true; }
   }
   // Settings: a drag inside the panel scrolls it; a touch that did not move is a tap when it lifts.
   static bool setDown = false, setMoved = false;

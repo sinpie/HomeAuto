@@ -150,6 +150,7 @@ bool lancapKnownEvent(const char* s) {
          !strncmp(s, "CAPS|", 5) || !strncmp(s, "ELOG|", 5) || !strncmp(s, "EDAY|", 5) ||   // features, energy
          !strncmp(s, "ENERGY|", 7) || !strncmp(s, "NOTICE|", 7) || !strncmp(s, "STAT|", 5) ||
          !strncmp(s, "CALLER|", 7) || !strncmp(s, "HIST|", 5) ||
+         !strncmp(s, "REC|", 4) || !strncmp(s, "ELEVLAST|", 9) ||   // recordings (7.5), the elevator's last move (7.6)
          !strncmp(s, "RS|", 3);   // the RS485 bus through LANcap (taken by the link itself, not the UI)
 }
 

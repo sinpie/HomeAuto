@@ -48,7 +48,7 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 |---|---|
 | `SHOT` | 화면 원시 RGB565 (도구: `tools/screenshot.py`) |
 | `TAP|x|y` / `SCROLL|n` | 터치 흉내 / 설정 탭 스크롤 위치(px) |
-| `NET` / `NET SCAN` | 연결 방식·상태·패킷 수·WiFi 끊김 이유·LANcap 링크(연결·상대·줄 수·거절 수)·LANcap 경유 버스(`NET|rs`: 사용 여부·상태·송신 허용·마지막 실패 이유)·WiFi 보조 칩(C6) 절전·PHY·펌웨어 버전 / + 주변 WiFi 개수(8개까지)·쓰는 SSID 신호 |
+| `NET` / `NET SCAN` | 연결 방식·상태·패킷 수·WiFi 끊김 이유·LANcap 링크(연결·상대·줄 수·거절 수, 마지막 거절 이유: auth/long/bad/skip/unknown+줄 앞 32바이트)·LANcap 경유 버스(`NET|rs`: 사용 여부·상태·송신 허용·마지막 실패 이유)·WiFi 보조 칩(C6) 절전·PHY·펌웨어 버전 / + 주변 WiFi 개수(8개까지)·쓰는 SSID 신호 |
 | `DEV` | 장치별 수신 상태, 마지막 명령 상태 |
 | `ASSETS` | 자원 로드 결과 |
 | `PERF` | 그리기 시간(구간별)·루프 멈춤·메모리·작업별 스택·지도 타일 통계 (최댓값 초기화), 마지막 재시작 이유·가동 시간, 재시작 직전 영상 작업·UI 단계(`before_reset`), 화면 절전 상태(`screen|awake/dim/off|idle_ms`) |
@@ -56,6 +56,7 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 | `WIFI` / `WIFI FORGET` | Wi-Fi 설정 화면 상태(방식·프로필 settings/build·연결·변경 진행·실패 이유·검색 수, SSID·비밀번호는 출력 안 함) / 화면에서 저장한 프로필 지우기(다시 시작하면 `local_config.h` 값) |
 | `SOUND` / `SOUND TEST` | 벨소리: 코덱(ES8311) 응답·재생 중·시작/반복 수·샘플·오류, 켜짐·종류·크기·한 주기 길이·합성 시간 / + 한 번 재생 |
 | `VIDEO` | 공동현관 영상: 연결·크기·그림 수·손상·해독 시간·오류(미지원 annex 포함) |
+| `REC` / `CALLS` | LANcap 녹화: 상태(`o` 켜짐)·개수·용량·목록 쪽수·기록 수·썸네일 수, 재생 상태(id·위치·끝 이유) / 방문 기록 15건(종류·지난 초·통화 id·녹화 길이·이 패널 녹화) |
 | `CLIP` | 방문 녹화(microSD): 카드·용량·영상/사진 수·녹화/저장 중·성공/실패·정리 삭제 수·마지막 결과, 단계별 내부 RAM, 최근 3건 |
 | `CLIP TEST <초>` / `CLIP GET <id> mp4\|jpg` / `CLIP DELETE <id>` / `CLIP FILL <MB>` | 시험 녹화(합성 그림·음성, 통화 중 금지) / 파일 꺼내기(`tools/clip_get.py`) / 녹화 지우기 / 카드 채우기(정리 규칙 시험, 0이면 지움) |
 | `ENERGY` / `ELINE <줄>` | 에너지 탭: LANcap 기능(CAPS)·요청 진행·보관 표본 수, 보관한 과거 달 수·묻는 달·실패 수·하루 한 번 갱신 판정, 항목별 오늘·속도·이번 달·일평균·월말 예상·지난달 / 시험: LANcap이 보낸 것처럼 `ELOG\|..`·`EDAY\|..`·`ENERGY\|..`·`CAPS\|..` 한 줄 넣기(`CAPS`를 넣으면 실제 LANcap에 요청을 보냄) |

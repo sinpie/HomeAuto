@@ -18,6 +18,11 @@ void soundSet(int tune, int volumePercent);   // takes effect at once (a ring in
 uint32_t soundCycleMs();                      // one cycle of the chosen ringtone
 bool soundReady();                            // the chosen ringtone is made (a ring starts at once)
 
+// A recording's voices (LANcap recordings, wallpad_link.cpp): 8 kHz samples from the video task, the caller's and the
+// home side's mixed, at the ring volume, about 150 ms behind (jitter). A ring always comes first.
+void soundVoice(bool on);                                  // a recording plays / stopped
+void soundVoicePush(int side, const int16_t* pcm, int n);  // side 0 the caller (A), 1 the home side (B)
+
 struct SoundStatus {
   bool codec;          // ES8311 answered at boot
   bool playing;        // codec, I2S and amplifier on
@@ -25,5 +30,7 @@ struct SoundStatus {
   const char* error;   // "" or the last start failure
   int tune, volume;    // as set
   uint32_t madeMs;     // how long the last made ringtone took
+  bool voice;          // a recording's voices are playing
+  uint32_t voiceSamples, voiceDropped;   // 8 kHz samples played / dropped (buffer full)
 };
 SoundStatus soundStatus();
