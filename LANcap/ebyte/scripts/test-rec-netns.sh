@@ -218,7 +218,7 @@ line 'REC|S|' pad1.txt | head -1 | grep -q '^REC|S|ok|2|' && pass "REC|S|ok with
 line 'REC|D|' pad1.txt | grep -q '^REC|D|1000|ok$' && [ ! -e "$T/rec/1000.lcr" ] && [ -e "$T/rec/1001.lcr" ] && pass "the oldest recording went to make room (REC_KEEP_MB), the next one stayed" ||
 	fail "room: $(line 'REC|D|' pad1.txt) $(ls "$T/rec")"
 N1=$(line 'REC|N|' pad1.txt | head -1)
-echo "$N1" | grep -q "^REC|N|$ID|[0-9]*|9003|[0-9]*|vabwo\$" && pass "REC|N at the end: pictures, both voices, answered on the wallpad, door opened" || fail "REC|N: $N1"
+echo "$N1" | grep -q "^REC|N|$ID|[0-9]*|9003|[0-9]*|vabwo|1f\$" && pass "REC|N at the end: pictures, both voices, answered on the wallpad, door opened" || fail "REC|N: $N1"
 DUR=$(echo "$N1" | cut -d'|' -f4)
 python3 "$T/lcr.py" dump "$T/rec/$ID.lcr" > "$T/dump.txt" 2>&1 || fail "the file does not parse: $(tail -2 "$T/dump.txt")"
 awk '{print $4}' "$T/sent.txt" > "$T/sent.h"; awk '$1 == "F" {print $4}' "$T/dump.txt" > "$T/file.h"
@@ -236,7 +236,7 @@ echo "== list"
 echo 'REC|LIST|0|5' >> "$T/cmd1"; sleep 0.7
 [ "$(line 'REC|L|' pad1.txt | cut -d'|' -f3 | tr '\n' ' ')" = "$ID 1001 " ] && [ "$(line 'REC|LEND|' pad1.txt | tail -1)" = "REC|LEND|2|0" ] && pass "REC|LIST: newest first, then the end" ||
 	fail "list: $(line 'REC|L' pad1.txt | tr '\n' ' ')"
-line 'REC|L|1001|' pad1.txt | grep -q '^REC|L|1001|4|9002|[0-9]*|a$' && pass "a file cut off by a power cut is listed with what its records say (4 s, voice)" || fail "cut file: $(line 'REC|L|1001|' pad1.txt)"
+line 'REC|L|1001|' pad1.txt | grep -q '^REC|L|1001|4|9002|[0-9]*|a|other$' && pass "a file cut off by a power cut is listed with what its records say (4 s, voice)" || fail "cut file: $(line 'REC|L|1001|' pad1.txt)"
 echo 'REC|LIST|0|1' >> "$T/cmd2"; sleep 0.5; echo "REC|LIST|$ID|5" >> "$T/cmd2"; sleep 0.7
 [ "$(line 'REC|L' pad2.txt | cut -d'|' -f2,3 | tr '\n' ' ')" = "L|$ID LEND|1 L|1001 LEND|1 " ] && [ "$(line 'REC|LEND|' pad2.txt | head -1)" = "REC|LEND|1|1" ] && pass "pages: one at a time, 'more' told, the next page by id" ||
 	fail "pages: $(line 'REC|L' pad2.txt | tr '\n' ' ')"
@@ -281,7 +281,7 @@ awk '/ Z call$/ {if (!z) z = NR} / S 9003$/ {if (z && !s) s = NR} END {exit !(z 
 grep -c 'picture ' "$T/vc.txt" | awk '{exit !($1 >= 12)}' && pass "the live pictures of that call reach the viewer" || fail "live pictures: $(grep -c 'picture ' "$T/vc.txt")"
 [ "$(grep -c " R $ID|" "$T/vc.txt")" = 2 ] && pass "after the call it plays again" || fail "R count $(grep -c " R $ID|" "$T/vc.txt")"
 ID2=$(line 'REC|N|' pad1.txt | sed -n 2p | cut -d'|' -f3)
-line 'REC|N|' pad1.txt | sed -n 2p | grep -q "^REC|N|$ID2|[0-9]*|9003|[0-9]*|va\$" && [ "$ID2" != "$ID" ] && pass "the second call is a recording of its own (not answered: v a)" || fail "second: $(line 'REC|N|' pad1.txt | sed -n 2p)"
+line 'REC|N|' pad1.txt | sed -n 2p | grep -q "^REC|N|$ID2|[0-9]*|9003|[0-9]*|va|1f\$" && [ "$ID2" != "$ID" ] && pass "the second call is a recording of its own (not answered: v a)" || fail "second: $(line 'REC|N|' pad1.txt | sed -n 2p)"
 
 echo "== delete"
 echo "REC|DEL|$ID" >> "$T/cmd2"; echo 'REC|DEL|5' >> "$T/cmd2"; sleep 0.8

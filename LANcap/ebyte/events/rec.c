@@ -19,6 +19,7 @@
  *
  * Pad lines: REC|S, REC|LIST, REC|L, REC|LEND, REC|N, REC|DEL, REC|D. Viewer records: P, T, X; R, F, A, B, Z. */
 #include "rec.h"
+#include "door.h"
 #include "ev.h"
 #include "padlink.h"
 #include "video.h"
@@ -132,7 +133,8 @@ static void item_line(char *l, size_t n, const char *kind, const struct item *it
 {
 	char f[10];
 	flags_str(it->flags, f);
-	snprintf(l, n, "REC|%s|%lld|%u|%s|%u|%s", kind, it->id, (it->ms + 500) / 1000, it->station[0] ? it->station : "-", it->kb, f);
+	snprintf(l, n, "REC|%s|%lld|%u|%s|%u|%s|%s", kind, it->id, (it->ms + 500) / 1000, it->station[0] ? it->station : "-", it->kb, f,
+		 door_kind(it->station));
 }
 
 static void space_now(void)

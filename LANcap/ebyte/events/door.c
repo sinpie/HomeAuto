@@ -71,6 +71,28 @@ int door_idx(const char *station)
 	return -1;
 }
 
+/* What kind of caller a station is, for the pads' one list of visits (Android tab, 2026-12-11): 1f (RING 1, lobby on
+ * the ground floor), b1 (RING 2, the parking level), office (INTERCOM_OFFICE: stations of the management office or the
+ * guard room, comma-separated), other (another home, anything else). */
+const char *door_kind(const char *station)
+{
+	int i = door_idx(station);
+	if (i == 1)
+		return "1f";
+	if (i == 2)
+		return "b1";
+	const char *o = cfg("INTERCOM_OFFICE");
+	size_t n = strlen(station);
+	while (o && *o && n) {
+		const char *e = strchr(o, ',');
+		size_t k = e ? (size_t)(e - o) : strlen(o);
+		if (k == n && !memcmp(o, station, n))
+			return "office";
+		o = e ? e + 1 : NULL;
+	}
+	return "other";
+}
+
 static int by_station(const void *a, const void *b)
 {
 	return strcmp(*(const char *const *)a, *(const char *const *)b);

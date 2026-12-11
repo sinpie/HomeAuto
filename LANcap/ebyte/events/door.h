@@ -18,6 +18,7 @@ extern int DOOR_MAX;
 
 void door_init(void);
 int door_idx(const char *station);   /* RING index, -1 = none */
+const char *door_kind(const char *station);   /* 1f, b1, office, other */
 void door_idx_list(char *out, int n);
 void h323_seg(struct seg *t, int from_apt);
 void door_state(const char *ck, const char *state, const char *by, const struct conn *except);

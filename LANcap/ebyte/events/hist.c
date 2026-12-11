@@ -151,7 +151,11 @@ void hist_cmd(struct conn *c, const char *since_s)
 		if (e->epoch < since || (since > 0 && e->epoch == 0))
 			continue;
 		if (e->kind == 'V')
-			snprintf(l, sizeof l, "HIST|V|%lld|%s|%s|%s|%s", e->epoch, e->a, e->b, e->c, e->d);
+		{   /* the kind last (8 fields); the caller's address gives way when the line would pass 63 bytes */
+			int k = snprintf(l, sizeof l, "HIST|V|%lld|%s|%s|%s|%s|%s", e->epoch, e->a, e->b, e->c, e->d, door_kind(e->a));
+			if (k > 63)
+				snprintf(l, sizeof l, "HIST|V|%lld|%s|%s|%s|-|%s", e->epoch, e->a, e->b, e->c, door_kind(e->a));
+		}
 		else
 			snprintf(l, sizeof l, "HIST|C|%lld|%s|%s", e->epoch, e->a, e->b);
 		if (!queue_line(c, l))

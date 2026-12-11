@@ -465,11 +465,11 @@ def check(d):
     a.send("HIST|0")
     ok(a.wait(r"^HIST\|END\|", t0, 3) is not None, "HIST|END")
     h = [l for l in a.lines(t0) if l.startswith("HIST|")]
-    want = ["HIST|V|1765000000|9003|open|panel|%s" % CALLER_IP, "HIST|V|1765000000|8801|talk|panel|%s" % CALLER_IP,
-            "HIST|V|1765000000|9003|talk|panel|%s" % CALLER_IP, "HIST|V|1765000000|9003|talk|panel|%s" % CALLER_IP,
-            "HIST|V|1765000500|9003|miss|-|%s" % CALLER_IP, "HIST|C|1765000500|in|0100", "HIST|C|1765000500|in|0101",
+    want = ["HIST|V|1765000000|9003|open|panel|%s|1f" % CALLER_IP, "HIST|V|1765000000|8801|talk|panel|%s|office" % CALLER_IP,
+            "HIST|V|1765000000|9003|talk|panel|%s|1f" % CALLER_IP, "HIST|V|1765000000|9003|talk|panel|%s|1f" % CALLER_IP,
+            "HIST|V|1765000500|9003|miss|-|%s|1f" % CALLER_IP, "HIST|C|1765000500|in|0100", "HIST|C|1765000500|in|0101",
             "HIST|END|7"]
-    ok(h == want, "visits and cars, oldest first, 7 fields per visit:\n      %s" % "\n      ".join(h))
+    ok(h == want, "visits and cars, oldest first, 8 fields per visit (the kind last):\n      %s" % "\n      ".join(h))
     t0 = time.monotonic()
     a.send("HIST|1765000400")
     a.wait(r"^HIST\|END\|", t0, 3)
@@ -518,7 +518,7 @@ def check(d):
     a.send("HIST|0")
     a.wait(r"^HIST\|END\|", t0, 3)
     h = [l for l in a.lines(t0) if l.startswith("HIST|")]
-    ok(h[:7] == want[:7] and h[7:] == ["HIST|V|0|9003|miss|-|%s" % CALLER_IP, "HIST|END|8"],
+    ok(h[:7] == want[:7] and h[7:] == ["HIST|V|0|9003|miss|-|%s|1f" % CALLER_IP, "HIST|END|8"],
        "after restart: the 7 kept + the new one with epoch 0 (%s)" % h[5:])
     t0 = time.monotonic()
     a.send("HIST|1")
