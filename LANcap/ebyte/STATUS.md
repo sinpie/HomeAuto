@@ -274,6 +274,14 @@ CPU 배치: eth0 IRQ→CPU1, eth1 IRQ→CPU2, CPU0은 Wi-Fi·캡처·SSH. 검증
 - 회귀: 28묶음 × 일반·ASan 통과, 단위 178, 릴레이 단위 44. corner-calls의 "DOOR|end 뒤 OK 없음" 판정이 ASan에서 5번에 1번 틀리던 것은 시험 쪽 문제
   (한 번에 읽은 줄이 같은 시각이라 끝 앞의 OK를 뒤로 셈) → 줄 순서로 판정, 6/6 통과. 보드 배포됨(relay·events 재시작, 패드 2대 다시 붙음).
 
+### 통화 패킷 PC 저장·FACILITY (2026-12-11 밤, 사용자 요청)
+- `tools/callcap.py`: 보드의 tcpdump(듣기만, `-i any`, tcp 1720 + udp 1719)를 ssh로 받아 PC에 하루 한 파일
+  (`work/callcap/callcap-YYYYMMDD.pcap`, git 제외: 주소가 들어 있음). 보드에는 파일을 두지 않음(tcpdump 약 1 MB). 링크가 끊기면 15초마다 다시 붙고,
+  링크가 끝나면 보드의 tcpdump도 끝남. `--summary`로 파일별 패킷·SETUP 수. PC에서 숨은 창으로 실행 중(PC를 다시 켜면 다시 시작해야 함).
+  예전 보드 RAM 링 캡처(`/tmp/callcap`, pid 1059)는 12-11 재부팅으로 없어졌고 이것으로 대신함.
+- 실제 통화(12-11 19:47)에서 공동현관이 끝낼 때 보낸 Q.931 FACILITY(H.245, RELEASE COMPLETE 바로 앞)가 "not handled"로 기록되던 것:
+  알려진 메시지로 처리(답할 것 없음: 중개기가 끝점이면 스스로 답하고, 중계 통화는 뒤따르는 RELEASE COMPLETE로 끝남), 상태 줄에 `caller FACILITY` 횟수.
+
 ### 공통 정보 (2026-12-11, WALLPAD_PROXY.md §7.6)
 - 배포됨: `ELEVLAST|<epoch>|<층>|<방향>`(연결 때 + 바뀔 때 모든 패드), 공통 설정 `egoal`(에너지 월 목표 5칸).
 - 커밋만(0d91067, 패드가 8칸을 받게 된 뒤 배포): `HIST|V`·`REC|L/N` 끝의 분류 `1f|b1|office|other`, 설정 `INTERCOM_OFFICE`.

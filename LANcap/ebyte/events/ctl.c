@@ -345,8 +345,8 @@ void status_text(struct buf *o)
 	struct buf r = { 0 }, t = { 0 };
 	relay_status(&r);
 	tpl_status(&t);
-	buf_addf(o, "intercom relay: %s; %s; %ld answered, %ld OPEN sent, %ld frames sent, audio %ld in / %ld out; templates: %s\n",
-		 RELAY_ON ? "ON" : "off (INTERCOM_RELAY=0: nothing is sent)", buf_cstr(&r), ST.relay_answers, ST.relay_opens, ST.relay_frames,
+	buf_addf(o, "intercom relay: %s; %s; %ld answered, %ld OPEN sent, %ld frames sent, %ld caller FACILITY, audio %ld in / %ld out; templates: %s\n",
+		 RELAY_ON ? "ON" : "off (INTERCOM_RELAY=0: nothing is sent)", buf_cstr(&r), ST.relay_answers, ST.relay_opens, ST.relay_frames, ST.caller_facility,
 		 ST.rtp_in, ST.rtp_out, buf_cstr(&t));
 	buf_free(&r);
 	buf_free(&t);

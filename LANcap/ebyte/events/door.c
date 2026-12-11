@@ -365,6 +365,12 @@ static void q931(const unsigned char *m, int len, int to_wp, const char *ck, str
 			snprintf(why, sizeof why, "released by the %s", to_wp ? "caller" : "wallpad");
 			door_end(ck, why);
 		}
+	} else if (type == 0x62) {   /* FACILITY: H.245 tunnelled (1.2-1.7 s after CONNECT, and the station's end of session just
+		                      * before its RELEASE COMPLETE, INTERCOM_RELAY.md §5). Nothing to answer: the broker as the
+		                      * endpoint answers it itself, a relayed call ends on the RELEASE COMPLETE that follows (seen
+		                      * 2026-12-11 on a real call, logged as "not handled" before). */
+		if (ours && to_wp)
+			ST.caller_facility++;
 	} else if (ours && to_wp && type != 0x07) {   /* the caller says something the relay does not answer yet */
 		char hx[401];
 		hex_enc(m, (size_t)(len < 200 ? len : 200), hx);

@@ -31,7 +31,7 @@ uint32_t rnd32(void);
 struct stats {
 	long auth_ok, auth_fail, dropped, replaced, polls, poll_failed, calls_sent, calls_ok, calls_joined, calls_denied,
 		gets, subs, sets, set_bad, door_calls, cars, v_frames, v_bad, v_dropped, relay_frames, relay_answers,
-		relay_opens, rtp_out, rtp_in, wifi_ok, wifi_bad;
+		relay_opens, rtp_out, rtp_in, wifi_ok, wifi_bad, caller_facility;
 };
 extern struct stats ST;
 enum { T_ELEV, T_CALL, T_WALLPAD, T_LINK, T_WIFI, T_DOOR, T_CAR, NTOPIC };
