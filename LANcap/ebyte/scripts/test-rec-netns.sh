@@ -269,7 +269,7 @@ SI=$(grep -A1 " R $ID|$DUR|9003|$SEEK\$" "$T/vs.txt" | tail -1)
 [ -n "$SEEK" ] && [ "$SEEK" -le 3 ] && [ "$SEEK" -ge 0 ] && echo "$SI" | grep -q 'picture I ' && pass "P with a start: begins at the INTRA picture before it and says where (second $SEEK)" || fail "seek: R $SEEK, then $SI"
 grep -q ' Z busy$' "$T/vs.txt" && pass "T while it plays: Zbusy" || fail "no Zbusy"
 grep -q ' Z stop$' "$T/vs.txt" && pass "X: Zstop" || fail "no Zstop"
-grep -q ' R 1001|4|9002|0$' "$T/vs.txt" && pass "a recording without pictures plays its voice" || fail "voice-only: $(grep ' R 1001' "$T/vs.txt")"
+grep -q ' R 1001|4|9002|3$' "$T/vs.txt" && pass "a recording without pictures plays its voice from the asked second (3)" || fail "voice-only: $(grep ' R 1001' "$T/vs.txt")"
 
 echo "== a call while one plays"
 V 127.0.0.5 14 "0.3:P$ID|0,6:P$ID|0,5:P$ID|0" > "$T/vc.txt" 2>&1 & VC=$!

@@ -53,8 +53,8 @@ struct mrec {
 };
 static struct mrec *M;
 static int nm, capm;
-static struct { uint32_t day; long long v[5]; } pend[8];   /* days not written yet */
-static int npend;
+static struct pday { uint32_t day; long long v[5]; } *pend;   /* days not written yet (as many as come: 62 at a first start) */
+static int npend, cappend;
 static long ndays;
 static uint32_t last_day;
 static int dirty, loaded;
@@ -153,7 +153,7 @@ static unsigned char *file_read(const char *fp, size_t *len, uint32_t *months, u
 	if (f < 0)
 		return NULL;
 	unsigned char *b = NULL;
-	if (fstat(f, &st) == 0 && st.st_size >= HDR && st.st_size <= 64L * 1024 * 1024 && (b = malloc((size_t)st.st_size))) {
+	if (fstat(f, &st) == 0 && st.st_size >= HDR && st.st_size <= (reserve_bytes ? reserve_bytes : 32L * 1024 * 1024) && (b = malloc((size_t)st.st_size))) {
 		size_t got = 0;
 		while (got < (size_t)st.st_size) {
 			ssize_t k = read(f, b + got, (size_t)st.st_size - got);
@@ -312,8 +312,7 @@ int estore_check(void)
 		for (int i = 0; i < npend; i++)
 			if (pend[i].day > last_day)
 				last_day = pend[i].day;
-		if ((int)mb != nm)
-			dirty = 1;   /* RAM knows more months than the copy held */
+		dirty = 1;   /* the copy may be older than what RAM knows (its last write failed): written again from RAM */
 		snprintf(check_last, sizeof check_last, ok ? "file restored from the copy" : "file could not be restored");
 	} else if (had_a || had_b) {
 		logmsg("energy store: the file and its copy are both damaged: written again from memory (%d months; %ld days kept on flash are lost)", nm,
@@ -427,8 +426,16 @@ void estore_month_put(int ym, const struct energy *e, int today)
 
 void estore_day_put(int day, char v[5][16])
 {
-	if (!loaded || (uint32_t)day <= last_day || day < 19000101 || npend == (int)(sizeof pend / sizeof *pend))
+	if (!loaded || (uint32_t)day <= last_day || day < 19000101)
 		return;
+	if (npend == cappend) {
+		int c = cappend ? cappend * 2 : 8;
+		struct pday *n = realloc(pend, sizeof *pend * (size_t)c);
+		if (!n)
+			abort();
+		pend = n;
+		cappend = c;
+	}
 	pend[npend].day = (uint32_t)day;
 	for (int k = 0; k < 5; k++)
 		pend[npend].v[k] = estore_enc(v[k]);
@@ -490,6 +497,15 @@ void estore_flush(void)
 	es_put32(b + 12, (uint32_t)(keep + (size_t)npend));
 	es_put32(b + 16, crc32_of(b + HDR, total - HDR));
 	es_put32(b + 20, crc32_of(b, 20));
+	{   /* the reserve is for this write: what the file, its copy and the write's new file will take is given back first */
+		long want = reserve_bytes - 3 * (long)total;
+		struct stat rs;
+		if (want < 0)
+			want = 0;
+		want -= want % 65536;
+		if (reserve_bytes > 0 && stat(rpath, &rs) == 0 && (long)rs.st_size > want && truncate(rpath, want) != 0)
+			logmsg("energy store: %s not made smaller (%s)", rpath, strerror(errno));
+	}
 	save_file(path, (const char *)b, total, "energy store");
 	/* read back before anything is forgotten and before the copy is touched: the copy stays the last right state
 	 * until the file is known to be right */
@@ -522,7 +538,9 @@ void estore_close(void)   /* everything in RAM forgotten (the unit tests open se
 {
 	free(M);
 	M = NULL;
-	nm = capm = npend = dirty = loaded = 0;
+	free(pend);
+	pend = NULL;
+	nm = capm = npend = cappend = dirty = loaded = 0;
 	ndays = 0;
 	last_day = 0;
 	check_at = retry_at = n_checks = n_repairs = n_lost = 0;

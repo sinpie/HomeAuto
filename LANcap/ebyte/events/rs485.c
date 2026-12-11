@@ -208,6 +208,22 @@ static void pair_seen(const unsigned char *a, int an, const unsigned char *r, in
 	if (p && !changed && now - p->at < every)
 		return;
 	if (!p) {
+		/* every header/command pair once in the log, so a device or command the pads do not know shows (monitoring) */
+		static unsigned char kinds[256 * 256 / 8];
+		static double started;
+		unsigned k = (unsigned)a[0] << 8 | (an > 1 ? a[1] : 0);
+		if (!started)
+			started = now;
+		if (!(kinds[k >> 3] & (1u << (k & 7)))) {
+			char hq[2 * RS_PKT_MAX + 1], hr[2 * RS_PKT_MAX + 1];
+			kinds[k >> 3] |= (unsigned char)(1u << (k & 7));
+			hex_enc(a, (size_t)an, hq);
+			if (rn)
+				hex_enc(r, (size_t)rn, hr);
+			else
+				strcpy(hr, "-");
+			logmsg("rs485: %s packet kind %02x %02x: %s > %s", now - started > 600 ? "NEW" : "first", a[0], an > 1 ? a[1] : 0, hq, hr);
+		}
 		if (ncache == NCACHE) {   /* the one longest not seen goes */
 			int o = 0;
 			for (int i = 1; i < NCACHE; i++)
@@ -282,6 +298,19 @@ static void on_packet(void *ctx, const unsigned char *p, int n)
 {
 	(void)ctx;
 	last_pkt = mono_f();
+	/* Door bells as the P4 knows them (A1..A6 <31 home door | 32 common door | 3E over> ..), not yet seen in this home:
+	 * logged when they come so a real press can confirm them (receive only, user to be asked before they are used). */
+	if (n >= 3 && p[0] >= 0xa1 && p[0] <= 0xa6 && p[1] != 0x5a) {
+		static double at;
+		static unsigned char lastp[8];
+		if (memcmp(lastp, p, (size_t)(n < 8 ? n : 8)) || mono_f() - at > 15) {
+			char h[2 * RS_PKT_MAX + 1];
+			hex_enc(p, (size_t)n, h);
+			logmsg("rs485: intercom packet %s (bell candidate, unconfirmed)", h);
+			memcpy(lastp, p, (size_t)(n < 8 ? n : 8));
+			at = mono_f();
+		}
+	}
 	if (p[0] != 0xb0) {   /* the wallpad speaks */
 		just_sent = 0;   /* a later reply answers its query, not our packet */
 		q_close();

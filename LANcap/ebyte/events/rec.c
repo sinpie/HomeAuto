@@ -73,6 +73,8 @@ static uint32_t n_pic, n_a, n_b;
 static double t0, hdr_at, flush_at;
 static struct buf wb;
 static long n_made, n_pruned, n_played;
+static pid_t syncers[8];
+static int nsync;
 
 /* a playback: one viewer, one file */
 struct player {
@@ -147,6 +149,16 @@ static void space_now(void)
 	used_mb = total_mb - (long long)sv.f_bavail * (long long)sv.f_frsize / 1048576;
 }
 
+/* REC lines go to every pad, v1 and v2 (event() reaches only v1 pads; REC is not a broker topic) */
+static void to_all(const char *l)
+{
+	struct conn *list[CONN_SNAP];
+	int n = conns_snapshot(list);
+	for (int i = 0; i < n; i++)
+		send_to(list[i], l);
+	logmsg("event %s -> %d panel(s)", l, n);
+}
+
 static void status_line(char *l, size_t n)
 {
 	snprintf(l, n, "REC|S|%s|%d|%lld|%lld", state, nl, used_mb, total_mb);
@@ -157,7 +169,7 @@ static void status_push(void)
 	char l[64];
 	status_line(l, sizeof l);
 	snprintf(state_sent, sizeof state_sent, "%s", state);
-	event(l, NULL);
+	to_all(l);
 }
 
 void rec_hello(struct conn *c)
@@ -221,7 +233,7 @@ static int file_item(const char *p, struct item *it)
 		memcpy(it->station, h + 16, 15);
 		it->station[15] = 0;
 		for (char *c = it->station; *c; c++)
-			if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z')))
+			if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '?'))
 				*c = '_';
 		it->ms = rd32(h + 32);
 		it->flags = rd32(h + 36);
@@ -304,7 +316,7 @@ static void prune(void)
 		remove_id(id);
 		n_pruned++;
 		snprintf(l, sizeof l, "REC|D|%lld|ok", id);
-		event(l, NULL);
+		to_all(l);
 		space_now();
 	}
 }
@@ -415,12 +427,22 @@ static void header_write(int running)
 static void fail(const char *what)
 {
 	logmsg("rec: %lld: %s (%s): this call is not recorded further", cur.id, what, strerror(errno));
-	if (wfd >= 0)
+	if (wfd >= 0) {
+		header_write(0);   /* what got there is kept, and is no longer "running" */
 		close(wfd);
+	}
 	wfd = -1;
 	buf_free(&wb);
 	memset(&wb, 0, sizeof wb);
 	state = "err";
+	struct item *it = item_find(cur.id);
+	if (it) {
+		char l[64];
+		*it = cur;
+		it->flags &= ~F_RUN;
+		item_line(l, sizeof l, "N", it);
+		to_all(l);
+	}
 }
 
 static void flush_now(void)
@@ -545,11 +567,18 @@ void rec_stop(const char *by, int opened)
 	struct stat st;
 	cur.kb = fstat(wfd, &st) == 0 ? (uint32_t)((st.st_size + 1023) / 1024) : 0;
 	/* on the card for good in a child: fsync can take seconds there */
-	pid_t pid = fork();
+	pid_t pid = nsync < (int)(sizeof syncers / sizeof *syncers) ? fork() : -1;
 	if (pid == 0) {
+		for (int i = 0; i < 1024; i++)
+			if (i != wfd)
+				close(i);   /* sockets held here would keep a pad's link half open and its port taken */
 		fsync(wfd);
 		_exit(0);
 	}
+	if (pid > 0)
+		syncers[nsync++] = pid;
+	else
+		fsync(wfd);   /* no child (8 still at it, or fork failed): here, once */
 	close(wfd);
 	wfd = -1;
 	struct item *it = item_find(cur.id);
@@ -557,7 +586,7 @@ void rec_stop(const char *by, int opened)
 		*it = cur;
 	logmsg("rec: %lld finished: %u s, %u kB, %u pictures, %u + %u audio packets", cur.id, (cur.ms + 500) / 1000, cur.kb, n_pic, n_a, n_b);
 	item_line(l, sizeof l, "N", &cur);
-	event(l, NULL);
+	to_all(l);
 	space_now();
 	status_push();
 }
@@ -625,6 +654,10 @@ static int send_rec(struct vconn *v, int f, off_t pos, const unsigned char *head
 	if (!b)
 		abort();
 	int ok = pread(f, b + 1, ln, pos + 8) == (ssize_t)ln;
+	if (!ok) {
+		free(b);
+		return 1;   /* the file ends inside this record (a power cut): its end */
+	}
 	if (ok) {
 		b[0] = head[0];
 		if (head[0] == 'F' && ln > 5) {
@@ -685,8 +718,17 @@ static void play(struct vconn *v, long long id, long start_s, int thumb)
 		return;
 	}
 	if (!has) {   /* no picture: the voices from the asked second */
+		unsigned char h[8];
+		uint32_t want = start_s < 0 ? 0 : (uint32_t)start_s * 1000u;
 		at = HDR;
 		ms = 0;
+		while (want && pread(f, h, 8, at) == 8) {   /* the first record at or after it; R says its second */
+			uint32_t ln = h[1] | (uint32_t)h[2] << 8 | (uint32_t)h[3] << 16;
+			ms = rd32(h + 4);
+			if (ms >= want || ln > REC_MAX_PAYLOAD)
+				break;
+			at += 8 + (off_t)ln;
+		}
 	}
 	for (int i = 0; i < NPLAY && !p; i++)
 		if (!P[i].v)
@@ -758,8 +800,9 @@ static void players_tick(void)
 				break;   /* a slow link: the rest waits (the pictures are dropped by the link's own rule) */
 			struct vconn *v = p->v;
 			uint32_t ln = p->head[1] | (uint32_t)p->head[2] << 8 | (uint32_t)p->head[3] << 16;
-			if (send_rec(v, p->fd, p->pos, p->head) != 0) {
-				player_end(p, "err");
+			int sr = send_rec(v, p->fd, p->pos, p->head);
+			if (sr != 0) {
+				player_end(p, sr > 0 ? "end" : "err");
 				break;
 			}
 			if (p->v != v)
@@ -776,8 +819,11 @@ void rec_tick(void)
 	if (!on)
 		return;
 	now = mono_f();
-	while (waitpid(-1, NULL, WNOHANG) > 0)
-		;
+	for (int i = 0; i < nsync;)   /* only our own children: other helpers are waited for by whoever started them */
+		if (waitpid(syncers[i], NULL, WNOHANG) != 0)
+			syncers[i] = syncers[--nsync];
+		else
+			i++;
 	if (wfd >= 0) {
 		if (wb.len && now - flush_at >= 1)
 			flush_now();
@@ -803,7 +849,9 @@ int rec_wait_ms(void)
 		if (!P[i].v)
 			continue;
 		int t = 20;
-		if (P[i].have) {
+		if (video_queued(P[i].v) > 300000)
+			t = 1000;
+		else if (P[i].have) {
 			double d = rd32(P[i].head + 4) / 1000.0 - (now - P[i].t0);
 			t = d <= 0.002 ? 2 : d > 1 ? 1000 : (int)(d * 1000);
 		}
@@ -866,7 +914,7 @@ int rec_cmd(struct conn *c, const char *s0, size_t n)
 		remove_id(id);
 		logmsg("rec: %lld removed by a pad", id);
 		snprintf(l, sizeof l, "REC|D|%lld|ok", id);
-		event(l, NULL);
+		to_all(l);
 		space_now();
 		status_push();
 	}

@@ -800,6 +800,30 @@ static void es_open(const char *p, int *months, long *days)
 	*days = estore_days();
 }
 
+/* a first start hands over the 62 days the pages file holds: every one is kept (8 were, before) */
+static void es_many(void)
+{
+	char p[128], v[5][16];
+	int m;
+	long d;
+	snprintf(p, sizeof p, "/tmp/lancap-unit-esm-%d.bin", (int)getpid());
+	unlink(p);
+	es_open(p, &m, &d);
+	for (int k = 0; k < 5; k++)
+		snprintf(v[k], sizeof v[k], "%d.5", k);
+	for (int i = 0; i < 62; i++)
+		estore_day_put(20251001 + (i / 31) * 100 + i % 31, v);
+	CHECK(estore_days() == 62, "estore: 62 days waiting at once (%ld)", estore_days());
+	estore_flush();
+	es_open(p, &m, &d);
+	CHECK(d == 62, "estore: 62 days on flash after one write (%ld)", d);
+	estore_close();
+	unlink(p);
+	char b[150];
+	snprintf(b, sizeof b, "%s.bak", p);
+	unlink(b);
+}
+
 static void es_files(void)
 {
 	char p[128], bak[140], cmd[300];
@@ -910,6 +934,7 @@ static void t_estore(void)
 	}
 	CHECK(estore_enc("0") / 16 == 0 && estore_enc("0.00") / 16 == 0 && estore_enc("0.1") / 16 != 0, "estore: zero is told from a value");
 	es_files();
+	es_many();
 }
 
 static void t_rsbus(void)

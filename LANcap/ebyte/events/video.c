@@ -323,7 +323,8 @@ void video_wv_read(void)
 			tot = len - 14;
 		const unsigned char *h = fr + 14 + ihl + 8;
 		int rl = tot - ihl - 8, off = 12 + 4 * (h[0] & 15);
-		if (rl > off && (h[0] >> 6) == 2 && !(h[0] & 0x30) && (h[1] & 0x7f) == 4)
+		/* a pad has the call (relay): its voice is recorded where the relay sends it (iaudio), not twice */
+		if (rl > off && (h[0] >> 6) == 2 && !(h[0] & 0x30) && (h[1] & 0x7f) == 4 && !(RL && RL->state == RL_RELAY))
 			rec_audio(1, h + off, rl - off);
 	}
 }
@@ -371,8 +372,15 @@ void video_pkt(const unsigned char *fr, int len)
 				       (uint16_t)(fr[14 + ihl + 2] << 8 | fr[14 + ihl + 3]));
 		return;
 	}
-	if ((b1 & 0x7f) != 34)   /* RTP version 2, H.263 (RTCP is not used) */
+	if ((b1 & 0x7f) != 34) {   /* RTP version 2, H.263 (RTCP is not used) */
+		static unsigned char told[128 / 8];   /* another payload type (another codec?) once in the log: monitoring */
+		int pt = b1 & 0x7f;
+		if ((pt < 72 || pt > 76) && !(told[pt >> 3] & (1u << (pt & 7)))) {
+			told[pt >> 3] |= (unsigned char)(1u << (pt & 7));
+			logmsg("video: RTP payload type %d to the wallpad's side not used (first seen, %d bytes)", pt, rl);
+		}
 		return;
+	}
 	int off = 12 + 4 * (b0 & 15);
 	if (b0 & 0x10) {
 		if (rl < off + 4)

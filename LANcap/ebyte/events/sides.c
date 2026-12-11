@@ -7,6 +7,7 @@
 #include "sides.h"
 #include "hist.h"
 #include "pages.h"
+#include "rec.h"
 #include "elev.h"
 #include "ev.h"
 #include "irelay.h"
@@ -233,6 +234,7 @@ static void sides_swap(const char *how)
 	video_stop("");
 	hist_flush();   /* the visits kept so far (the new process reads them back) */
 	pages_flush();
+	rec_quit();   /* a call being recorded: what is buffered on the card, the head closed */
 	execv("/proc/self/exe", MAIN_ARGV);
 	die("lancap-events: could not start again: %s\n", strerror(errno));   /* systemd starts it again */
 }
