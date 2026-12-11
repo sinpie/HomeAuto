@@ -40,7 +40,7 @@ class LancapLink(private val net: NetworkInfo) {
         private val BEACON = Regex("""LANCAP\|1\|(\d{1,5})""")
 
         fun lancapEvent(s: String) = s == "PING" || s == "ELEVERR" || s == "OFFICEERR" ||
-            s.startsWith("ELEV|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") || s.startsWith("WIFI|") ||
+            s.startsWith("ELEV|") || s.startsWith("ELEVLAST|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") || s.startsWith("WIFI|") ||
             s.startsWith("DOOR|") || s.startsWith("CAR|") ||   // lobby door calls and car arrivals (receive only)
             s.startsWith("SET|") ||   // shared settings relayed by LANcap from another panel
             s.startsWith("RES|ANSWER|") || s.startsWith("RES|OPEN|") ||   // replies to this panel's intercom relay commands

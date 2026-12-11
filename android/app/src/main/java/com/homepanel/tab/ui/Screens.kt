@@ -53,15 +53,14 @@ class Screens(private val p: Painter, private val c: PanelController, private va
 
     private val pageIcons = mapOf(Page.HOME to IconId.HOME, Page.WEATHER to IconId.CLOUD_SUN, Page.BOILER to IconId.FLAME,
         Page.CONTROL to IconId.POWER, Page.ENERGY to IconId.WX_BOLT, Page.CALLS to IconId.BELL, Page.SETTINGS to IconId.GEAR)
-    private val doorIcons = listOf(IconId.DOOR, IconId.BUILDING, IconId.PARKING, IconId.BUILDING)
+    private val doorIcons = listOf(IconId.DOOR, IconId.BUILDING, IconId.PARKING, IconId.BUILDING, IconId.HEADSET, IconId.HEADSET)
     // calls page: which page of the history, and the photo shown large ("" = none)
     private var callsPage = 0
     private var photoOpen = ""
     var clipOpen = ""; private set   // the clip playing in the photo popup (PanelScreen puts a video view over clipBox)
     private val photos = LinkedHashMap<String, ImageBitmap>()
     private var frameSrc: Bitmap? = null; private var frameImg: ImageBitmap? = null
-    // recordings kept on LANcap: the grid's page, thumbnails (r<id>.jpg), the player's picture
-    private var recPage = 0
+    // recordings kept on LANcap: thumbnails (r<id>.jpg), the player's picture
     private val recThumbs = LinkedHashMap<Long, ImageBitmap>()
     private val recThumbMiss = HashMap<Long, Long>()
     private var recFrameSrc: Bitmap? = null; private var recFrameImg: ImageBitmap? = null
@@ -886,7 +885,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         return right - (104 + lw + 16)
     }
     private fun mmss(s: Int) = "${s / 60}:${two((s % 60).toLong())}"
-    private fun recPlace(r: RecItem) = c.recEntry(r)?.let { DOOR_NAMES[it.door] } ?: DOOR_NAMES[3]
+    private fun recPlace(r: RecItem) = c.recEntry(r)?.let { DOOR_NAMES[it.door] } ?: com.homepanel.tab.core.doorOfKind(r.kind)?.let { DOOR_NAMES[it] } ?: DOOR_NAMES[3]
     private fun recWhat(r: RecItem) = when {
         r.running -> "녹화 중"
         r.opened -> "문 열림"
@@ -901,21 +900,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         val x = contentX; val w = contentW
         p.glass(x, y0, w, h, 26)
         p.icon(IconId.BELL, S24, x + 32, y0 + 24, MUTED)
-        val tabs = c.recs.recording() || c.recs.items.isNotEmpty()
-        if (!tabs) c.recView = false
-        if (tabs) {   // two views: the history, and the recordings LANcap keeps
-            var tx = x + 66
-            for (sel in listOf(false, true)) {
-                val label = if (sel) "녹화 영상" else "방문 기록"
-                val on = sel == c.recView
-                val tw = p.textWidth(label)
-                p.text(tx, y0 + 22, label, if (on) TEXT else MUTED)
-                if (on) p.shape(tx, y0 + 54, tw, 3, 1.5f, ACCENT)
-                p.hit(tx - 12, y0 + 6, tw + 24, 56, flash = false) { _, _ -> c.recView = sel }
-                tx += tw + 34
-            }
-        } else p.text(x + 66, y0 + 22, "방문 호출 · 차량 입차", TEXT)
-        if (c.recView) { drawRecGrid(x, y0, w, h); return }
+        p.text(x + 66, y0 + 22, "방문 호출 · 차량 입차", TEXT)
         val list = c.callEntries()
         val max = if (portrait) 8 else 5
         val pages = maxOf(1, (list.size + max - 1) / max)
@@ -929,6 +914,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         }
         if (phase.isNotEmpty()) p.rightText(right, y0 + 24, phase, WARN, Font.CAPTION)
         if (list.isEmpty()) { p.centerText(x, y0 + h / 2 - 14, w, "호출 기록이 없습니다", FAINT); return }
+        // the recordings LANcap keeps are listed (and matched to these entries) as far back as this page goes
+        list.getOrNull(min(list.size, (callsPage + 1) * max) - 1)?.let { c.recNeedOlder(it.at) }
         for (i in 0 until min(list.size - callsPage * max, max)) {
             val e = list[callsPage * max + i]
             val y = y0 + 66 + i * 66
@@ -949,63 +936,20 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             if (img != null) p.image(img, tx, y + 6, 72, 54) else p.shape(tx, y + 6, 72, 54, 6, BLACK, 170)
             p.shape(tx, y + 6, 72, 54, 6, WHITE, 60, 1f)
             val name = e.photo; val clip = e.clip; val rid = rec?.id ?: 0L
-            if (rid != 0L || clip.isNotEmpty()) {   // a recording: marked on the picture, and the tap plays it at once
+            if (rec != null) {   // a recording (LANcap's): marked on the picture with its length, the tap plays it at once
+                p.circle(tx + 36, y + 27, 13, BLACK, 150)
+                playTriangle(tx + 37, y + 27, 11f, WHITE)
+                val d = if (rec.running) "녹화 중" else mmss(rec.sec)
+                val dw = p.textWidth(d, Font.SMALL) + 10
+                p.shape(tx + 72 - dw - 3, y + 6 + 54 - 21, dw, 18, 9, if (rec.running) DANGER else BLACK, 200)
+                p.centerText(tx + 72 - dw - 3, y + 6 + 54 - 21, dw, d, WHITE, Font.SMALL)
+            } else if (clip.isNotEmpty()) {   // this pad's own recording (when LANcap could not record)
                 p.circle(tx + 36, y + 33, 15, BLACK, 150)
                 playTriangle(tx + 37, y + 33, 13f, WHITE)
             }
-            if (rid != 0L) p.hit(x + 32, y + 1, w - 64, 64, flash = false) { _, _ -> c.openRec(rid) }
+            val running = rec?.running == true
+            if (rid != 0L) p.hit(x + 32, y + 1, w - 64, 64, flash = false) { _, _ -> if (running) c.notice("아직 녹화 중입니다") else c.openRec(rid) }
             else if (img != null && name.isNotEmpty()) p.hit(x + 32, y + 1, w - 64, 64, flash = false) { _, _ -> photoOpen = name; clipOpen = clip }
-        }
-    }
-
-    /** The recordings LANcap keeps: thumbnails in a grid, newest first, a page at a time (more asked for as needed). */
-    private fun drawRecGrid(x: Float, y0: Float, w: Float, h: Float) {
-        val r = c.recs
-        val cols = if (portrait) 3 else 4; val rows = if (portrait) 4 else 2
-        val per = cols * rows
-        val n = r.items.size
-        val pages = maxOf(1, (n + per - 1) / per + (if (r.more && n > 0 && n % per == 0) 1 else 0))
-        if (recPage >= pages) recPage = pages - 1
-        if ((recPage + 1) * per >= n) c.recMore()   // this page reaches the end of what is listed: the next ones
-        val right = pageButtons(x + w - 32, y0, recPage, pages) { recPage = it }
-        if (r.totalMb > 0) {
-            val gb = "${nf(r.usedMb / 1024.0, 1)} / ${nf(r.totalMb / 1024.0, 1)} GB"
-            p.rightText(right, y0 + 24, "${r.count}개 · $gb", MUTED, Font.CAPTION)
-        }
-        if (n == 0) {
-            val msg = when {
-                r.asking || (r.recording() && r.more) -> "녹화 목록을 받는 중입니다"
-                r.recording() -> "녹화된 영상이 없습니다"
-                else -> "LANcap이 지금 녹화하지 않습니다 · 이 패드가 30초씩 녹화합니다"
-            }
-            p.centerText(x, y0 + h / 2 - 14, w, msg, FAINT); return
-        }
-        val gap = 16f
-        val cw = (w - 64 - gap * (cols - 1)) / cols
-        val rowH = (h - 84 - 12 - gap * (rows - 1)) / rows
-        val th = rowH - 46
-        val iw = min(cw, th * 4 / 3)
-        for (i in 0 until min(per, n - recPage * per)) {
-            val it = r.items[recPage * per + i]
-            val cx = x + 32 + (i % cols) * (cw + gap); val cy = y0 + 72 + (i / cols) * (rowH + gap)
-            p.shape(cx, cy, cw, th, 12, BLACK, 190)
-            val img = if (it.video) recThumb(it.id) else null
-            if (img != null) p.image(img, cx + (cw - iw) / 2, cy, iw, th)
-            else p.centerText(cx, cy + th / 2 - 12, cw, if (!it.video) "음성만" else if (c.recNoPicture(it.id)) "그림 없음" else "", FAINT, Font.CAPTION)
-            if (it.running) {
-                p.shape(cx + 8, cy + 8, 74, 26, 13, DANGER, 230)
-                p.centerText(cx + 8, cy + 9, 74, "녹화 중", WHITE, Font.CAPTION)
-            } else {
-                val d = mmss(it.sec); val dw = p.textWidth(d, Font.CAPTION) + 16
-                p.shape(cx + cw - dw - 8, cy + th - 34, dw, 26, 13, BLACK, 190)
-                p.centerText(cx + cw - dw - 8, cy + th - 33, dw, d, WHITE, Font.CAPTION)
-                if (img != null) { p.circle(cx + cw / 2, cy + th / 2, 20, BLACK, 120); playTriangle(cx + cw / 2 + 1, cy + th / 2, 17f, WHITE) }
-            }
-            p.shape(cx, cy, cw, th, 12, WHITE, 40, 1f)
-            p.text(cx + 2, cy + th + 4, dayText(it.atMs), TEXT, Font.CAPTION)
-            p.text(cx + 2, cy + th + 27, "${recPlace(it)} · ${recWhat(it)}", MUTED, Font.SMALL)
-            val id = it.id; val running = it.running
-            p.hit(cx, cy, cw, rowH) { _, _ -> if (running) c.notice("아직 녹화 중입니다") else c.openRec(id) }
         }
     }
 
@@ -1522,7 +1466,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             for (k in 0..3) {
                 val g = cfg.energyGoal(k); val step = if (k == 0) 50 else 1
                 rowLabel(if (k == 0) IconId.WX_BOLT else if (k == 1) IconId.FLAME else IconId.DROP, EnergyItems.NAMES[k])
-                stepper(if (g <= 0) "없음" else "$g ${EnergyItems.UNITS[k]}", if (g <= 0) FAINT else TEXT, { cfg.setEnergyGoal(k, g - step) }, { cfg.setEnergyGoal(k, g + step) })
+                stepper(if (g <= 0) "없음" else "$g ${EnergyItems.UNITS[k]}", if (g <= 0) FAINT else TEXT, { c.setEnergyGoal(k, g - step) }, { c.setEnergyGoal(k, g + step) })
                 rowEnd()
             }
             // ---- place and links ----

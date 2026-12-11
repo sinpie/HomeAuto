@@ -224,6 +224,41 @@ class CallFlowTest {
         assertEquals(e.sortedByDescending { it.at }, e)
     }
 
+    // One history (user 2026-12-11): LANcap's recordings are visits like the others; the category names the door.
+    @Test fun recordingsAreVisitsWithTheirCategory() {
+        val now = System.currentTimeMillis() / 1000
+        fake.send("CAPS|1|relay,video,hist")
+        assertTrue(sent()!!.startsWith("HIST|"))
+        fake.send("HIST|V|${now - 7200}|8005|miss|-|10.0.0.7|office", "HIST|END|1")
+        until { c.histAdded == 1 }
+        assertEquals(4, c.callEntries()[0].door)
+        fake.send("REC|S|ok|2|1|100")
+        assertEquals("REC|LIST|0|10", sent())
+        fake.send("REC|L|${now - 600}|42|8003|300|vaow|1f", "REC|L|${now - 7195}|10|8005|80|va|office", "REC|LEND|2|0")
+        until { c.histAdded == 2 }
+        Thread.sleep(200); c.tick()
+        val e = c.callEntries()
+        assertEquals(2, e.size)   // the office call was in the history already: not twice
+        assertEquals(1, e[0].door); assertEquals("open", e[0].outcome); assertEquals("8003", e[0].station)
+        assertEquals(now - 600, c.recFor(e[0])?.id); assertEquals(now - 7195, c.recFor(e[1])?.id)
+        assertTrue(c.recs.recording())
+    }
+
+    // ELEVLAST (the last move LANcap saw) and the shared energy goals (SET|egoal), WALLPAD_PROXY.md 7.6
+    @Test fun lastElevatorMoveAndSharedGoals() {
+        val now = System.currentTimeMillis() / 1000
+        fake.send("ELEVLAST|${now - 300}|7|1", "SET|egoal|300|20|10|5|0", "SET|egoal|1|2")
+        until { c.elev.floor == 7 && config.energyGoal(0) == 300 }
+        assertEquals(1, c.elev.dir)
+        assertTrue(kotlin.math.abs(nowMs() - c.elev.changedAt - 300_000) < 5_000)
+        assertEquals(20, config.energyGoal(1)); assertEquals(5, config.energyGoal(3))   // the short line changed nothing
+        fake.send("ELEVLAST|0|0|0")
+        Thread.sleep(200); c.tick()
+        assertEquals(7, c.elev.floor)
+        c.setEnergyGoal(0, 250)
+        assertEquals("SET|egoal|250|20|10|5|0", sent())
+    }
+
     // The example lines LANcap sent (2026-12-10, test addresses); times moved to the past (the examples were ahead of the clock).
     @Test fun lancapExampleLines() {
         val b = System.currentTimeMillis() / 1000 - 4000

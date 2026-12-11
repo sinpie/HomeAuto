@@ -55,6 +55,13 @@ class RecListTest {
         assertEquals("", r.state); assertFalse(r.recording())
     }
 
+    @Test fun categoryField() {
+        assertEquals("office", RecList.item("REC|L|1765400000|10|8005|50|va|office".split('|'))?.kind)
+        assertEquals("", RecList.item("REC|L|1765400000|10|8005|50|va".split('|'))?.kind)
+        assertNull(RecList.item("REC|L|1765400000|10|8005|50|va|Of fice".split('|')))
+        assertEquals(4, doorOfKind("office")); assertEquals(1, doorOfKind("1f")); assertNull(doorOfKind("x"))
+    }
+
     @Test fun recordingOfACall() {
         val r = RecList()
         r.line("REC|S|ok|1|1|100"); r.nextPage(); r.line("REC|L|1765400000|10|8003|50|va"); r.line("REC|LEND|1|0")

@@ -102,6 +102,11 @@ class CallLog(private val dir: File?) {
         if (i < 0) return
         entries[i] = new; save()
     }
+    /** Removes an entry (debug CALLDROP: test entries); its photo and clip go with it. */
+    fun remove(e: CallEntry) {
+        if (!entries.remove(e)) return
+        save(listOf(e.photo, e.clip).filter { it.isNotEmpty() })
+    }
     /** Store the picture as the entry's photo (JPEG, written in the background); returns the updated entry. */
     fun attachPhoto(e: CallEntry, bmp: Bitmap): CallEntry {
         val name = "v${e.at}.jpg"
