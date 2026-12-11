@@ -97,7 +97,11 @@ class MainActivity : ComponentActivity(), PanelHost {
         // screen has no time for a permission dialog
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
-        controller = PanelController(WallpadLink(net), LancapLink(net), weather, SkyCache(), config, this, calls, video, java.io.File(filesDir, "energy_months.txt"))
+        // recordings kept on LANcap, played over a link of their own; a picture or a thumbnail redraws like a call's
+        val recPlayer = com.homepanel.tab.link.RecPlayer({ if (framePosted.compareAndSet(false, true)) loop.post { framePosted.set(false); controller.refresh() } }) { id, b, why ->
+            controller.recThumbArrived(id, b, why); loop.post { controller.refresh() }
+        }
+        controller = PanelController(WallpadLink(net), LancapLink(net), weather, SkyCache(), config, this, calls, video, java.io.File(filesDir, "energy_months.txt"), recPlayer)
         config.migrateChime(); chime.customFile = ringFile; chime.tune = config.chimeTune; chime.volume = config.chimeVolume; chime.warm()
         com.homepanel.tab.link.VideoLink.talkGain = (config.talkVolume / 100f).let { it * it }
         debug = DebugServer { line -> debugLine(line) }

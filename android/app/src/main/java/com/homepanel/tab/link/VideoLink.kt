@@ -55,6 +55,43 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
         /** Debug (VIDEOSOFT|1): use the app's H.263 decoder even where the tablet has one. */
         @Volatile var forceAppDecoder = false
 
+        /** A link refused at its start: why (hello, refused, not LANcap). */
+        class Refused(val why: String) : Exception(why)
+
+        internal fun readLine(input: InputStream, cap: Int): String? {
+            val sb = StringBuilder()
+            while (true) {
+                val ch = input.read()
+                if (ch < 0) return null
+                if (ch == '\r'.code) continue
+                if (ch == '\n'.code) return sb.toString()
+                if (sb.length >= cap) return null
+                sb.append(ch.toChar())
+            }
+        }
+
+        /** The start of a video link (calls and recordings alike): HELLO, AUTH, OK checked. Returns (kenc, kmac);
+         *  throws Refused. */
+        internal fun handshake(input: InputStream, out: java.io.OutputStream, key: ByteArray, random: SecureRandom): Pair<ByteArray, ByteArray> {
+            val hello = readLine(input, 64) ?: throw Refused("hello")
+            if (!hello.startsWith("HELLO|LANcap|") || hello.length != 13 + 16) throw Refused("hello")
+            val nl = fromHex(hello.substring(13)) ?: throw Refused("hello")
+            val np = ByteArray(8).also { random.nextBytes(it) }
+            out.write("AUTH|${toHex(np)}|${toHex(hmac(key, "VP|".toByteArray() + nl + np), 16)}\n".toByteArray()); out.flush()
+            val ok = readLine(input, 64) ?: throw Refused("refused")
+            if (!ok.startsWith("OK|") || ok.length != 3 + 32) throw Refused("refused")
+            val got = fromHex(ok.substring(3)) ?: throw Refused("refused")
+            if (!sameBytes(hmac(key, "VL|".toByteArray() + np + nl), got, 16)) throw Refused("not LANcap")
+            return hmac(key, "venc|".toByteArray() + nl + np) to hmac(key, "vmac|".toByteArray() + nl + np)
+        }
+
+        /** The platform's decoder unless avoided (VIDEOSOFT, or it gave no pictures); the app's where the platform has
+         *  none. Null: neither. */
+        internal fun newDecoder(size: Pair<Int, Int>, avoidPlatform: Boolean): PictureDecoder? {
+            if (!avoidPlatform) try { return PlatformDecoder(size) } catch (e: Exception) { Log.w(TAG, "video: $e, using the app's decoder") }
+            return if (NativeCodecs.loaded) AppDecoder(size) else null
+        }
+
         /** Panel -> LANcap record for plaintext pt (see RecordCipher.seal). */
         fun sealUp(pt: ByteArray, seq: Long, kenc: ByteArray, kmac: ByteArray) = RecordCipher(kenc, kmac).seal(pt, seq)
 
@@ -187,18 +224,6 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
     /** A clip of this call is still being recorded (the link should run on until it ends). */
     fun recording() = active() && recorder?.finished == false
 
-    private fun readLine(input: InputStream, cap: Int): String? {
-        val sb = StringBuilder()
-        while (true) {
-            val ch = input.read()
-            if (ch < 0) return null
-            if (ch == '\r'.code) continue
-            if (ch == '\n'.code) return sb.toString()
-            if (sb.length >= cap) return null
-            sb.append(ch.toChar())
-        }
-    }
-
     private fun run(g: Int, host: String, port: Int, key: ByteArray, rec: CallRecorder?) {
         val sock = Socket()
         var decoder: PictureDecoder? = null
@@ -214,16 +239,8 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
             sock.tcpNoDelay = true; sock.soTimeout = STEP_MS
             val input = DataInputStream(sock.getInputStream().buffered(65536))
             val out = sock.getOutputStream()
-            val hello = readLine(input, 64) ?: return end(State.FAILED, "hello")
-            if (!hello.startsWith("HELLO|LANcap|") || hello.length != 13 + 16) return end(State.FAILED, "hello")
-            val nl = fromHex(hello.substring(13)) ?: return end(State.FAILED, "hello")
-            val np = ByteArray(8).also { random.nextBytes(it) }
-            out.write("AUTH|${toHex(np)}|${toHex(hmac(key, "VP|".toByteArray() + nl + np), 16)}\n".toByteArray()); out.flush()
-            val ok = readLine(input, 64) ?: return end(State.FAILED, "refused")
-            if (!ok.startsWith("OK|") || ok.length != 3 + 32) return end(State.FAILED, "refused")
-            val got = fromHex(ok.substring(3)) ?: return end(State.FAILED, "refused")
-            if (!sameBytes(hmac(key, "VL|".toByteArray() + np + nl), got, 16)) return end(State.FAILED, "not LANcap")
-            kenc = hmac(key, "venc|".toByteArray() + nl + np); kmac = hmac(key, "vmac|".toByteArray() + nl + np)
+            val keys = try { handshake(input, out, key, random) } catch (e: Refused) { return end(State.FAILED, e.why) }
+            kenc = keys.first; kmac = keys.second
             if (g != gen) return
             state = State.LIVE
             sock.soTimeout = SILENT_MS
@@ -304,13 +321,6 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
         }
     }
 
-    /** The platform's decoder unless avoided (VIDEOSOFT, or it gave no pictures); the app's where the platform has
-     *  none. Null: neither. */
-    private fun newDecoder(size: Pair<Int, Int>, avoidPlatform: Boolean): PictureDecoder? {
-        if (!avoidPlatform) try { return PlatformDecoder(size) } catch (e: Exception) { Log.w(TAG, "video: $e, using the app's decoder") }
-        return if (NativeCodecs.loaded) AppDecoder(size) else null
-    }
-
     /** Microphone -> G.723.1 -> panel -> LANcap records, while linkUp (this link's receive thread runs). Runs on its own
      *  thread with copies of the keys; writes only whole records (the receive thread never writes after AUTH). */
     private fun talk(g: Int, linkUp: AtomicBoolean, out: java.io.OutputStream, kenc: ByteArray, kmac: ByteArray, clipRec: CallRecorder?) {
@@ -369,8 +379,8 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
     }
 
     /** The caller's voice: G.723.1 frames -> 8 kHz speaker output. Writes never block the receive thread: a full buffer
-     *  (over 0.3 s behind) drops the frame. */
-    private class VoicePlayer {
+     *  (over 0.3 s behind) drops the frame. media: a recording played back (media volume, not the call's). */
+    internal class VoicePlayer(media: Boolean = false) {
         private var shown = -1f
         private val dec = G723Decoder()
         private val track: AudioTrack
@@ -378,7 +388,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
             val min = AudioTrack.getMinBufferSize(VOICE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
             track = try {
                 AudioTrack.Builder()
-                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setAudioAttributes(AudioAttributes.Builder().setUsage(if (media) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_VOICE_COMMUNICATION)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                     .setAudioFormat(AudioFormat.Builder().setSampleRate(VOICE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
@@ -407,7 +417,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
 
     /** One picture in, a bitmap out. The bitmaps are reused: three in turn, so the one being filled is never the one on
      *  screen nor the one before it. */
-    private abstract class PictureDecoder(val size: Pair<Int, Int>) {
+    internal abstract class PictureDecoder(val size: Pair<Int, Int>) {
         abstract val kind: String
         abstract fun decode(pic: ByteArray): Bitmap?
         abstract fun release()
@@ -424,7 +434,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
     }
 
     /** The app's own H.263 decoder (NativeCodecs): YUV -> ARGB in C. */
-    private class AppDecoder(size: Pair<Int, Int>) : PictureDecoder(size) {
+    internal class AppDecoder(size: Pair<Int, Int>) : PictureDecoder(size) {
         private val dec = AppH263()
         override val kind = "app"
         override fun decode(pic: ByteArray): Bitmap? {
@@ -438,7 +448,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
     }
 
     /** The platform's H.263 decoder, fed one picture at a time, output copied to a bitmap (byte buffers reused). */
-    private class PlatformDecoder(size: Pair<Int, Int>) : PictureDecoder(size) {
+    internal class PlatformDecoder(size: Pair<Int, Int>) : PictureDecoder(size) {
         private val codec: MediaCodec
         private val info = MediaCodec.BufferInfo()
         private var pts = 0L

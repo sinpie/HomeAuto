@@ -89,7 +89,8 @@ interface PanelHost {
 
 class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val weatherSvc: Weather, val sky: SkyCache,
                       val config: Config, private val host: PanelHost, val calls: CallLog, val video: VideoLink,
-                      private val energyFile: java.io.File? = null) {
+                      private val energyFile: java.io.File? = null,
+                      val recPlayer: com.homepanel.tab.link.RecPlayer = com.homepanel.tab.link.RecPlayer({}, { _, _, _ -> })) {
     companion object {
         const val NOTICE_RAW_MAX = 80
         const val ENERGY_REFRESH_MS = 30 * 60_000L
@@ -110,6 +111,9 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         const val ANSWER_VIDEO_MS = 3000L        // ANSWER waits for the video link (it carries the voice) this long
         const val HIST_SAME_MS = 90_000L         // a HIST visit this close to one seen here (same station) is that call
         private val CALLER_ADDR = Regex("""[0-9A-Fa-f.:]{2,39}""")
+        const val REC_KEEP_MS = 60_000L         // the recordings link stays this long after the last look at them
+        const val REC_RETRY_MS = 10_000L
+        const val REC_SKIP_S = 10
         const val CAPTURE_WAIT_MS = 20000L       // after the popup is closed the video runs on only for the photo
         const val DEMO_HOME_FLOOR = 12
         const val SNAPSHOT_FRESH_MS = 30000L
@@ -303,7 +307,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val port = if (videoHost.isNotEmpty()) override.getOrNull(1)?.toIntOrNull() ?: VideoLink.PORT else VideoLink.PORT
         if (host.isEmpty() || config.lancapKey.length != 64) return
         // the call's first 30 s as a clip, once per call (a link made again during the call does not record again)
-        val clipTo = if (!demo && config.recordOn && clipFor != e.at && e.clip.isEmpty()) calls.clipTarget(e.at)?.also { clipFor = e.at } else null
+        val clipTo = if (!demo && config.recordOn && !recs.recording() && clipFor != e.at && e.clip.isEmpty()) calls.clipTarget(e.at)?.also { clipFor = e.at } else null
         video.start(host, port, config.lancapKey, clipTo)
         videoEntry = e; videoStartedAt = nowMs(); seenCapture = video.captureSerial; ringVideo = true; dirty = true
     }
@@ -755,9 +759,125 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         if (videoEntry != null && activeRing < 0 && !video.recording() && (video.capture != null || !video.active() || nowMs() - videoStartedAt > CAPTURE_WAIT_MS)) stopCallVideo()
     }
 
+    // ---------- call recordings kept on LANcap (WALLPAD_PROXY.md 7.5) ----------
+    val recs = RecList()
+    var recView = false                        // calls page: the recordings grid instead of the history list
+    var recOpen = 0L; private set              // the recording in the player popup, 0 = none
+    private var recPlayAt = -1                 // play it from this second once the link is up, -1 = nothing waiting
+    private var recPausedS = 0                 // where it was paused (stopped by the user)
+    var recConfirmDelete = false
+    private var recLookAt = 0L                 // the last time the recordings were looked at (the link stays a while)
+    private var recOpenTry = 0L
+    private val recTried = HashSet<Long>()     // thumbnails asked for (once each, again only after busy/call)
+    private val recNoThumb = HashSet<Long>()
+    private val recThumbsIn = java.util.concurrent.ConcurrentLinkedQueue<Triple<Long, android.graphics.Bitmap?, String>>()
+    private var recSeen = 0
+    private var recPlaySeen = -1L
+    /** From the playback link's thread. */
+    fun recThumbArrived(id: Long, b: android.graphics.Bitmap?, why: String) { recThumbsIn.add(Triple(id, b, why)) }
+    /** The recording of a call in the history, null: none (or LANcap does not record). */
+    fun recFor(e: CallEntry): RecItem? = if (e.car) null else recs.forCall(e.at, e.station, HIST_SAME_MS)
+    /** The history entry of a recording (its door name, caller), null: none. */
+    fun recEntry(r: RecItem): CallEntry? = callEntries().firstOrNull { !it.car && (r.station.isEmpty() || it.station.isEmpty() || it.station == r.station) && kotlin.math.abs(it.at - r.atMs) < HIST_SAME_MS }
+    fun recNoPicture(id: Long) = id in recNoThumb
+    private fun recLine(l: String) {
+        val before = recs.deleted; val failed = recs.deleteFailed
+        recs.line(l)
+        if (recs.deleted != before) {
+            calls.dropRecThumb(recs.deleted)
+            if (recOpen == recs.deleted) { closeRec(); notice("녹화를 지웠습니다") }
+        }
+        if (recs.deleteFailed != failed && recs.deleteFailed == recOpen) notice("녹화를 지우지 못했습니다")
+        dirty = true
+    }
+    private fun recHost(): String? = if (lancapStatus.connected) lancapStatus.peer else null
+    /** Opens the player on recording id and plays it from the start. */
+    fun openRec(id: Long) {
+        if (activeRing >= 0) return
+        recOpen = id; recConfirmDelete = false; recPausedS = 0; recLookAt = nowMs()
+        if (recPlayer.ready()) { recPlayer.play(id, 0); recPlayAt = -1 } else recPlayAt = 0
+        dirty = true
+    }
+    fun closeRec() { if (recOpen != 0L) { recPlayer.stop(); recOpen = 0L; recPlayAt = -1; recConfirmDelete = false; dirty = true } }
+    fun recPlaying() = recOpen != 0L && (recPlayer.playing == recOpen || recPlayer.asked == recOpen || recPlayAt >= 0)
+    /** Where the open recording is, seconds. */
+    fun recPosition(): Float = if (recPlayer.playing == recOpen || (recPlayer.endedId == recOpen && recPlayer.ended != "end")) recPlayer.positionMs() / 1000f
+        else if (recPlayer.endedId == recOpen && recPlayer.ended == "end") (recs.items.firstOrNull { it.id == recOpen }?.sec ?: 0).toFloat() else recPausedS.toFloat()
+    fun recToggle() {
+        if (recOpen == 0L) return
+        recLookAt = nowMs()
+        if (recPlaying()) { recPausedS = recPosition().toInt(); recPlayer.stop(); recPlayAt = -1 }
+        else {
+            val len = recs.items.firstOrNull { it.id == recOpen }?.sec ?: 0
+            val from = if (recPlayer.endedId == recOpen && recPlayer.ended == "end") 0 else recPosition().toInt()
+            recSeek(if (len > 0 && from >= len - 1) 0 else from)
+        }
+        dirty = true
+    }
+    fun recSeek(sec: Int) {
+        if (recOpen == 0L) return
+        val len = recs.items.firstOrNull { it.id == recOpen }?.sec ?: 0
+        val s = sec.coerceIn(0, maxOf(0, len - 1))
+        recPausedS = s; recLookAt = nowMs()
+        if (recPlayer.ready()) { recPlayer.play(recOpen, s); recPlayAt = -1 } else recPlayAt = s
+        dirty = true
+    }
+    fun recSkip(d: Int) = recSeek(recPosition().toInt() + d)
+    /** The recording before (-1, newer) or after (+1, older) the open one in the list. */
+    fun recNeighbor(d: Int): RecItem? {
+        val i = recs.items.indexOfFirst { it.id == recOpen }
+        return if (i < 0) null else recs.items.getOrNull(i + d)
+    }
+    fun deleteRec() {
+        val id = recOpen
+        if (id == 0L) return
+        recConfirmDelete = false
+        if (!lancap.send(RecList.deleteCommand(id))) notice("LANcap에 연결되지 않았습니다")
+        dirty = true
+    }
+    /** The grid wants the next page (it showed the last listed ones). */
+    fun recMore() { if (!demo) recs.nextPage()?.let { if (!lancap.send(it)) recs.notSent() } }
+    private fun checkRecs() {
+        val now = nowMs()
+        if (demo) return
+        if (recs.needFirst() && lancapStatus.connected) recMore()
+        while (true) {   // thumbnails from the playback link
+            val (id, b, why) = recThumbsIn.poll() ?: break
+            if (b != null) calls.saveRecThumb(id, b)
+            else if (why == "busy" || why == "call" || why == "") recTried.remove(id)
+            else recNoThumb += id
+            dirty = true
+        }
+        val looking = page == Page.CALLS && (recView || recOpen != 0L)
+        if (looking) recLookAt = now
+        val want = recs.recording() && activeRing < 0 && talk == Talk.NONE && (looking || now - recLookAt < REC_KEEP_MS) && recLookAt != 0L
+        if (activeRing >= 0 && recOpen != 0L) closeRec()   // a call first: LANcap cuts the playback anyway
+        if (dimmed && recOpen != 0L) closeRec()   // the screen went dark: nobody is watching
+        if (!want) { if (recPlayer.isOpen()) recPlayer.close() }
+        else if (!recPlayer.isOpen() && now - recOpenTry > REC_RETRY_MS) {
+            val h = recHost()
+            if (h != null && config.lancapKey.length == 64) { recOpenTry = now; recPlayer.open(h, VideoLink.PORT, config.lancapKey) }
+        }
+        if (recPlayer.ready()) {
+            if (recOpen != 0L && recPlayAt >= 0) { recPlayer.play(recOpen, recPlayAt); recPlayAt = -1 }
+            if (!recPlayer.busy() && recOpen == 0L) {   // thumbnails of the listed ones (T is refused while playing)
+                for (it in recs.items) {
+                    if (!it.video || it.running || it.id in recTried || it.id in recNoThumb || calls.hasRecThumb(it.id)) continue
+                    recTried += it.id; recPlayer.thumb(it.id)
+                }
+            }
+        }
+        val sig = recPlayer.frames.toInt() * 31 + recPlayer.playing.hashCode() + recPlayer.ended.hashCode() + recPlayer.state.ordinal
+        if (sig != recSeen || recs.changes.toLong() != recPlaySeen) { recSeen = sig; recPlaySeen = recs.changes.toLong(); dirty = true }
+        if (recOpen != 0L && recPlayer.playing == recOpen && page == Page.CALLS) dirty = true   // the time moves
+    }
+
     // ---------- navigation ----------
     fun navPages(): List<Page> = Page.entries.filter { it != Page.CONTROL || controlVisible() }
-    fun go(p: Page) { if (p != page) { page = p; dirty = true }; if (p == Page.CALLS) seeCalls() }
+    fun go(p: Page) {
+        if (p == Page.ENERGY) { energyView = 2; dirty = true }   // the energy menu always opens on the monthly view (user request 2026-12-11)
+        if (p != page) { page = p; dirty = true }; if (p == Page.CALLS) seeCalls()
+    }
     fun seeCalls() { if (seenRings != totalRings) { seenRings = totalRings; dirty = true } }
 
     // ---------- elevator / office ----------
@@ -1221,11 +1341,13 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             }
             fromLancap && l.startsWith("ENERGY|") -> { energyLine(l); return }
             fromLancap && l.startsWith("HIST|") -> { histLine(l); return }
+            fromLancap && l.startsWith("REC|") -> { recLine(l); return }
             fromLancap && l.startsWith("NOTICE|") -> { noticeRaw.addLast(l); while (noticeRaw.size > NOTICE_RAW_MAX) noticeRaw.removeFirst(); return }
             fromLancap && l.startsWith("CAPS|") -> {   // CAPS|<version>|<feature>,<feature>..
                 // a second CAPS line in the same session adds to the first (the list may outgrow one 63-byte line)
                 val got = l.split('|').getOrNull(2)?.split(',')?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
                 val before = lancapCaps
+                if (capsSession != lancap.sessions) recs.reset()   // a new link: REC|S follows when LANcap records
                 if (before != null && capsSession == lancap.sessions) { if (!before.containsAll(got)) { elogAsked = -1L; histAsked = -1L; energyRefreshAt = 0L }; lancapCaps = before + got }
                 else lancapCaps = got
                 capsSession = lancap.sessions; dirty = true
@@ -1274,6 +1396,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         if (elevStale() != staleShown || ageMin != ageShown) { staleShown = elevStale(); ageShown = ageMin; dirty = true }
         if (activeRing >= 0 && nowMs() - activeRingAt > (if (ringStation.isNotEmpty()) VIDEO_RING_SHOW_MS else RING_SHOW_MS)) hangUp()
         checkCallVideo()
+        checkRecs()
         checkTalk()
         ringing = activeRing >= 0 && !ringSilenced   // rings until answer / open pressed, closed or ended
         host.ringtone(ringing && config.chimeOn)
@@ -1440,6 +1563,13 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 for (ym in elog.monthRead.keys.sortedDescending()) out += "EMONTHS|$ym|" + (0 until EnergyItems.COUNT).joinToString("|") { k -> elog.monthUse[ym]?.get(k)?.takeIf { !it.isNaN() }?.toString() ?: "-" }
                 out += "EMONTHS|held|${energyHistory().first}|asking|${energyAsk.size}|waiting|${energyWaiting.ifEmpty { "-" }}"
             }
+            line == "REC" -> {   // recordings on LANcap: state, listed, the player
+                out += "REC|state|${recs.state.ifEmpty { "-" }}|count|${recs.count}|used_mb|${recs.usedMb}|total_mb|${recs.totalMb}|listed|${recs.items.size}|more|${recs.more}|asking|${recs.asking}|self_record|${config.recordOn && !recs.recording()}"
+                out += "REC|player|${recPlayer.state}|why|${recPlayer.why.ifEmpty { "-" }}|open|$recOpen|playing|${recPlayer.playing}|pos_ms|${recPlayer.positionMs()}|len_s|${recPlayer.lengthS}|frames|${recPlayer.frames}|voice|${recPlayer.voiceFrames}|ended|${recPlayer.ended.ifEmpty { "-" }}|records|${recPlayer.records}|thumbs_tried|${recTried.size}|none|${recNoThumb.size}"
+                for (it in recs.items.take(10)) out += "REC|item|${it.id}|${it.sec}|${it.station.ifEmpty { "-" }}|${it.kb}|${it.flags.ifEmpty { "-" }}|thumb|${calls.hasRecThumb(it.id)}"
+            }
+            line.startsWith("RECLINE|") -> { recLine(line.substring(8)); out += "OK" }   // test: as if LANcap sent it
+            line.startsWith("RECOPEN|") -> { line.substring(8).toLongOrNull()?.let { go(Page.CALLS); openRec(it) }; out += "OK" }
             line == "ELOG" -> out += "ELOG|state|${elogState.ifEmpty { "-" }}|samples|${elog.samples.size}|newest|${elog.newest()}|days|${elog.days.size}|supported|${elogSupported()}"
             line == "STATE" -> out += "STATE|page|$page|demo|$demo|elev|${elev.floor}|dir|${elev.dir}|calling|${elev.calling}|pending|${elev.pending}|ring|$activeRing|weather|${weatherSvc.state}|place|$skyPlace|wallpad_addr|$wallpadAddr|lancap_rssi|$lancapRssi|bridge|${usbBridge()}|lancap|$lancapLive|dimmed|$dimmed|wakes|$wakeTouches|ghosts|$ghostTouches|ring_station|${ringStation.ifEmpty { "-" }}|video|${video.state}|frames|${video.frames}|photo|$ringPhoto|calls|${callEntries().size}|ringtone|$ringing|talk|$talk|hangup_s|${hangupSecondsLeft()}|talk_error|${talkError.ifEmpty { "-" }}|wifi_lock|$wifiAwake"
             line.startsWith("LANCAPHOST|") -> {   // test only: LANcap at host:port (a fake one over adb reverse), empty = beacons

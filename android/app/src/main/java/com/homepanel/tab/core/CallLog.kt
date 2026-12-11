@@ -45,6 +45,7 @@ object CallFormat {
 class CallLog(private val dir: File?) {
     companion object {
         const val MAX = 2000   // about 22 MB of photos; 1200 clips of 30 s fill CLIPS_MAX first, so that rule applies
+        const val RECTHUMB_MAX = 600
         const val CLIPS_MAX = 1L shl 30   // 1 GB of clips: the oldest go first (their photo stays)
         /** The clips to remove (oldest first, by the time in their name) so that the rest fit in max bytes. */
         fun clipsOver(sizes: Map<String, Long>, max: Long): List<String> {
@@ -131,6 +132,20 @@ class CallLog(private val dir: File?) {
         }
     }
     fun photoFile(name: String): File? = if (name.isEmpty() || dir == null) null else File(dir, name)
+    // The first picture of a recording kept on LANcap (RecPlayer thumb), r<id>.jpg: the newest RECTHUMB_MAX are kept.
+    fun recThumbName(id: Long) = "r$id.jpg"
+    fun saveRecThumb(id: Long, bmp: Bitmap) {
+        val name = recThumbName(id); val d = dir ?: return
+        fresh[name] = bmp
+        while (fresh.size > 8) fresh.remove(fresh.keys.first())
+        disk.execute {
+            try { File(d, name).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) } } catch (x: Exception) { Log.w("HomePanel", "thumb: $x") }
+            val all = d.listFiles { x -> x.name.startsWith("r") && x.name.endsWith(".jpg") }?.sortedBy { it.name.drop(1).dropLast(4).toLongOrNull() ?: 0L } ?: return@execute
+            all.take(maxOf(0, all.size - RECTHUMB_MAX)).forEach { it.delete() }
+        }
+    }
+    fun hasRecThumb(id: Long) = fresh.containsKey(recThumbName(id)) || (dir != null && File(dir, recThumbName(id)).exists())
+    fun dropRecThumb(id: Long) { val name = recThumbName(id); fresh.remove(name); val d = dir ?: return; disk.execute { File(d, name).delete() } }
     fun loadPhoto(name: String): Bitmap? = fresh[name] ?: photoFile(name)?.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
     private val toSave = java.util.concurrent.atomic.AtomicReference<List<CallEntry>?>(null)
     private fun save(dropped: List<String> = emptyList()) {

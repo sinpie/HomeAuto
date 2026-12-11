@@ -170,6 +170,12 @@ class Painter(res: Resources, val measurer: TextMeasurer, val moon: MoonRender) 
             cap = androidx.compose.ui.graphics.StrokeCap.Round)
     }
 
+    /** A filled shape through n design points (x, y pairs). */
+    fun fill(xy: FloatArray, n: Int, c: Int, alpha: Int = 256) {
+        if (n < 3) return
+        val path = Path().apply { moveTo(px(xy[0]), py(xy[1])); for (i in 1 until n) lineTo(px(xy[2 * i]), py(xy[2 * i + 1])); close() }
+        d.drawPath(path, color(c, alpha))
+    }
     /** A line through n design points (x, y pairs), optionally dashed (dash design px). */
     fun polyline(xy: FloatArray, n: Int, c: Int, alpha: Int = 256, width: Float = 2.5f, dash: Float = 0f) {
         if (n < 2) return
