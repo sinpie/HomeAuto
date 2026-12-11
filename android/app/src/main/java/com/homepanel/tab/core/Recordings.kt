@@ -16,7 +16,7 @@ class RecList {
     companion object {
         const val PAGE = 10   // REC|LIST asks at most 10
         private val NUM = Regex("""\d{1,12}""")
-        private val STATION = Regex("""[A-Za-z0-9?-]{1,12}""")
+        private val STATION = Regex("""[A-Za-z0-9?-]{1,15}""")   // LANcap allows 15
         private val FLAGS = Regex("""[a-z-]{1,9}""")
         fun listCommand(before: Long, n: Int) = "REC|LIST|${maxOf(0L, before)}|${n.coerceIn(1, PAGE)}"
         fun deleteCommand(id: Long) = "REC|DEL|$id"
@@ -100,5 +100,6 @@ class RecList {
 
     /** The recording of the call that rang at atMs from station (HIST_SAME_MS apart at most), null: none. */
     fun forCall(atMs: Long, station: String, within: Long): RecItem? =
-        items.firstOrNull { (station.isEmpty() || it.station.isEmpty() || it.station == station) && kotlin.math.abs(it.atMs - atMs) < within }
+        items.filter { (station.isEmpty() || it.station.isEmpty() || it.station == station) && kotlin.math.abs(it.atMs - atMs) < within }
+            .minByOrNull { kotlin.math.abs(it.atMs - atMs) }   // the nearest: a second ring a minute later has its own
 }

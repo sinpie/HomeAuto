@@ -40,15 +40,16 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
     @Volatile private var posAt = 0L
     @Volatile private var gen = 0
     @Volatile private var socket: Socket? = null
-    private val queue = LinkedBlockingQueue<String>()
+    @Volatile private var queue = LinkedBlockingQueue<String>()   // each run its own: a dead run's writer takes nothing of the next
     private val random = SecureRandom()
 
     fun open(host: String, port: Int, keyHex: String) {
         close()
         val key = keyHex.trim().let { if (it.length == 64) LancapLink.fromHex(it) else null } ?: run { state = State.FAILED; why = "key"; return }
         val g = ++gen
+        val q = LinkedBlockingQueue<String>(); queue = q
         state = State.CONNECTING; why = ""; playing = 0L; asked = 0L
-        Thread({ run(g, host, port, key) }, "recplay").apply { isDaemon = true; start() }
+        Thread({ run(g, host, port, key, q) }, "recplay").apply { isDaemon = true; start() }
     }
     fun close() {
         gen++
@@ -74,13 +75,13 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
         return p.coerceIn(0L, lengthS * 1000L)
     }
 
-    private fun run(g: Int, host: String, port: Int, key: ByteArray) {
+    private fun run(g: Int, host: String, port: Int, key: ByteArray, q: LinkedBlockingQueue<String>) {
         val sock = Socket()
         val sent = ConcurrentLinkedQueue<Req>()            // requests out, in order (the writer adds before writing)
         var decoder: VideoLink.PictureDecoder? = null
         var voiceA: VideoLink.VoicePlayer? = null
         var voiceB: VideoLink.VoicePlayer? = null
-        var thumbFor = 0L; var thumbGot = false
+        var thumbFor = 0L; var thumbGot = false; var thumbBad = false
         var wantIntra = true
         fun fail(st: State, w: String) { if (g == gen) { why = w; state = st; playing = 0L; asked = 0L; onChange() } }
         fun stopVoices() { voiceA?.release(); voiceA = null; voiceB?.release(); voiceB = null }
@@ -100,7 +101,7 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
                 var seq = 1L
                 try {
                     while (g == gen) {
-                        val cmd = queue.poll(1, TimeUnit.SECONDS) ?: continue
+                        val cmd = q.poll(1, TimeUnit.SECONDS) ?: continue
                         if (cmd[0] == 'P' || cmd[0] == 'T') sent.add(Req(cmd[0] == 'T', cmd.substring(1).substringBefore('|').toLongOrNull() ?: 0L))
                         out.write(cipher.seal(cmd.toByteArray(Charsets.US_ASCII), seq++)); out.flush()
                     }
@@ -121,7 +122,8 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
                         val f = String(pt, 1, pt.size - 1, Charsets.US_ASCII).split('|')
                         val id = f.getOrNull(0)?.toLongOrNull() ?: 0L
                         val req = sent.poll()
-                        if (req?.thumb == true) { thumbFor = id; thumbGot = false; continue }
+                        if (req?.thumb == true) { thumbFor = id; thumbGot = false; thumbBad = false; continue }
+                        if (g != gen) return
                         stopVoices()
                         lengthS = f.getOrNull(1)?.toIntOrNull() ?: 0
                         posMs = (f.getOrNull(3)?.toLongOrNull() ?: 0L) * 1000; posAt = SystemClock.elapsedRealtime()
@@ -139,7 +141,7 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
                             if (thumbGot || !intra) continue
                             val d = VideoLink.newDecoder(size, avoidPlatform = NativeCodecs.loaded) ?: continue
                             val b = try { d.decode(pic)?.copy(Bitmap.Config.ARGB_8888, false) } finally { d.release() }
-                            if (b != null) { thumbGot = true; onThumb(thumbFor, b, "") }
+                            if (b != null) { thumbGot = true; onThumb(thumbFor, b, "") } else thumbBad = true
                             continue
                         }
                         if (playing == 0L) continue
@@ -163,7 +165,8 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
                     'Z' -> {
                         val w = String(pt, 1, pt.size - 1, Charsets.US_ASCII).filter { it.isLetter() }.take(12)
                         when {
-                            thumbFor != 0L -> { if (!thumbGot) onThumb(thumbFor, null, w); thumbFor = 0L }
+                            thumbFor != 0L -> { if (!thumbGot) onThumb(thumbFor, null, if (thumbBad) "decode" else w); thumbFor = 0L }
+                            g != gen -> return
                             playing != 0L -> {
                                 posMs = positionMs(); endedId = playing; ended = w; playing = 0L
                                 stopVoices(); onChange()

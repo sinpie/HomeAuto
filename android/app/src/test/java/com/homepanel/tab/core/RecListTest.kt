@@ -68,5 +68,10 @@ class RecListTest {
         assertEquals(1765400000L, r.forCall(1765400012_000L, "8003", 90_000L)?.id)   // the pad saw it ring 12 s later
         assertNull(r.forCall(1765400012_000L, "8004", 90_000L))
         assertNull(r.forCall(1765400200_000L, "8003", 90_000L))
+        // a second ring a minute later has its own recording: each call gets the nearest one
+        r.line("REC|N|1765400060|8|8003|40|va")
+        assertEquals(1765400000L, r.forCall(1765400005_000L, "8003", 90_000L)?.id)
+        assertEquals(1765400060L, r.forCall(1765400062_000L, "8003", 90_000L)?.id)
+        assertEquals("REC|L|1|1|123456789012345|1|va".let { RecList.item(it.split('|'))?.station }, "123456789012345")
     }
 }
