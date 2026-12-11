@@ -1,5 +1,6 @@
 /* Pad protocol additions and the queue for long replies (see padx.h). */
 #include "padx.h"
+#include "elev.h"
 #include "crypto.h"
 #include "door.h"
 #include "ev.h"
@@ -144,6 +145,15 @@ void padx_connected(struct conn *c)
 	}
 	stat_line(l, sizeof l);
 	send_to(c, l);
+	{   /* the elevator's last move (user 2026-12-11): at connect, and to every pad when it changes (elev.c) */
+		long long e;
+		int f, d;
+		if (elev_last_move(&e, &f, &d))
+			snprintf(l, sizeof l, "ELEVLAST|%lld|%d|%d", e, f, d);
+		else
+			snprintf(l, sizeof l, "ELEVLAST|0|0|0");
+		send_to(c, l);
+	}
 }
 
 void padx_caller(void)

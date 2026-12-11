@@ -34,7 +34,7 @@ def server(log, modefile):
         try:
             d = c.recv(64)
             kind = d[12] if len(d) == 13 else -1
-            rep = bytes(STATUS) + bytes([12, 0]) if kind == 0xff else CALLOK if kind in (1, 2) else b""
+            rep = bytes(STATUS) + bytes([7, 2] if mode == "move" else [12, 0]) if kind == 0xff else CALLOK if kind in (1, 2) else b""
             if mode == "split" and rep:
                 c.sendall(rep[:9]); time.sleep(0.001); c.sendall(rep[9:]); c.close(); out = "split"
             elif mode == "fin":
@@ -147,6 +147,34 @@ def check(d):
     l, _ = p.wait(r"^ELEV\|12\|", 3)
     ok(l is not None, "and its answer reaches the pad")
     p.close()
+    stop()
+
+    print("== the elevator's last move (ELEVLAST on connect)", flush=True)
+    def seen(p, acc, pre):
+        acc += p.lines(0.05)
+        return any(l.startswith(pre) for l in acc)
+    start("still", "normal")
+    p, pa = Pad(bind="127.0.0.2"), []
+    ok(until(lambda: seen(p, pa, "ELEV|12"), 6), "a car standing at 12")
+    q = Pad(bind="127.0.0.3")
+    ql = q.lines(1.0)
+    el = [l for l in ql if l.startswith("ELEVLAST|")]
+    ok(el == ["ELEVLAST|0|0|0"], "it never moved since the start: ELEVLAST|0|0|0 (%s)" % el)
+    p.close(); q.close()
+    stop()
+    start("move", "move")
+    p, pa = Pad(bind="127.0.0.2"), []
+    ok(until(lambda: seen(p, pa, "ELEV|7|1"), 6), "a car going up at 7")
+    time.sleep(4)   # more polls may come; the same floor and direction tell nothing new
+    pa += p.lines(0.3)
+    lp = [l for l in pa if l.startswith("ELEVLAST|")]
+    ok(len(lp) == 2 and lp[0] == "ELEVLAST|0|0|0" and re.match(r"^ELEVLAST\|\d{10}\|7\|1$", lp[1]) is not None,
+       "a pad that is there: told once when the car started moving, not at every reply (%s)" % lp)
+    q = Pad(bind="127.0.0.3")
+    el = [l for l in q.lines(1.0) if l.startswith("ELEVLAST|")]
+    ok(len(el) == 1 and re.match(r"^ELEVLAST\|\d{10}\|7\|1$", el[0]) is not None and abs(int(el[0].split("|")[1]) - time.time()) < 15,
+       "a pad that connects later: when it last moved and where (%s)" % el)
+    p.close(); q.close()
     stop()
 
     print("== server: reads the request, then resets", flush=True)

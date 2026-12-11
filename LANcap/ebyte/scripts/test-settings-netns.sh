@@ -79,6 +79,15 @@ grep -qx 'loc=35.17960|129.07560' "$T/settings.conf" && pass "newest value saved
 ip netns exec lc_set ${CTL_CMD:-perl $SBIN/lancap-ctl} status 2>/dev/null | grep -q 'settings: loc=35.17960|129.07560; 3 SET received, 4 refused' \
 	&& pass "lancap-ctl status shows the setting" || { fail "lancap-ctl status"; ip netns exec lc_set ${CTL_CMD:-perl $SBIN/lancap-ctl} status || true; }
 
+echo "== the energy goals (SET|egoal, five numbers 0..9999)"
+pad G 127.0.0.8 --send 'SET|egoal|300|25|12|5|0@1.5' --send 'SET|egoal|300|25|12|5@1.7' --send 'SET|egoal|10000|0|0|0|0@1.9' --send 'SET|egoal|1|2|3|4|x@2.1'
+wait_auth G || fail "panel G did not authenticate"
+wait_got B 'SET|egoal|300|25|12|5|0' 4 || true
+[ "$(got B 'SET|egoal|300|25|12|5|0')" = 1 ] && pass "egoal passed on" || fail "egoal: $(grep egoal "$T/B.log")"
+[ "$(grep -c 'SET|egoal' "$T/B.log")" = 1 ] && pass "bad egoal values not passed on" || fail "bad egoal passed: $(grep egoal "$T/B.log")"
+grep -qx 'egoal=300|25|12|5|0' "$T/settings.conf" && pass "egoal saved" || fail "egoal not saved: $(cat "$T/settings.conf")"
+kill $PID_G 2>/dev/null || true
+
 echo "== a panel that connects later"
 pad D 127.0.0.5
 wait_auth D || fail "panel D did not authenticate"

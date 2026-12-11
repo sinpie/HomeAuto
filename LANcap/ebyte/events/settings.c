@@ -52,10 +52,36 @@ static int loc_ok(const char *v)   /* ^(num)\|(num)$, |lat| <= 90, |lon| <= 180 
 	return (a < 0 ? -a : a) <= 90 && (b < 0 ? -b : b) <= 180;
 }
 
+static int egoal_ok(const char *v)   /* the household's monthly energy goals (Android tab, 2026-12-11): 5 x 0..9999, 0 = none */
+{
+	for (int i = 0; i < 5; i++) {
+		int d = 0;
+		while (*v >= '0' && *v <= '9' && d < 5) {
+			v++;
+			d++;
+		}
+		if (!d || d > 4 || *v != (i < 4 ? '|' : 0))
+			return 0;
+		if (i < 4)
+			v++;
+	}
+	return 1;
+}
+
 static int setting_ok(const char *k, const char *v)
 {
+	size_t n = strlen(v);
+	if (n && v[n - 1] == '\n')
+		n--;
+	char t[64];
+	if (n >= sizeof t)
+		return 0;
+	memcpy(t, v, n);
+	t[n] = 0;
 	if (!strcmp(k, "loc"))
 		return loc_ok(v);
+	if (!strcmp(k, "egoal"))
+		return egoal_ok(t);
 	return 0;
 }
 

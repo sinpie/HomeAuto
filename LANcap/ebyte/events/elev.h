@@ -24,5 +24,6 @@ void home_from_wallpad(const char *ip);
 void load_learned(void);
 void save_learned(void);
 int wp_viewing(void);
+int elev_last_move(long long *epoch, int *floor, int *dir);   /* when the car last moved, where and which way (-1/0/1); 0 = not seen since the start */
 
 #endif

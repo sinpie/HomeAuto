@@ -1,6 +1,8 @@
 /* Elevator decoding: the wallpad's requests and the server's replies seen on the wire (ELEVATOR_PROTOCOL.md). */
 #include "elev.h"
+#include "wclock.h"
 #include "ev.h"
+#include "padlink.h"
 #include "persist.h"
 #include "poll.h"
 #include "rlink.h"
@@ -16,6 +18,24 @@ int HAVE_REQ;
 char CUR_SMAC[18], CUR_DMAC[18];
 int LAN_REPLY;
 long CALL_UNTIL, LAST_WP_CONN = NEVER, WP_VIEW = NEVER, LAST_CHANGE = NEVER;
+static long long move_epoch;   /* when the car's floor or direction last changed (wall clock, 0 = not seen since the start) */
+static int move_floor, move_dir, seen_floor, seen_dir;
+
+static void to_all(const char *l)   /* every pad (v1 and v2): ELEVLAST is not a broker topic */
+{
+	struct conn *list[CONN_SNAP];
+	int n = conns_snapshot(list);
+	for (int i = 0; i < n; i++)
+		send_to(list[i], l);
+}
+
+int elev_last_move(long long *epoch, int *floor, int *dir)
+{
+	*epoch = move_epoch;
+	*floor = move_floor;
+	*dir = move_dir;
+	return move_epoch > 0;
+}
 char CALL_DIR = 'D';
 int GOT_STATUS, CALL_WAIT;
 int HOME_DEF;
@@ -291,6 +311,19 @@ void payload(const char *src, int sport, const char *dst, int dport, const unsig
 		snprintf(last_key, sizeof last_key, "%s", key);
 		POLL_NEXT = now + poll_interval();
 		int dir = s == 1 ? -1 : s == 2 ? 1 : 0;
+		/* the last move (user 2026-12-11): a change of floor or direction, or moving when first seen; every pad told at once */
+		if (floor && (seen_floor ? floor != seen_floor || dir != seen_dir : dir != 0) && wall_epoch() > 0) {
+			move_epoch = wall_epoch();
+			move_floor = floor;
+			move_dir = dir;
+			char ll[64];
+			snprintf(ll, sizeof ll, "ELEVLAST|%lld|%d|%d", move_epoch, move_floor, move_dir);
+			to_all(ll);
+		}
+		if (floor) {
+			seen_floor = floor;
+			seen_dir = dir;
+		}
 		char v[32], l[48];
 		if (floor)
 			snprintf(v, sizeof v, "%d,%d", floor, dir);
