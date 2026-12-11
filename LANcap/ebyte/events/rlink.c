@@ -125,6 +125,10 @@ int lk_open(void)   /* the socket the relay's events come to (its name is the re
 		lk_sock = -1;
 		return 0;
 	}
+	/* an abstract name has no file permissions: every datagram carries its sender's uid and only our own uid (root,
+	 * as lancap-relay) is read; any other local program could forge EP/END/TAKEN (security pass 2026-12-11) */
+	int one = 1;
+	setsockopt(lk_sock, SOL_SOCKET, SO_PASSCRED, &one, sizeof one);
 	return 1;
 }
 
@@ -232,11 +236,24 @@ static int lkcb_take(const char *id, struct ack_cb *out)
 void lk_read(void)   /* events from the relay */
 {
 	char m[513];
+	static int foreign_logged;
 	for (;;) {
-		ssize_t n = recv(lk_sock, m, 512, MSG_DONTWAIT);
+		union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(struct ucred))]; } cb;
+		struct iovec iov = { m, 512 };
+		struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb.b, .msg_controllen = sizeof cb.b };
+		ssize_t n = recvmsg(lk_sock, &mh, MSG_DONTWAIT);
 		if (n <= 0)
 			break;
 		m[n] = 0;
+		const struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
+		struct ucred uc = { 0, (uid_t)-1, (gid_t)-1 };
+		if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS && c->cmsg_len >= CMSG_LEN(sizeof uc))
+			memcpy(&uc, CMSG_DATA(c), sizeof uc);
+		if (uc.uid != geteuid()) {
+			if (!foreign_logged++)
+				logmsg("relay: control datagram from uid %d dropped (only lancap-relay's uid is read)", (int)uc.uid);
+			continue;
+		}
 		if (!strncmp(m, "STATUS", 6) && (m[6] == ' ' || !m[6] || m[6] == '\n')) {   /* the answer to our STATUS */
 			char *e = m + n;
 			while (e > m && (e[-1] == '\n' || e[-1] == '\r'))

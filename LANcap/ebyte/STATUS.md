@@ -274,6 +274,24 @@ CPU 배치: eth0 IRQ→CPU1, eth1 IRQ→CPU2, CPU0은 Wi-Fi·캡처·SSH. 검증
 - 회귀: 28묶음 × 일반·ASan 통과, 단위 178, 릴레이 단위 44. corner-calls의 "DOOR|end 뒤 OK 없음" 판정이 ASan에서 5번에 1번 틀리던 것은 시험 쪽 문제
   (한 번에 읽은 줄이 같은 시각이라 끝 앞의 OK를 뒤로 셈) → 줄 순서로 판정, 6/6 통과. 보드 배포됨(relay·events 재시작, 패드 2대 다시 붙음).
 
+### 보안 점검 (2026-12-11 밤, 사용자 요청 "보안관련 홀이 있으면 모두 보완해줘", "리눅스쪽도 점검해줘")
+- 노출: 단지망(eth0)·월패드(eth1)에는 주소가 없고 커널에 IPv6가 없어 ssh(22)·패드(8891/8893)는 집 Wi-Fi에서만 닿음. 계정은 root 하나(키 하나, 비밀번호 로그인 금지).
+  패드 인증(HMAC 도전·응답, 세션 키, 순번 재생 방지, 상수 시간 비교), RS485 승인 목록, OPEN 제한, 쉘 명령 조립, 녹화 id, 서버 페이지 클라이언트, OTA(AES-GCM),
+  비밀 파일 권한(0600)은 검토에서 문제 없음.
+- 고친 것:
+  - 단지망에서 월패드 MAC을 위조한 프레임으로 포트 역할을 뒤집던 것(events: 재시작·3번이면 유선 송신 정지, relay: 모든 연결 끊김): 이번 실행에서 프레임으로
+    역할이 확인된 뒤에는 링크 변화(케이블 다시 꽂기) 60초 안에만 바꿈, 그 밖은 기록만.
+  - 두 데몬 사이 제어 소켓(추상 이름, 권한 없음): 보낸 쪽 uid가 같을 때만 읽음(SO_PASSCRED).
+  - 인증 전 대기 연결 16칸이 차면 새 연결을 거절하던 것(집 Wi-Fi의 다른 기기가 패드를 막을 수 있음): 가장 오래 기다린 것을 밀어냄.
+  - 서비스 샌드박스(NoNewPrivileges, ProtectHome, RestrictAddressFamilies 등), ssh 키 전용(`etc/ssh/sshd_config.d/lancap.conf`),
+    커널 설정(`etc/sysctl.d/90-lancap-hardening.conf`: 리다이렉트 끔, 엄격한 rp_filter, ASLR 2, dmesg 제한), 설정 파티션 `local.conf` 0600,
+    새 이미지의 설치 AP 비밀번호 16자 이상(보드의 것은 이미 21자).
+- 남겨 둔 것: 단지망에서의 SYN 폭주가 중개기 연결 64칸에서 차량 알림 연결을 밀어낼 수 있음(주소별 상한은 단지 서버가 한꺼번에 보내는 차량 알림도
+  막아서 넣지 않음: 시험에서 80개 동시). 위조 프레임·체크섬 관련 앞선 검토의 남은 항목도 그대로.
+- 리눅스: Ubuntu 24.04, 커널 6.1.99(제조사, 이미지째 바꿔야 함). openssh·wpa_supplicant·systemd·tcpdump는 최신.
+  밀린 보안 업데이트 11개(libc·OpenSSL·zlib·dbus·xz·pcre2·zstd·tar·apt): 설치는 사용자 결정 대기(libc는 재부팅해야 적용).
+- 앱 둘은 각 세션에 같은 요청을 전달함.
+
 ### 통화 패킷 PC 저장·FACILITY (2026-12-11 밤, 사용자 요청)
 - `tools/callcap.py`: 보드의 tcpdump(듣기만, `-i any`, tcp 1720 + udp 1719)를 ssh로 받아 PC에 하루 한 파일
   (`work/callcap/callcap-YYYYMMDD.pcap`, git 제외: 주소가 들어 있음). 보드에는 파일을 두지 않음(tcpdump 약 1 MB). 링크가 끊기면 15초마다 다시 붙고,

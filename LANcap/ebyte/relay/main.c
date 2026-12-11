@@ -40,6 +40,7 @@
  */
 #include "state.h"
 #include "ports.h"
+#include "broker.h"
 #include "flow.h"
 #include "learned.h"
 #include "ras.h"
@@ -234,6 +235,7 @@ int main(int argc, char **argv)
 		}
 		if (t - tick >= 1) {
 			tick = t;
+			broker_carrier_tick();
 			notify("WATCHDOG=1");
 		}
 	}

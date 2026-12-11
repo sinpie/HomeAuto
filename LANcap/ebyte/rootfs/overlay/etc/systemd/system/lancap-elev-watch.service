@@ -13,6 +13,15 @@ Nice=10
 MemoryMax=4M
 # memory short (97 MB, no swap): the kernel kills the watchers first, the wallpad's own traffic last (2026-12-11)
 OOMScoreAdjust=500
+# sandbox (security pass 2026-12-11): the daemons parse frames from the complex network; a bug there must not
+# be able to gain privileges by exec, reach home directories or open other kinds of sockets
+NoNewPrivileges=yes
+ProtectHome=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

@@ -236,7 +236,11 @@ void pend_accepted(struct pend *p)   /* AUTH checked out: the pending connection
 	ST.auth_ok++;
 }
 
-void pend_fail(struct pend *p, const char *why)
+static void pend_fail_n(struct pend *p, const char *why);
+void pend_fail(struct pend *p, const char *why) { pend_fail_n(p, why); }
+static void pend_fail_quiet(struct pend *p) { pend_fail_n(p, NULL); }
+
+static void pend_fail_n(struct pend *p, const char *why)
 {
 	pend_remove(p);
 	close(p->fd);
@@ -255,7 +259,8 @@ void pend_fail(struct pend *p, const char *why)
 	if (wait > 30)
 		wait = 30;
 	f->until = mono_s() + wait;
-	logmsg("pad connection refused: %s (from %s; next try from there accepted in %lds)", why, p->peer, wait);
+	if (why)
+		logmsg("pad connection refused: %s (from %s; next try from there accepted in %lds)", why, p->peer, wait);
 }
 
 void panel_accept(int lfd, int video)
@@ -282,9 +287,23 @@ void panel_accept(int lfd, int video)
 		int same = 0;   /* one address holds two waiting places at most, so it cannot fill them all */
 		for (int i = 0; i < NPENDS; i++)
 			same += !strcmp(PENDS[i]->peer, peer);
-		if ((f && mono_s() < f->until) || NPENDS >= 16 || same >= 2) {   /* nothing is sent to it */
+		if ((f && mono_s() < f->until) || same >= 2) {   /* nothing is sent to it */
 			close(fd);
 			continue;
+		}
+		if (NPENDS >= 16) {   /* full: the oldest waiting one goes (a pad answers within a second, so the oldest is the
+			               * one that does not; refusing the new one let a host using many addresses lock the pads
+			               * out, security pass 2026-12-11). It counts as a failed try for its address. */
+			struct pend *old = PENDS[0];
+			for (int i = 1; i < NPENDS; i++)
+				if (PENDS[i]->deadline < old->deadline)
+					old = PENDS[i];
+			static long evict_logged = NEVER;
+			if (mono_s() - evict_logged >= 60) {
+				evict_logged = mono_s();
+				logmsg("pad connections: 16 waiting, the oldest (from %s) pushed out", old->peer);
+			}
+			pend_fail_quiet(old);
 		}
 		tune_sock(fd);
 		struct pend *p = calloc(1, sizeof *p);

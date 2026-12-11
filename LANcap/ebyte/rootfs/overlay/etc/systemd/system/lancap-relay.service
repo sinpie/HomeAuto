@@ -21,6 +21,15 @@ Nice=-10
 OOMScoreAdjust=-900
 # memory budget (STATUS.md "메모리 예산", 2026-12-11): 4 MB (peak 1.2 MB). No limit on purpose: the wallpad's traffic must never wait
 # for memory to be taken back (watched hourly instead)
+# sandbox (security pass 2026-12-11): the daemons parse frames from the complex network; a bug there must not
+# be able to gain privileges by exec, reach home directories or open other kinds of sockets
+NoNewPrivileges=yes
+ProtectHome=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

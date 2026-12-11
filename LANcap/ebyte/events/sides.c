@@ -239,12 +239,27 @@ static void sides_swap(const char *how)
 	die("lancap-events: could not start again: %s\n", strerror(errno));   /* systemd starts it again */
 }
 
+static int frames_confirmed;   /* the roles were confirmed by frames (not only the stored value) in this run */
+
 static void side_vote(const char *ifn, int wallpad_role, const char *how)
 {
 	if (mono_s() - carrier_at < 3)   /* may be a frame captured before the link change (old cable layout) */
 		return;
 	const char *wall = wallpad_role ? ifn : other_if(ifn);
+	/* A real swap needs the cables re-plugged (a link change). Once frames confirmed the roles in this run, evidence
+	 * against them without a link change in the last 60 s is ignored: a host on the complex network could otherwise
+	 * send one frame with the wallpad's MAC, swap the roles, restart this daemon and, the third time, stop the wired
+	 * side until a restart (security pass 2026-12-11). */
+	if (strcmp(wall, LAN_IF) && frames_confirmed && mono_s() - carrier_at > 60) {
+		static long logged = NEVER;
+		if (mono_s() - logged > 60) {
+			logged = mono_s();
+			logmsg("ports: %s against the confirmed roles without a link change: ignored (a copied address?)", how);
+		}
+		return;
+	}
 	if (!strcmp(wall, LAN_IF)) {
+		frames_confirmed = 1;
 		if (!(SIDES_OK && strncmp(SIDES_HOW, "stored", 6)))
 			logmsg("ports confirmed: apartment %s, wallpad %s (%s)", WAN_IF, LAN_IF, how);
 		SIDES_OK = 1;

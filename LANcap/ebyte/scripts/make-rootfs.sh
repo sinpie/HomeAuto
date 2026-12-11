@@ -190,7 +190,7 @@ if [ -n "${PANEL_KEY:-}" ]; then
 	(umask 077; printf 'PANEL_PORT=%s\nPANEL_KEY=%s\n' "${PANEL_PORT:-8891}" "$PANEL_KEY" > "$ROOT/etc/lancap/panel.conf")
 	# Wi-Fi setup network (WIFI_SETUP.md): its password, private like the key; without it lancap-wifi opens nothing
 	if [ -n "${SETUP_PSK:-}" ]; then
-		[[ "$SETUP_PSK" =~ ^[!-~]{8,63}$ ]] || { echo "SETUP_PSK must be 8-63 printable characters without spaces" >&2; exit 1; }
+		[[ "$SETUP_PSK" =~ ^[!-~]{16,63}$ ]] || { echo "SETUP_PSK must be 16-63 printable characters without spaces (a short one can be guessed from a captured handshake)" >&2; exit 1; }
 		(umask 077; printf 'SETUP_PSK=%s\n' "$SETUP_PSK" >> "$ROOT/etc/lancap/panel.conf")
 	fi
 	chmod 755 "$ROOT/usr/local/sbin/lancap-events" "$ROOT/usr/local/sbin/lancap-ctl" "$ROOT/usr/local/sbin/lancap-wifi"

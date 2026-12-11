@@ -24,6 +24,32 @@ int is_splice_port(int p)
 	return 0;
 }
 
+/* Cable moves (security pass 2026-12-11): a real swap needs the cables re-plugged, so the wallpad's port may move only
+ * before frames confirmed it in this run, or within 60 s of a link change on either port. Otherwise a host on the
+ * complex network that sends three frames with the wallpad's MAC would move it and end every call. */
+static double link_changed_at = -1e9;
+static int wp_confirmed;
+static char carrier_seen[2][24];
+
+void broker_carrier_tick(void)   /* once a second */
+{
+	for (int i = 0; i < 2; i++) {
+		char path[96], v[24] = "";
+		if (!rs.ports[i] || !rs.ports[i]->name)
+			continue;
+		snprintf(path, sizeof path, "/sys/class/net/%s/carrier_changes", rs.ports[i]->name);
+		FILE *fp = fopen(path, "re");
+		if (!fp)
+			continue;
+		if (!fgets(v, sizeof v, fp))
+			v[0] = 0;
+		fclose(fp);
+		if (carrier_seen[i][0] && strcmp(carrier_seen[i], v))
+			link_changed_at = now();
+		snprintf(carrier_seen[i], sizeof carrier_seen[i], "%s", v);
+	}
+}
+
 /* every frame that arrived on port pi (no VLAN tag); returns 1 when the broker took it (not to be forwarded) */
 int broker_frame(int pi, const unsigned char *f, size_t len)
 {
@@ -34,9 +60,18 @@ int broker_frame(int pi, const unsigned char *f, size_t len)
 	/* the wallpad's MAC on the other port: the cables were swapped. Three frames in a row before anything is dropped
 	 * (one frame with that source address from the apartment side must not end the calls) */
 	static int moved;
-	if (from_wp && rs.wp_port == pi)
+	static double refused_log;
+	if (from_wp && rs.wp_port == pi) {
 		moved = 0;
-	if (from_wp && rs.wp_port != pi && (rs.wp_port < 0 || ++moved >= 3)) {
+		wp_confirmed = 1;
+	}
+	if (from_wp && rs.wp_port >= 0 && rs.wp_port != pi && wp_confirmed && now() - link_changed_at > 60) {
+		if (now() - refused_log > 60) {
+			refused_log = now();
+			logm("the wallpad MAC arrives on %s without a link change: ignored (a copied address?)", rs.ports[pi]->name);
+		}
+		moved = 0;
+	} else if (from_wp && rs.wp_port != pi && (rs.wp_port < 0 || ++moved >= 3)) {
 		int was = rs.wp_port;
 		moved = 0;
 		rs.wp_port = pi;   /* first: what ends a connection below must not go out toward the wallpad as if it were the server */
