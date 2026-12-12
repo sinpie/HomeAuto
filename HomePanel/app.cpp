@@ -77,6 +77,7 @@ bool controlVisible();
 bool energyVisible();
 bool cctvVisible();
 void cctvClose();
+bool cctvViewerOpen();   // the CCTV viewer covers the screen (no thumbnails for the rows under it)
 bool energyHomeText(char* out, size_t n);
 bool homeEnergyLine = false;   // the home page's bottom line is the energy line (a tap opens the summary)
 uint32_t deviceSignature();
@@ -2507,7 +2508,7 @@ void thumbTick(bool connected) {   // UI loop: take what came, ask for the rows 
     else { thumbDrop(id); thumbSlots[slot] = {id, ++thumbUse, how}; if(page == CALLS) dirty = true; }
   }
   static bool wasShown = false;
-  const bool shown = page == CALLS && !pl.open && activeRing < 0 && screenPower != SCREEN_OFF;
+  const bool shown = page == CALLS && !pl.open && !cctvViewerOpen() && activeRing < 0 && screenPower != SCREEN_OFF;
   if(wasShown && !shown) recThumbForget();
   wasShown = shown;
   if(thumbRetryAt && millis() - thumbRetryAt < 15000) return;
@@ -3581,6 +3582,7 @@ constexpr uint32_t CCTV_VIEW_MAX_MS = 600000;   // no touch for 10 min: the view
 bool cctvChannelLive(int ch) { return ch >= 1 && ch <= CCTV_CHANNELS && int(strlen(cctvLive)) >= ch && cctvLive[ch - 1] == '1'; }
 int cctvFirstLive() { for(int c = 1; c <= CCTV_CHANNELS; ++c) if(cctvChannelLive(c)) return c; return 0; }
 bool cctvVisible() { return !demo && lancapLive && cctvFirstLive() > 0; }
+bool cctvViewerOpen() { return cv.open; }
 void cctvOpen(int ch) {
   if(!ch) return;
   playerClose();

@@ -46,6 +46,9 @@ bool httpGet(const char* url, String& body) {
   http.setTimeout(10000);
   http.setUserAgent("HomePanel/1.0 (ESP32-P4 wall panel)");
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  // HTTP/1.0: no chunked body and no keep-alive, so a body without a length is the raw bytes up to the close (the
+  // capped reader below reads the socket directly and would otherwise get chunk headers mixed in).
+  http.useHTTP10(true);
   bool begun;
   http.setConnectTimeout(8000);
   if(!strncmp(url, "https://", 8)) {

@@ -188,7 +188,9 @@ bool makeTune(int tune) {
 int failed = -1;   // a ringtone there was no memory for: not tried over and over
 
 // A recording's voices: one ring buffer per side (8 kHz), written by the video task, read here.
-constexpr uint32_t VOICE_CAP = 8192;              // ~1 s a side (power of two)
+// ~2 s a side (power of two, PSRAM): LANcap paces a playback by its recorded times, but a busy LANcap (another pad's CCTV,
+// 2026-12-12) can hold records back and then send them together; 1 s was measured to overflow (a third of a call dropped).
+constexpr uint32_t VOICE_CAP = 16384;
 constexpr uint32_t VOICE_PRIME = 1200;            // 150 ms in a side's buffer before it is heard (and after a gap)
 int16_t* voiceBuf[2] = {};
 uint32_t voiceW[2] = {}, voiceR[2] = {};          // positions (wrap freely; the index is & (VOICE_CAP - 1))

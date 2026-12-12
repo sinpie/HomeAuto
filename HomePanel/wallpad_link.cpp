@@ -7,6 +7,7 @@
 #include <NetworkUdp.h>
 #include <esp_random.h>
 #include <mbedtls/md.h>
+#include <mbedtls/sha256.h>
 #include <esp_heap_caps.h>
 #include <algorithm>
 #include "h263.h"
@@ -908,8 +909,39 @@ uint32_t videoPictureSeq = 0;
 VideoStatus video = {};                       // under videoLock
 uint32_t cryptoUsLeft = 0, pictureUsLeft = 0;  // video task: sub-millisecond rests of video.cryptoMs / pictureMs
 
+// HMAC-SHA256 under one fixed 32-byte key: the key's inner and outer pads are hashed once (begin), each message then costs
+// only its own blocks. A 32-byte keystream block takes 2 SHA-256 compressions instead of the 4 of mbedtls_md_hmac_reset/
+// update/finish, and a record's tag needs no setup or allocation.
+struct FastHmac {
+  mbedtls_sha256_context in, out;
+  bool ok = false;
+  void begin(const uint8_t key[32]) {
+    uint8_t pad[64];
+    mbedtls_sha256_init(&in); mbedtls_sha256_init(&out);
+    for(int i = 0; i < 64; ++i) pad[i] = uint8_t((i < 32 ? key[i] : 0) ^ 0x36);
+    ok = mbedtls_sha256_starts(&in, 0) == 0 && mbedtls_sha256_update(&in, pad, 64) == 0;
+    for(int i = 0; i < 64; ++i) pad[i] = uint8_t((i < 32 ? key[i] : 0) ^ 0x5c);
+    ok = ok && mbedtls_sha256_starts(&out, 0) == 0 && mbedtls_sha256_update(&out, pad, 64) == 0;
+    memset(pad, 0, sizeof(pad));
+  }
+  void end() { mbedtls_sha256_free(&in); mbedtls_sha256_free(&out); ok = false; }   // free also wipes the states
+  bool mac(const uint8_t* a, size_t na, const uint8_t* b, size_t nb, uint8_t res[32]) const {   // HMAC(key, a || b)
+    if(!ok) return false;
+    mbedtls_sha256_context c;
+    uint8_t inner[32];
+    mbedtls_sha256_init(&c); mbedtls_sha256_clone(&c, &in);
+    bool r = mbedtls_sha256_update(&c, a, na) == 0 && (!nb || mbedtls_sha256_update(&c, b, nb) == 0) &&
+             mbedtls_sha256_finish(&c, inner) == 0;
+    mbedtls_sha256_free(&c);
+    mbedtls_sha256_init(&c); mbedtls_sha256_clone(&c, &out);
+    r = r && mbedtls_sha256_update(&c, inner, 32) == 0 && mbedtls_sha256_finish(&c, res) == 0;
+    mbedtls_sha256_free(&c);
+    return r;
+  }
+};
+
 // ---- LANcap recordings over the same link (WALLPAD_PROXY.md 7.5) ----
-void videoTag(const uint8_t kmac[32], const char* label, uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]);
+void videoTag(const FastHmac& kmac, const char* label, uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]);
 // The UI's wishes (under videoLock): the recording to play and from which second (serial: every start, seek or stop),
 // and the recordings whose first picture is wanted. Panel -> LANcap records: P<id>|<s>, T<id>, X.
 struct PlayWish { uint32_t id, startSec, serial; bool want; };
@@ -931,8 +963,8 @@ void* voiceDec[2] = {};                       // G.723.1 decoders for a playback
 int16_t voicePcm[G723_PCM_SAMPLES];
 // The session's sending side (video task only; set while a session is up).
 NetworkClient* vClient = nullptr;
-mbedtls_md_context_t* vKs = nullptr;          // keyed with kenc
-const uint8_t* vKmac = nullptr;
+const FastHmac* vKs = nullptr;                // keyed with kenc
+const FastHmac* vKmac = nullptr;              // keyed with kmac
 uint32_t vUpSeq = 0, playSentSerial = 0, playAskedAt = 0;
 bool playOpen = false;                        // a P went out since the last X or end
 
@@ -980,12 +1012,11 @@ bool videoUp(const char* text) {
   for(size_t b = 0; b * 32 < n; ++b) {
     uint8_t in[9], k[32];
     in[0] = 'U'; putBE(in + 1, s); putBE(in + 5, uint32_t(b));
-    if(mbedtls_md_hmac_reset(vKs) != 0 || mbedtls_md_hmac_update(vKs, in, 9) != 0 || mbedtls_md_hmac_finish(vKs, k) != 0)
-      return false;
+    if(!vKs->mac(in, 9, nullptr, 0, k)) return false;
     for(size_t i = b * 32; i < n && i < b * 32 + 32; ++i) out[8 + i] = uint8_t(text[i]) ^ k[i - b * 32];
   }
   uint8_t tag[32];
-  videoTag(vKmac, "VUP|", s, out + 8, n, tag);
+  videoTag(*vKmac, "VUP|", s, out + 8, n, tag);
   memcpy(out + 8 + n, tag, 16);
   return vClient->write(out, 8 + n + 16) == 8 + n + 16;
 }
@@ -1074,26 +1105,18 @@ bool readExact(NetworkClient& c, LineReader& r, uint8_t* buf, size_t n, uint32_t
 }
 // HMAC(kmac, label seq ciphertext) without copying the ciphertext; label "VID|" (LANcap -> panel) or "VUP|" (panel ->
 // LANcap). On an error: random bytes (never verifies).
-void videoTag(const uint8_t kmac[32], const char* label, uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]) {
-  mbedtls_md_context_t ctx;
-  mbedtls_md_init(&ctx);
+void videoTag(const FastHmac& kmac, const char* label, uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]) {
   uint8_t head[8]; memcpy(head, label, 4); putBE(head + 4, seq);
-  const bool ok = mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) == 0 &&
-                  mbedtls_md_hmac_starts(&ctx, kmac, 32) == 0 && mbedtls_md_hmac_update(&ctx, head, 8) == 0 &&
-                  mbedtls_md_hmac_update(&ctx, ct, n) == 0 && mbedtls_md_hmac_finish(&ctx, out) == 0;
-  mbedtls_md_free(&ctx);
-  if(!ok) esp_fill_random(out, 32);
+  if(!kmac.mac(head, 8, ct, n, out)) esp_fill_random(out, 32);
 }
-struct VideoKeys { const uint8_t* kmac; mbedtls_md_context_t* ks; };   // a session's tag key and keyed keystream HMAC
+struct VideoKeys { const FastHmac* tag; const FastHmac* ks; };   // a session's keyed tag and keystream HMACs
 void videoTagFn(void* ctx, uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]) {
-  videoTag(static_cast<VideoKeys*>(ctx)->kmac, "VID|", seq, ct, n, out);
+  videoTag(*static_cast<VideoKeys*>(ctx)->tag, "VID|", seq, ct, n, out);
 }
 void videoKeystreamFn(void* ctx, uint32_t seq, uint32_t block, uint8_t out[32]) {
-  mbedtls_md_context_t* ks = static_cast<VideoKeys*>(ctx)->ks;
   uint8_t in[9];
   lancapVideoBlockInput(seq, block, in);
-  if(mbedtls_md_hmac_reset(ks) != 0 || mbedtls_md_hmac_update(ks, in, 9) != 0 || mbedtls_md_hmac_finish(ks, out) != 0)
-    esp_fill_random(out, 32);   // garbage, never a valid picture
+  if(!static_cast<VideoKeys*>(ctx)->ks->mac(in, 9, nullptr, 0, out)) esp_fill_random(out, 32);   // garbage, never a picture
 }
 // One decoded picture -> a free RGB565 buffer -> shown.
 void videoPublish(uint32_t gen, bool play) {
@@ -1183,6 +1206,9 @@ bool cctvShow(const uint8_t* jpg, size_t n, int ch) {
     if(jpeg_decoder_get_info(cctvIn, uint32_t(n), &info) != ESP_OK) break;
     w = int(info.width); h = int(info.height);
     if(w < 16 || h < 16 || w > CCTV_MAX_W || h > CCTV_MAX_H) break;
+    // Rows are read packed (stride w): only a width of whole blocks is taken, so padding can never skew the picture.
+    const int mcuW = info.sample_method == JPEG_DOWN_SAMPLING_YUV420 || info.sample_method == JPEG_DOWN_SAMPLING_YUV422 ? 16 : 8;
+    if(w % mcuW) break;
     const int aw = (w + 15) / 16 * 16, ah = (h + 15) / 16 * 16;
     const size_t need = size_t(aw) * ah * 3;
     if(need > cctvOutCap) {
@@ -1196,7 +1222,8 @@ bool cctvShow(const uint8_t* jpg, size_t n, int ch) {
     cfg.conv_std = JPEG_YUV_RGB_CONV_STD_BT601;
     uint32_t got = 0;
     if(jpeg_decoder_process(cctvEng, &cfg, cctvIn, uint32_t(n), cctvOut, uint32_t(cctvOutCap), &got) != ESP_OK) break;
-    stride = got >= size_t(aw) * ah * 3 ? aw : w;   // rows padded to whole blocks, or packed
+    stride = w;   // a whole number of blocks wide (checked above): padded and packed rows are the same
+    (void)got;
     ok = true;
   } while(false);
   int target = -1;
@@ -1308,20 +1335,14 @@ void videoTask(void*) {
     portEXIT_CRITICAL(&videoLock);
     cctvOpen = false; cctvBadRun = 0;
     videoDecoder.reset();   // a new call: wait for its intra picture
-    // Keystream: one HMAC context for the session, keyed once (per block only reset/update/finish: about half the
-    // SHA-256 work of a fresh HMAC and no allocation; a 70 KB record is ~2200 blocks).
-    mbedtls_md_context_t ksCtx;
-    mbedtls_md_init(&ksCtx);
-    const bool ksOk = mbedtls_md_setup(&ksCtx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) == 0 &&
-                      mbedtls_md_hmac_starts(&ksCtx, kenc, 32) == 0;
-    VideoKeys vk = {kmac, &ksCtx};
+    // Keystream and tags: the session's two keys with their pads hashed once (FastHmac; a 70 KB record is ~2200
+    // keystream blocks). Both directions use them (the video task only).
+    FastHmac encH, macH;
+    encH.begin(kenc); macH.begin(kmac);
+    const bool ksOk = encH.ok && macH.ok;
+    VideoKeys vk = {&macH, &encH};
     const LancapVideoCrypto crypto = {&vk, videoTagFn, videoKeystreamFn};
-    // The sending side (records to LANcap: its own keystream context keyed with kenc too).
-    mbedtls_md_context_t upCtx;
-    mbedtls_md_init(&upCtx);
-    const bool upOk = mbedtls_md_setup(&upCtx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) == 0 &&
-                      mbedtls_md_hmac_starts(&upCtx, kenc, 32) == 0;
-    vClient = upOk ? &c : nullptr; vKs = &upCtx; vKmac = kmac; vUpSeq = 0; playOpen = false; playPending = 0; thumbModeId = 0;
+    vClient = ksOk ? &c : nullptr; vKs = &encH; vKmac = &macH; vUpSeq = 0; playOpen = false; playPending = 0; thumbModeId = 0;
     // What the pictures and voices on the link are: a call's (after S), a playback's (after R of the recording asked
     // for), a thumbnail's (after R of the T on the link), or nothing wanted (after an R or Z nobody waits for).
     enum { M_NONE, M_LIVE, M_PLAY, M_THUMB } mode = M_NONE;
@@ -1483,8 +1504,7 @@ void videoTask(void*) {
     portEXIT_CRITICAL(&videoLock);
     playOpen = false; cctvOpen = false;   // a CCTV view still wanted is asked again on the next link
     clipSessionEnd();          // the clip (if any) ends with the session
-    mbedtls_md_free(&ksCtx);   // also wipes the keyed pads
-    mbedtls_md_free(&upCtx);
+    encH.end(); macH.end();   // also wipes the keyed states
     c.stop();
     memset(kenc, 0, sizeof(kenc)); memset(kmac, 0, sizeof(kmac));
     portENTER_CRITICAL(&videoLock);
@@ -1564,7 +1584,8 @@ void recPlayStop(bool keepPicture) {
     playStat.state = RECPLAY_ENDED; snprintf(playStat.end, sizeof(playStat.end), "stop");
   }
   if(!keepPicture) {
-    if(playShowing && !videoOn) videoShown = -1;
+    // the playback's picture goes, also the one a pause kept (playShowing is already false then)
+    if((playShowing || playStat.id) && !videoOn) videoShown = -1;
     playStat = RecPlayStatus{};
   }
   playShowing = false;   // pictures still on the way are not shown (a pause keeps the last one)
@@ -1616,7 +1637,8 @@ void cctvView(int ch) {
   portENTER_CRITICAL(&videoLock);
   if(ch) {
     if(ch != cctvWish.ch || cctvStat.state == CCTV_ENDED || cctvStat.state == CCTV_IDLE) {
-      if(ch != cctvWish.ch && cctvShowing && !videoOn) videoShown = -1;   // another camera: not the old one's picture
+      // another camera, or the CCTV just opened: not the old picture (a paused playback's stays in videoShown)
+      if((ch != cctvWish.ch || !cctvShowing) && !videoOn) videoShown = -1;
       cctvWish.ch = uint8_t(ch); ++cctvWish.serial;
       cctvStat.ch = uint8_t(ch); cctvStat.state = CCTV_ASKING; cctvStat.end[0] = 0;
       cctvStat.askedAt = millis(); cctvStat.lastAt = 0;
@@ -1645,6 +1667,7 @@ bool cctvTestJpeg(const uint8_t* jpeg, size_t n) {
   memcpy(cctvTestBuf, jpeg, n);
   portENTER_CRITICAL(&videoLock);
   if(videoOn) { portEXIT_CRITICAL(&videoLock); return false; }   // never over a call's pictures
+  videoShown = -1;   // not a playback's last picture while the test picture is decoded
   cctvShowing = true; cctvStat.state = CCTV_ASKING; cctvStat.askedAt = millis(); cctvStat.lastAt = 0;
   portEXIT_CRITICAL(&videoLock);
   cctvTestLen = n;
