@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 // The panel's speaker: ES8311 codec (I2C 0x18 on the touch bus, SDA 7 / SCL 8), I2S (MCLK 13, BCLK 12, WS 10,
 // DOUT 9) and the speaker amplifier enable on GPIO11, as in the maker's guition-jc1060p470 board config.
@@ -34,3 +35,5 @@ struct SoundStatus {
   uint32_t voiceSamples, voiceDropped;   // 8 kHz samples played / dropped (buffer full)
 };
 SoundStatus soundStatus();
+// Debug: per side (a caller, b home) pushed|dropped|dropped before the speaker was on|fullest|ran dry, since boot.
+void soundVoiceDebug(char* out, size_t n);

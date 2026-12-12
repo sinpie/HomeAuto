@@ -195,12 +195,15 @@ uint32_t voiceW[2] = {}, voiceR[2] = {};          // positions (wrap freely; the
 volatile bool voiceWant = false, voiceOn = false;
 volatile uint32_t voiceSerial = 0;                // every soundVoice(true): what is buffered from before is dropped
 volatile uint32_t voiceSamples = 0, voiceDropped = 0;
+// Debug (serial SOUND): per side since boot: pushed, dropped, dropped while the speaker was not on yet, the fullest the
+// buffer got, how often it ran dry (waits for VOICE_PRIME again); voice loops started.
+volatile uint32_t vPushed[2], vDropped[2], vDroppedIdle[2], vMaxFill[2], vDry[2], vLoops;
 // Next 48 kHz sample of one side: 8 kHz linearly stretched six times. primed: heard since enough was buffered.
 int32_t voiceNext(int side, bool& primed, int& phase) {
   const uint32_t w = __atomic_load_n(&voiceW[side], __ATOMIC_ACQUIRE), r = voiceR[side];
   const uint32_t have = w - r;
   if(!primed) { if(have < VOICE_PRIME) return 0; primed = true; phase = 0; }
-  if(have < 2) { primed = false; return 0; }   // ran dry: wait for the next 150 ms
+  if(have < 2) { primed = false; ++vDry[side]; return 0; }   // ran dry: wait for the next 150 ms
   const int16_t* b = voiceBuf[side];
   const int32_t a = b[r & (VOICE_CAP - 1)], c = b[(r + 1) & (VOICE_CAP - 1)];
   const int32_t v = a + (c - a) * phase / 6;
@@ -219,7 +222,7 @@ void voiceLoop(int16_t* buf) {   // while a recording plays and nothing rings
     while(voiceWant && !want) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
     return;
   }
-  error = ""; playing = true; voiceOn = true;
+  error = ""; playing = true; voiceOn = true; ++vLoops;
   bool primed[2] = {false, false}; int phase[2] = {0, 0}; int stalls = 0; bool broke = false;
   uint32_t seen = voiceSerial;
   while(voiceWant && !want) {
@@ -303,9 +306,20 @@ void soundVoice(bool on) {
 void soundVoicePush(int side, const int16_t* pcm, int n) {
   if(!voiceWant || side < 0 || side > 1 || !voiceBuf[side] || n <= 0) return;
   const uint32_t w = voiceW[side], r = __atomic_load_n(&voiceR[side], __ATOMIC_ACQUIRE);
-  if(w - r + uint32_t(n) > VOICE_CAP) { voiceDropped += uint32_t(n); return; }   // the speaker is behind: dropped
+  vPushed[side] += uint32_t(n);
+  if(w - r + uint32_t(n) > VOICE_CAP) {   // the speaker is behind: dropped
+    voiceDropped += uint32_t(n); vDropped[side] += uint32_t(n); if(!voiceOn) vDroppedIdle[side] += uint32_t(n);
+    return;
+  }
+  if(w - r + uint32_t(n) > vMaxFill[side]) vMaxFill[side] = w - r + uint32_t(n);
   for(int i = 0; i < n; ++i) voiceBuf[side][(w + uint32_t(i)) & (VOICE_CAP - 1)] = pcm[i];
   __atomic_store_n(&voiceW[side], w + uint32_t(n), __ATOMIC_RELEASE);
+}
+void soundVoiceDebug(char* out, size_t n) {
+  snprintf(out, n, "SOUND|voice_sides|loops|%lu|a|%lu|%lu|%lu|%lu|%lu|b|%lu|%lu|%lu|%lu|%lu", (unsigned long)vLoops,
+           (unsigned long)vPushed[0], (unsigned long)vDropped[0], (unsigned long)vDroppedIdle[0], (unsigned long)vMaxFill[0],
+           (unsigned long)vDry[0], (unsigned long)vPushed[1], (unsigned long)vDropped[1], (unsigned long)vDroppedIdle[1],
+           (unsigned long)vMaxFill[1], (unsigned long)vDry[1]);
 }
 bool soundBegin() {
   pinMode(PIN_PA, OUTPUT);

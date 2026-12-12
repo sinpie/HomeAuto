@@ -7,8 +7,10 @@ namespace {
 LancapHmac hmacFn = nullptr;
 
 void hmac(const uint8_t* key, size_t keyLen, const uint8_t* data, size_t n, uint8_t out[32]) {
-  if(hmacFn) hmacFn(key, keyLen, data, n, out);
-  else for(int i = 0; i < 32; ++i) out[i] = uint8_t(0xA5 ^ i);   // never set up: a value no peer computes
+  if(hmacFn) { hmacFn(key, keyLen, data, n, out); return; }
+  // Never set up: a value that changes on every call, so no tag can ever match (fails closed).
+  static uint32_t calls = 0; ++calls;
+  for(int i = 0; i < 32; ++i) out[i] = uint8_t((calls * 2654435761u) >> (i % 4 * 8)) ^ uint8_t(i * 37) ^ uint8_t(n);
 }
 int hexDigit(char c) {
   if(c >= '0' && c <= '9') return c - '0';
@@ -151,6 +153,7 @@ bool lancapKnownEvent(const char* s) {
          !strncmp(s, "ENERGY|", 7) || !strncmp(s, "NOTICE|", 7) || !strncmp(s, "STAT|", 5) ||
          !strncmp(s, "CALLER|", 7) || !strncmp(s, "HIST|", 5) ||
          !strncmp(s, "REC|", 4) || !strncmp(s, "ELEVLAST|", 9) ||   // recordings (7.5), the elevator's last move (7.6)
+         !strncmp(s, "CCTV|", 5) ||   // the complex CCTV's live channels (7.7)
          !strncmp(s, "RS|", 3);   // the RS485 bus through LANcap (taken by the link itself, not the UI)
 }
 

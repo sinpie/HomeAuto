@@ -198,6 +198,8 @@ struct VideoStatus {
   uint16_t w, h;
   uint32_t decodeUs, decodeMaxUs;   // last and longest picture (decode + colour conversion)
   uint32_t waitUs, cryptoUs;        // last record: waiting for its bytes, tag check + decryption
+  uint32_t voiceFrames, voiceMs;    // since boot: G.723.1 frames decoded for playbacks, time spent on them (ms)
+  uint32_t cryptoMs, pictureMs;     // since boot: time on tag checks + decryption, on pictures (decode + conversion)
   char error[32];                   // last connect/handshake/stream problem, or the annex not supported
 };
 VideoStatus videoStatus();
@@ -223,6 +225,27 @@ bool recThumbAsk(uint32_t id);                       // queue a thumbnail reques
 // 1 the recording has no picture, 2 no answer now (ask again later).
 uint32_t recThumbTake(uint16_t* out, uint8_t& how);
 void recThumbForget();                               // drop the queued requests (the page with the rows closed)
+
+// The complex CCTV through LANcap (WALLPAD_PROXY.md 7.7), over the same video link: one channel's JPEG pictures
+// (J<ch>|..) while the UI wants them, decoded by the P4's JPEG engine and shown like a call's (videoSeq / videoAcquire,
+// at most VIDEO_BOX_W x VIDEO_BOX_H, larger pictures halved). LANcap never stores them. A lobby call comes first.
+constexpr int CCTV_CHANNELS = 4;
+enum CctvState : uint8_t { CCTV_IDLE, CCTV_ASKING, CCTV_SHOWING, CCTV_ENDED };
+struct CctvStatus {
+  uint8_t ch;            // the channel wanted (0: none)
+  CctvState state;
+  char end[10];          // ENDED: LANcap's Q reason (gone, off, call, timeout, busy) or "bad" (pictures do not decode)
+  uint32_t askedAt;      // millis() of the last cctvView() that started or changed the channel
+  uint32_t lastAt;       // millis() of the last picture shown (0: none since asked)
+  uint32_t pictures, bad, decodeUs, decodeMaxUs;
+  uint16_t w, h;         // the last picture's size as sent
+};
+// ch 1..CCTV_CHANNELS: view that channel (again for the same channel: keep viewing, or start again after an end);
+// 0: stop. The link repeats C<ch> every 30 s while a channel is wanted (LANcap stops after 120 s without one).
+void cctvView(int ch);
+CctvStatus cctvStatus();
+// Test (serial CCTV TEST <clip id>): decode a JPEG from memory and show it as the CCTV picture (no LANcap needed).
+bool cctvTestJpeg(const uint8_t* jpeg, size_t n);
 
 // Debug breadcrumbs kept across a panic restart (RTC memory, not cleared at boot): the video task's and the UI's last
 // stage. crumbUi() is set by app.cpp; crumbsBefore() gives the values the previous run left (read once at the first call).

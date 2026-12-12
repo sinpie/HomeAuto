@@ -5,6 +5,7 @@
 #include "esp_system.h"
 #include <Preferences.h>
 #include <sys/time.h>
+#include <SD_MMC.h>
 #include "board_config.h"
 #include "panel.h"
 #include "gfx.h"
@@ -31,9 +32,10 @@ uint16_t* background;  // PSRAM copy of BG_IMAGE (faster than reading flash ever
 constexpr uint32_t REPLY_TIMEOUT_MS = 6000, NOTICE_MS = 4000, RING_SHOW_MS = 60000;
 constexpr int DEMO_HOME_FLOOR = 12;
 
-enum Page { HOME, WEATHER, BOILER, CONTROL, CALLS, ENERGY, SETTINGS, PAGE_COUNT };
-const char* pageNames[] = {"홈", "날씨", "보일러", "제어", "방문 호출", "에너지", "설정"};
-const IconId pageIcons[] = {ICON_HOME, ICON_CLOUD_SUN, ICON_FLAME, ICON_POWER, ICON_BELL, ICON_WX_BOLT, ICON_GEAR};
+// CCTV_PAGE is a sidebar entry only: it opens the full-screen CCTV viewer (page never takes that value).
+enum Page { HOME, WEATHER, BOILER, CONTROL, CALLS, ENERGY, CCTV_PAGE, SETTINGS, PAGE_COUNT };
+const char* pageNames[] = {"홈", "날씨", "보일러", "제어", "방문 호출", "에너지", "CCTV", "설정"};
+const IconId pageIcons[] = {ICON_HOME, ICON_CLOUD_SUN, ICON_FLAME, ICON_POWER, ICON_BELL, ICON_WX_BOLT, ICON_CCTV, ICON_GEAR};
 // Visit log kinds: 0..2 the doors of RING|<n> (shown on the home card; LANcap's classes 1f / b1 are 1 / 2), 3 a lobby
 // call whose place is not known (yet), 4/5 car alerts from LANcap (CAR|in / CAR|?: logged only, no popup), 6/7 calls
 // LANcap classes as the management office / any other video call (HIST|V, REC|L class field).
@@ -73,6 +75,8 @@ int navPages(int* out);
 void playerClose();
 bool controlVisible();
 bool energyVisible();
+bool cctvVisible();
+void cctvClose();
 bool energyHomeText(char* out, size_t n);
 bool homeEnergyLine = false;   // the home page's bottom line is the energy line (a tap opens the summary)
 uint32_t deviceSignature();
@@ -89,6 +93,7 @@ struct Ring {
   uint32_t rec;           // LANcap's recording of it (0: none)
   uint16_t recSec; uint8_t recFlags, clipHas;
   char station[12];
+  bool recOnly;           // made only from LANcap's recording list (no call seen, no HIST|V): goes when it is deleted
 };
 enum : uint8_t { RF_VIDEO = 1, RF_CALLER = 2, RF_HOME = 4, RF_PAD = 8, RF_WALLPAD = 16, RF_OPEN = 32, RF_RUN = 64 };
 //   // UTF-8 (Hangul 3 bytes), longest "다른 기기에서 문 열림" = 30. e.g. "1234 · 18:32", "월패드에서 받음"
@@ -369,6 +374,7 @@ uint32_t soundTestAt = 0;   // SOUND TEST: one ring
 void addRing(int door) {   // a door call: logged, popup, screen woken
   addLog(door);
   playerClose();   // a call comes first (LANcap ends a playback for it; the call's video needs core 0)
+  cctvClose();     // the same for the CCTV (LANcap stops it with Qcall)
   if(doorTalk != TALK_NONE) return;   // this panel is in a lobby call: logged only, the call's screen stays
   const uint64_t now = lastLogAt;
   if(door < 3) lastRingAt[door] = now;
@@ -566,7 +572,7 @@ void lancapHist(const char* line) {
     Ring* r = visitFor(e, at, station);
     if(!r) { if(!(r = logInsert(kind, at))) return; }
     else if(lobbyKind(r->door) && kind != DOOR_LOBBY_OTHER) r->door = uint8_t(kind);
-    r->call = e;
+    r->call = e; r->recOnly = false;
     if(*station) snprintf(r->station, sizeof(r->station), "%s", station);
     // What this panel noted itself stays, unless the history knows more (answered after all, or the door opened).
     if(!r->note[0] || (strcmp(f[3], "miss") && !strcmp(r->note, "받지 않음")) || (!strcmp(f[3], "open") && !strstr(r->note, "문")))
@@ -603,6 +609,7 @@ void recPut(char** f, int n) {
   Ring* r = visitFor(id, at, station);
   if(!r) {
     if(!(r = logInsert(kind, at))) return;
+    r->recOnly = true;
     const char* who = flags & RF_PAD ? "패드에서 " : flags & RF_WALLPAD ? "월패드에서 " : "";
     if(flags & RF_OPEN) snprintf(r->note, sizeof(r->note), "%s문 열림", who);
     else if(*who) snprintf(r->note, sizeof(r->note), "%s받음", who);
@@ -639,8 +646,14 @@ void lancapRec(const char* line) {
   } else if(!strcmp(f[0], "D") && n == 3) {   // D|<id>|<ok|fail>
     const uint32_t id = uint32_t(strtoul(f[1], nullptr, 10));
     if(!strcmp(f[2], "ok")) {
-      for(int i = 0; i < ringCount; ++i)
-        if(rings[i].rec == id) { rings[i].rec = 0; rings[i].recSec = 0; rings[i].recFlags = 0; ++logSerial; dirty = true; }
+      for(int i = 0; i < ringCount; ++i) {
+        if(rings[i].rec != id) continue;
+        if(rings[i].recOnly && !rings[i].clip) {   // the recording was all there was of it: the entry goes too
+          memmove(&rings[i], &rings[i + 1], sizeof(Ring) * (ringCount - i - 1));
+          --ringCount; --i;
+        } else { rings[i].rec = 0; rings[i].recSec = 0; rings[i].recFlags = 0; }
+        ++logSerial; dirty = true;
+      }
       thumbDrop(id);
       if(pl.open && pl.lancap && pl.rec == id) playerClose();
     } else if(recl.delAsked == id) notice("LANcap이 녹화를 지우지 못했습니다");
@@ -701,7 +714,7 @@ void callOffice() {
 }
 
 // ---------- shared widgets ----------
-int navStep(int count) { return count > 6 ? 62 : 66; }   // 7 entries still end above the date (y 548)
+int navStep(int count) { return count > 7 ? 54 : count > 6 ? 62 : 66; }   // 7 or 8 entries still end above the date (y 548)
 void drawSidebar() {
   glass(12, 12, 184, 576, 26, 150);
   circle(46, 52, 22, ACCENT);
@@ -1035,7 +1048,8 @@ bool controlVisible() { ControlCard c[MAX_CARDS]; return controlCards(c) > 0; }
 // Sidebar entries: the control tab is listed only while some device answers.
 int navPages(int* out) {
   int n = 0;
-  for(int i=0; i<PAGE_COUNT; ++i) if((i != CONTROL || controlVisible()) && (i != ENERGY || energyVisible())) out[n++] = i;
+  for(int i=0; i<PAGE_COUNT; ++i)
+    if((i != CONTROL || controlVisible()) && (i != ENERGY || energyVisible()) && (i != CCTV_PAGE || cctvVisible())) out[n++] = i;
   return n;
 }
 uint32_t deviceSignature() {
@@ -3557,6 +3571,112 @@ void playerTap(int x, int y) {
   if(inside(x, y, PL_X, 480, PL_W, 64)) { flash(PL_X, 480, PL_W, 64); playerClose(); return; }
 }
 
+// ---------- the complex CCTV (WALLPAD_PROXY.md 7.7, user 2026-12-12) ----------
+// LANcap checks the complex's CCTV channels at start and every hour and says which answer (CCTV|S|<one mark per channel>:
+// 1 live, 0 no answer, - not checked yet). The sidebar entry is there while a channel is live on this LANcap session; the
+// viewer (full screen, like the player) shows only live channels. Nothing is stored anywhere.
+char cctvLive[CCTV_CHANNELS + 1] = "";   // this LANcap session's marks ("": not said, no CCTV)
+struct CctvViewer { bool open = false, test = false; int ch = 0; uint32_t sig = 0, retryAt = 0, touchedAt = 0; } cv;
+constexpr uint32_t CCTV_VIEW_MAX_MS = 600000;   // no touch for 10 min: the viewer closes (the screen may then sleep)
+bool cctvChannelLive(int ch) { return ch >= 1 && ch <= CCTV_CHANNELS && int(strlen(cctvLive)) >= ch && cctvLive[ch - 1] == '1'; }
+int cctvFirstLive() { for(int c = 1; c <= CCTV_CHANNELS; ++c) if(cctvChannelLive(c)) return c; return 0; }
+bool cctvVisible() { return !demo && lancapLive && cctvFirstLive() > 0; }
+void cctvOpen(int ch) {
+  if(!ch) return;
+  playerClose();
+  cv = CctvViewer(); cv.open = true; cv.ch = ch; cv.touchedAt = millis();
+  cctvView(ch);
+  flashUntil = 0;   // the sidebar's outline does not belong on the picture
+  dirty = true;
+}
+void cctvClose() {
+  if(!cv.open) return;
+  cctvView(0);
+  cv.open = false; dirty = true;
+}
+void lancapCctv(const char* s) {   // CCTV|S|<marks>
+  if(strncmp(s, "S|", 2)) return;
+  s += 2;
+  char m[CCTV_CHANNELS + 1] = "";
+  int k = 0;
+  for(; k < CCTV_CHANNELS && (s[k] == '0' || s[k] == '1' || s[k] == '-'); ++k) m[k] = s[k];
+  m[k] = 0;
+  if(strcmp(m, cctvLive)) { memcpy(cctvLive, m, sizeof(m)); dirty = true; }
+  if(cv.open && !cv.test && !cctvChannelLive(cv.ch)) {   // the channel shown no longer answers: another one, or close
+    const int other = cctvFirstLive();
+    if(other) { cv.ch = other; cctvView(other); } else { cctvClose(); notice("CCTV 카메라가 응답하지 않습니다"); }
+  }
+}
+const char* cctvStateText(const CctvStatus& s) {
+  if(cv.test) return s.lastAt ? "시험 사진" : s.bad ? "사진을 풀지 못했습니다" : "사진을 푸는 중";
+  if(!lancapLive) return "LANcap 연결 없음";
+  if(s.state == CCTV_ENDED) {
+    if(!strcmp(s.end, "gone")) return "카메라가 응답하지 않습니다";
+    if(!strcmp(s.end, "off")) return "LANcap의 CCTV가 꺼져 있습니다";
+    if(!strcmp(s.end, "call")) return "공동현관 통화 중";
+    if(!strcmp(s.end, "busy")) return "보는 기기가 너무 많습니다";
+    if(!strcmp(s.end, "bad")) return "사진을 풀지 못했습니다";
+    return "다시 연결하는 중";   // timeout, or a reason this panel does not know
+  }
+  if(s.state == CCTV_SHOWING) return millis() - s.lastAt < 5000 ? "실시간" : "사진이 늦어지는 중";
+  return millis() - s.askedAt > 15000 ? "응답을 기다리는 중" : "불러오는 중";
+}
+constexpr int CV_X = 744, CV_W = 264, CV_BTN_Y = 136, CV_BTN_STEP = 80;
+void drawCctv() {
+  std::fill(frame, frame + SCREEN_W * SCREEN_H, rgb(0x05070F));
+  const CctvStatus s = cctvStatus();
+  const char* st = cctvStateText(s);
+  int w = 0, h = 0;
+  const uint16_t* px = videoAcquire(w, h);
+  if(px) {   // 352 x 240 (the cameras seen) shown twice as large: 704 x 480
+    blit2x(16 + (704 - 2 * w) / 2, 12 + (576 - 2 * h) / 2, px, w, h, VIDEO_BOX_W);
+    videoRelease();
+  } else centerText(16, 290, 704, st, MUTED);
+  text(CV_X, 24, "단지 CCTV", TEXT, FONT_TITLE);
+  const bool live = s.state == CCTV_SHOWING && millis() - s.lastAt < 5000;
+  circle(CV_X + 6, 86, 5, live ? ACCENT : FAINT);
+  text(CV_X + 20, 74, st, live ? TEXT : MUTED, FONT_CAPTION);
+  int row = 0;
+  for(int c = 1; c <= CCTV_CHANNELS; ++c) {
+    if(!cctvChannelLive(c)) continue;
+    char label[16]; snprintf(label, sizeof(label), "카메라 %d", c);
+    const bool on = c == cv.ch;
+    button(CV_X, CV_BTN_Y + row * CV_BTN_STEP, CV_W, 64, label, on ? ACCENT : WHITE, on ? 256 : 34, on ? ON_ACCENT : TEXT);
+    ++row;
+  }
+  button(CV_X, 480, CV_W, 64, "닫기", WHITE, 34, TEXT);
+}
+void cctvTap(int x, int y) {
+  cv.touchedAt = millis();
+  if(inside(x, y, CV_X, 480, CV_W, 64)) { flash(CV_X, 480, CV_W, 64); cctvClose(); return; }
+  int row = 0;
+  for(int c = 1; c <= CCTV_CHANNELS; ++c) {
+    if(!cctvChannelLive(c)) continue;
+    const int by = CV_BTN_Y + row * CV_BTN_STEP;
+    if(inside(x, y, CV_X, by, CV_W, 64)) {
+      flash(CV_X, by, CV_W, 64);
+      cv.test = false; cv.ch = c; cctvView(c);   // the same channel again: starts again if it had ended
+      return;
+    }
+    ++row;
+  }
+  if(inside(x, y, 16, 12, 704, 576) && !cv.test && cv.ch) cctvView(cv.ch);   // the picture: start again after an end
+}
+void cctvTick() {   // loop: redraw on a new picture or state, start again after a call or a lost view, close when idle
+  if(!cv.open) return;
+  const CctvStatus s = cctvStatus();
+  if(!cv.test && s.state == CCTV_ENDED && (!strcmp(s.end, "call") || !strcmp(s.end, "timeout")) && activeRing < 0 &&
+     !videoStatus().on && millis() - cv.retryAt > 5000) {
+    cv.retryAt = millis(); cctvView(cv.ch);
+  }
+  if(millis() - cv.touchedAt > CCTV_VIEW_MAX_MS || screenPower == SCREEN_OFF) { cctvClose(); return; }
+  if(s.state == CCTV_SHOWING) lastActivity = millis();   // pictures coming: the screen stays awake (up to the 10 min)
+  const char* st = cctvStateText(s);
+  uint32_t sig = videoSeq() * 31u + uint32_t(s.state) * 7u + uint32_t(uintptr_t(st)) + uint32_t(cv.ch) * 131u;
+  for(const char* p = cctvLive; *p; ++p) sig = sig * 3u + uint8_t(*p);
+  if(sig != cv.sig) { cv.sig = sig; dirty = true; }
+}
+
 void renderFrame();
 void render() {
   if(screenPower == SCREEN_OFF) return;   // backlight off: no drawing (dirty stays set; the wake draws once)
@@ -3613,8 +3733,8 @@ void renderFrame() {
     crumbUi(0);
     return;
   }
-  if(pl.open) {   // a recording: full screen
-    drawPlayer();
+  if(pl.open || cv.open) {   // a recording or the CCTV: full screen
+    if(pl.open) drawPlayer(); else drawCctv();
     if(activeRing>=0) drawRingOverlay();
     drawFlash();
     panelPresent();
@@ -3662,6 +3782,7 @@ void tap(int x,int y) {
   if(picker.open) { pickerTap(x, y); return; }
   if(ws.open) { wifiTap(x, y); return; }
   if(pl.open) { playerTap(x, y); return; }
+  if(cv.open) { cctvTap(x, y); return; }
   if(gasConfirm) {
     if(inside(x,y,320,366,180,60)) { flash(320,366,180,60); gasConfirm = false; }
     else if(inside(x,y,524,366,180,60)) {
@@ -3678,6 +3799,7 @@ void tap(int x,int y) {
   if(x<196 && y>=112) {
     int nav[PAGE_COUNT];
     const int count = navPages(nav), k = (y-112)/navStep(count);
+    if(k < count && nav[k] == CCTV_PAGE) { flash(24, 112 + k * navStep(count), 160, 54); cctvOpen(cctvFirstLive()); return; }
     if(k < count) { page = nav[k]; if(page == ENERGY) energyMode = 2; if(page == CALLS) callsPage = 0; }   // the energy tab always opens on 월별 (user 2026-12-11)
     return;
   }
@@ -3753,7 +3875,8 @@ void serialLine(const String& line) {
     if(frame) {   // LCD init failed: the weather task (and its mutex) was never started
       float la, lo; char place[48];
       weatherLocation(la, lo, place, sizeof(place));
-      Serial.printf("NET|loc|%.5f|%.5f|place|%s|share_pending|%s\n", la, lo, place, *pendingShare ? pendingShare : "-");
+      // The location itself is private (AGENTS.md): only whether one is set.
+      Serial.printf("NET|loc|set|%d|place_set|%d|share_pending|%d\n", la != 0 || lo != 0, place[0] != 0, *pendingShare != 0);
     }
     wallpadDiagnose(Serial, WIFI_SSID, false); return;
   }
@@ -3773,6 +3896,8 @@ void serialLine(const String& line) {
                   (unsigned long)v.pictures, (unsigned long)v.damaged, (unsigned long)v.waitedIntra, (unsigned long)v.records,
                   (unsigned long)v.bytes, (unsigned long)v.decodeUs, (unsigned long)v.decodeMaxUs, (unsigned long)v.waitUs,
                   (unsigned long)v.cryptoUs, *v.error ? v.error : "-");
+    Serial.printf("VIDEO|totals_ms|crypto|%lu|pictures|%lu|voice|%lu|voice_frames|%lu|uptime_ms|%lu\n", (unsigned long)v.cryptoMs,
+                  (unsigned long)v.pictureMs, (unsigned long)v.voiceMs, (unsigned long)v.voiceFrames, (unsigned long)millis());
     return;
   }
   if(line=="DEV") {
@@ -3795,8 +3920,39 @@ void serialLine(const String& line) {
   if(line=="ENERGY") { energyDiagnose(); return; }
   if(line.startsWith("ELINE ")) {   // test: an energy line as if LANcap had sent it (CAPS|.., ELOG|.., EDAY|.., ENERGY|..)
     const char* t = l + 6;
+    if(!strncmp(t, "CCTV|", 5)) { lancapCctv(t + 5); Serial.println("CCTV|line|taken"); return; }   // CCTV|S|.. too
     if(!strncmp(t, "CAPS|", 5)) energySetCaps(t + 5); else energyOnLine(t);
     Serial.println("ENERGY|line|taken");
+    return;
+  }
+  if(line=="CCTV") {   // the complex CCTV (WALLPAD_PROXY.md 7.7)
+    const CctvStatus s = cctvStatus();
+    Serial.printf("CCTV|live|%s|visible|%d|open|%d|test|%d|ch|%d|state|%d|end|%s|pictures|%lu|skipped|%lu|size|%ux%u|"
+                  "decode_us|%lu|max_us|%lu|last_ago_ms|%ld\n", *cctvLive ? cctvLive : "-", cctvVisible(), cv.open, cv.test,
+                  cv.ch, int(s.state), *s.end ? s.end : "-", (unsigned long)s.pictures, (unsigned long)s.bad, s.w, s.h,
+                  (unsigned long)s.decodeUs, (unsigned long)s.decodeMaxUs, s.lastAt ? long(millis() - s.lastAt) : -1L);
+    return;
+  }
+  if(line.startsWith("CCTV OPEN ")) {   // test: open the viewer on a channel (as the sidebar entry would)
+    const int ch = int(line.substring(10).toInt());
+    if(cctvChannelLive(ch) && activeRing < 0) { cctvOpen(ch); Serial.println("CCTV|open|requested"); }
+    else Serial.println("CCTV|open|not_live");
+    return;
+  }
+  if(line=="CCTV CLOSE") { cctvClose(); Serial.println("CCTV|closed"); return; }
+  if(line.startsWith("CCTV TEST ")) {   // test: an SD card screenshot (/calls/c<id>.jpg) through the CCTV's JPEG path
+    char path[48]; snprintf(path, sizeof(path), "/calls/c%llu.jpg", strtoull(line.c_str() + 10, nullptr, 10));
+    File f = activeRing < 0 && !videoStatus().on ? SD_MMC.open(path) : File();
+    const size_t n = f ? size_t(f.size()) : 0;
+    uint8_t* buf = n >= 4 && n <= 65536 ? static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM)) : nullptr;
+    const bool ok = buf && f.read(buf, n) == n;
+    if(f) f.close();
+    if(ok) {
+      playerClose();
+      cv = CctvViewer(); cv.open = true; cv.test = true; cv.touchedAt = millis(); dirty = true;
+    }
+    Serial.println(ok && cctvTestJpeg(buf, n) ? "CCTV|test|started" : "CCTV|test|failed");
+    if(buf) heap_caps_free(buf);
     return;
   }
   if(line=="CLIP") { clipDiagnose(); return; }
@@ -3855,6 +4011,7 @@ void serialLine(const String& line) {
     Serial.printf("SOUND|on|%d|tune|%d|volume|%d|cycle_ms|%lu|made_ms|%lu\n", cfg.ringOn, st.tune, st.volume,
                   (unsigned long)soundCycleMs(), (unsigned long)st.madeMs);
     Serial.printf("SOUND|voice|%d|samples|%lu|dropped|%lu\n", st.voice, (unsigned long)st.voiceSamples, (unsigned long)st.voiceDropped);
+    { char d[160]; soundVoiceDebug(d, sizeof(d)); Serial.println(d); }
     return;
   }
   if(line=="PERF") {
@@ -3960,6 +4117,7 @@ void bridgeLine(const char* l, bool fromLancap) {
   else if(fromLancap && !strncmp(l, "HIST|", 5)) { lancapHist(l + 5); return; }
   else if(fromLancap && !strncmp(l, "REC|", 4)) { lancapRec(l + 4); return; }
   else if(fromLancap && !strncmp(l, "ELEVLAST|", 9)) { lancapElevLast(l + 9); return; }
+  else if(fromLancap && !strncmp(l, "CCTV|", 5)) { lancapCctv(l + 5); return; }
   else return;
   if(memcmp(&elevBefore, &elev, sizeof(elev)) || memcmp(&officeBefore, &office, sizeof(office))) dirty = true;
 }
@@ -4112,6 +4270,7 @@ void loop() {
           lancapShown = fresh.connected ? fresh.peer | 1u : 0; wallpadAddr[0] = 0; lancapRssi = 0;
           energyCaps = EnergyCaps{}; energyReq = EnergyRequests{};
           recl = RecLink{}; histWanted = true;   // REC|S says again whether LANcap records; HIST brings what was missed
+          cctvLive[0] = 0;                       // CCTV|S comes again after CAPS (none: no CCTV on this LANcap)
           dirty = true;
           continue;
         }
@@ -4132,7 +4291,7 @@ void loop() {
     if(clipDeleteId && millis() - clipDeleteAt > 300) { clipDeleteTest(clipDeleteId); clipDeleteId = 0; }
     thumbTick(lcLive);
     if(!demo && !lcLive && lancapLive) {
-      lancapLive = false; wallpadAddr[0] = 0; lancapRssi = 0; recl.state = 0;
+      lancapLive = false; wallpadAddr[0] = 0; lancapRssi = 0; recl.state = 0; cctvLive[0] = 0;
       if(!usbBridge()) {
         const bool callLost = elev.pending; const int dir = elev.callDir;
         clearLiveState();
@@ -4234,6 +4393,7 @@ void loop() {
     if(sig != pl.sig) { pl.sig = sig; dirty = true; }
     if(v.playing) lastActivity = millis();
   }
+  cctvTick();
   if(ws.open) {   // scan results, the change in progress (kept here too: under a call screen drawWifi() does not run)
     const uint32_t sig = wifiSignature(wifiSetup());
     if(sig != ws.sig) { ws.sig = sig; dirty = true; }
@@ -4263,7 +4423,7 @@ void loop() {
   }
   if(idleHomePending) {   // dimmed with "home when idle" on
     idleHomePending = false;
-    if(!picker.open && !ws.open && !pl.open && !gasConfirm && page != HOME) { page = HOME; settingsScroll = 0; dirty = true; }
+    if(!picker.open && !ws.open && !pl.open && !cv.open && !gasConfirm && page != HOME) { page = HOME; settingsScroll = 0; dirty = true; }
   }
   // Settings: a drag inside the panel scrolls it; a touch that did not move is a tap when it lifts.
   static bool setDown = false, setMoved = false;

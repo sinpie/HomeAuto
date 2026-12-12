@@ -253,6 +253,15 @@ def icon_parking(p):
     p.line((0.54, 0.52), (0.38, 0.52))
 
 
+def icon_cctv(p):
+    # a security camera on its post: the body tilted down, the lens at its front
+    p.line((0.12, 0.30), (0.70, 0.46), (0.62, 0.72), (0.08, 0.56), closed=True)
+    p.line((0.70, 0.46), (0.88, 0.40), (0.84, 0.70), (0.62, 0.72))
+    p.disc(0.40, 0.51, 0.06)
+    p.line((0.36, 0.64), (0.36, 0.86))
+    p.line((0.20, 0.86), (0.52, 0.86))
+
+
 def icon_power(p):
     p.arc(0.5, 0.54, 0.30, -60, 240)
     p.line((0.5, 0.14), (0.5, 0.48))
@@ -522,7 +531,8 @@ ICONS = [('HOME', icon_home), ('FLAME', icon_flame), ('BELL', icon_bell), ('GEAR
          ('WX_RAIN', wx_rain), ('WX_RAIN_HEAVY', wx_rain_heavy), ('WX_DRIZZLE', wx_drizzle), ('WX_SNOW', wx_snow),
          ('WX_SLEET', wx_sleet), ('WX_BOLT', wx_bolt), ('WX_FOG', wx_fog),
          ('WX_TWILIGHT_RAYS', wx_twilight_rays), ('WX_HORIZON', wx_horizon), ('WX_ARROW_UP', wx_arrow_up),
-         ('WX_ARROW_DOWN', wx_arrow_down), ('SEARCH', icon_search), ('BACKSPACE', icon_backspace), ('SHIFT', icon_shift)]
+         ('WX_ARROW_DOWN', wx_arrow_down), ('SEARCH', icon_search), ('BACKSPACE', icon_backspace), ('SHIFT', icon_shift),
+         ('CCTV', icon_cctv)]
 
 
 def pack4(image):

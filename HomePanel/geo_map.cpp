@@ -11,6 +11,10 @@
 #include "esp_cache.h"
 #include "board_config.h"
 
+// The root certificates that come with the core (mbedTLS's bundle): servers are checked, not trusted blindly.
+extern const uint8_t certBundleStart[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t certBundleEnd[] asm("_binary_x509_crt_bundle_end");
+
 namespace {
 constexpr int TILE = 256, SLOTS = 40;                       // 40 x 128 KB in PSRAM
 constexpr uint32_t RETRY_MS = 10000, MAX_JPEG = 96 * 1024;
@@ -52,7 +56,7 @@ size_t download(const char* url, uint8_t* buf, size_t cap) {
   static bool setUp = false;
   if(!setUp) {
     setUp = true;
-    tls.setInsecure();   // public map images only
+    tls.setCACertBundle(certBundleStart, size_t(certBundleEnd - certBundleStart));
     tls.setHandshakeTimeout(10);
     http.setReuse(true);
     http.setTimeout(8000);
@@ -106,7 +110,7 @@ bool decodePng(const uint8_t* png, size_t n, uint8_t* zbuf, size_t zcap, uint8_t
   for(size_t i = 8; i + 12 <= n; ) {
     const uint32_t len = be32(png + i); const uint8_t* tag = png + i + 4; const uint8_t* d = png + i + 8;
     if(len > n - i - 12) return false;   // also catches huge lengths that would wrap
-    if(!memcmp(tag, "IHDR", 4)) { w = be32(d); h = be32(d + 4); depth = d[8]; type = d[9]; if(d[12]) return false; }
+    if(!memcmp(tag, "IHDR", 4)) { if(len < 13) return false; w = be32(d); h = be32(d + 4); depth = d[8]; type = d[9]; if(d[12]) return false; }
     else if(!memcmp(tag, "PLTE", 4)) { for(uint32_t k = 0; k < len / 3 && k < 256; ++k) { palette[k][0] = d[3*k]; palette[k][1] = d[3*k+1]; palette[k][2] = d[3*k+2]; palette[k][3] = 255; } }
     else if(!memcmp(tag, "tRNS", 4) && type == 3) { for(uint32_t k = 0; k < len && k < 256; ++k) palette[k][3] = d[k]; }
     else if(!memcmp(tag, "IDAT", 4)) { if(zlen + len > zcap) return false; memcpy(zbuf + zlen, d, len); zlen += len; }

@@ -10,6 +10,11 @@
 #include <algorithm>
 #include <Preferences.h>
 
+// The root certificates that come with the core (mbedTLS's bundle): servers are checked, not trusted blindly.
+extern const uint8_t certBundleStart[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t certBundleEnd[] asm("_binary_x509_crt_bundle_end");
+constexpr int HTTP_BODY_MAX = 192 * 1024;   // the forecast is about 30 kB
+
 namespace {
 constexpr uint32_t REFRESH_MS = 30UL * 60 * 1000, RETRY_MS = 2UL * 60 * 1000;
 
@@ -43,12 +48,29 @@ bool httpGet(const char* url, String& body) {
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   bool begun;
   http.setConnectTimeout(8000);
-  if(!strncmp(url, "https://", 8)) { tls.setInsecure(); tls.setHandshakeTimeout(10); begun = http.begin(tls, url); }
-  else begun = http.begin(plain, url);
+  if(!strncmp(url, "https://", 8)) {
+    tls.setCACertBundle(certBundleStart, size_t(certBundleEnd - certBundleStart));
+    tls.setHandshakeTimeout(10); begun = http.begin(tls, url);
+  } else begun = http.begin(plain, url);
   if(!begun) { lastHttpCode = -100; return false; }
   lastHttpCode = http.GET();
-  const bool ok = lastHttpCode == HTTP_CODE_OK;
-  if(ok) body = http.getString();
+  bool ok = lastHttpCode == HTTP_CODE_OK;
+  if(ok) {
+    // At most HTTP_BODY_MAX bytes: a huge or endless answer must not take the memory.
+    const int size = http.getSize();
+    if(size > HTTP_BODY_MAX) { ok = false; lastHttpCode = -101; }
+    else if(size >= 0) body = http.getString();
+    else {   // no length given: read until the server closes, within the limit
+      body = ""; NetworkClient* s = http.getStreamPtr();
+      const uint32_t t0 = millis(); char chunk[512];
+      while(s && (s->connected() || s->available()) && millis() - t0 < 15000) {
+        const int n = s->available() ? s->read(reinterpret_cast<uint8_t*>(chunk), sizeof(chunk)) : 0;
+        if(n <= 0) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+        if(body.length() + n > size_t(HTTP_BODY_MAX)) { ok = false; lastHttpCode = -101; break; }
+        body.concat(chunk, n);
+      }
+    }
+  }
   http.end();
   return ok;
 }
@@ -180,7 +202,8 @@ void startClock() {
   configTzTime(tz, "pool.ntp.org", "time.google.com", "time.cloudflare.com");
 }
 
-int minutesOf(const char* iso) {  // "YYYY-MM-DDTHH:MM"
+int minutesOf(const char* iso) {  // "YYYY-MM-DDTHH:MM" (anything shorter: 0)
+  if(strnlen(iso, 16) < 16) return 0;
   return atoi(iso + 11) * 60 + atoi(iso + 14);
 }
 
@@ -220,7 +243,7 @@ bool fetch() {
   static float dc[WX_DAYS], dmax[WX_DAYS], dmin[WX_DAYS], dp[WX_DAYS], duv[WX_DAYS];
   memset(dc, 0, sizeof(dc)); memset(dmax, 0, sizeof(dmax)); memset(dmin, 0, sizeof(dmin)); memset(dp, 0, sizeof(dp)); memset(duv, 0, sizeof(duv));
   const char* dates[WX_DAYS]; const char* rise[WX_DAYS]; const char* set[WX_DAYS];
-  const int nd = strings(daily, nullptr, "time", dates, WX_DAYS);
+  int nd = strings(daily, nullptr, "time", dates, WX_DAYS);
   numbers(daily, nullptr, "weather_code", dc, WX_DAYS);
   numbers(daily, nullptr, "temperature_2m_max", dmax, WX_DAYS);
   numbers(daily, nullptr, "temperature_2m_min", dmin, WX_DAYS);
@@ -230,6 +253,7 @@ bool fetch() {
   const int nr = strings(daily, nullptr, "sunrise", rise, WX_DAYS);
   const int ns = strings(daily, nullptr, "sunset", set, WX_DAYS);
   for(int i=0; i<nd; ++i) {
+    if(strnlen(dates[i], 10) < 10) { nd = i; break; }   // "YYYY-MM-DD" or the list ends here
     struct tm d = {};
     d.tm_year = atoi(dates[i]) - 1900; d.tm_mon = atoi(dates[i] + 5) - 1; d.tm_mday = atoi(dates[i] + 8); d.tm_hour = 12;
     const time_t noon = mktime(&d);  // fills tm_wday

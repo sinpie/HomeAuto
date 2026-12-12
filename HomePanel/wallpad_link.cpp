@@ -18,6 +18,7 @@
 #include <esp_hosted.h>
 #include <freertos/queue.h>
 #include <Preferences.h>
+#include "driver/jpeg_decode.h"
 
 // Samsung SDS wallpad packets (as observed on this home's bus, 9600 8E1):
 //   a packet starts with a byte >= 0x80; the last byte is the XOR of the
@@ -26,6 +27,7 @@
 // The socket is only written by the command sender: the device commands built by
 // the wallpad*() functions below, one at a time, on explicit request.
 
+static bool lancapSendAny(const char* text);   // below: also RS| lines (bus commands from the builders only)
 namespace {
 // Board Ethernet (vendor ethernet example): IP101 PHY, MDC 31, MDIO 52, reset 51,
 // RMII reference clock input on GPIO50.
@@ -499,7 +501,7 @@ void rsCommandStep() {
     portENTER_CRITICAL(&lock);
     rsWantId = rsCmdId; rsResult = 0; rsResultId = 0;
     portEXIT_CRITICAL(&lock);
-    if(lancapSend(line)) {
+    if(lancapSendAny(line)) {   // the one path for bus commands
       cmdSentAt = now;
       portENTER_CRITICAL(&lock);
       ++shared.command.attempts;
@@ -663,6 +665,10 @@ struct LancapTx { NetworkClient* c; uint32_t seq; const uint8_t* kenc; const uin
 LancapTx* lancapTx = nullptr;                 // set only while a session is authenticated
 LancapStatus lancap = {};
 struct LancapLine { char text[LANCAP_LINE]; };
+uint32_t trustedPeer = 0, trustedAt = 0;      // lancapTask: the LANcap that last authenticated, when its session ended
+struct BadSource { uint32_t ip; uint32_t at; };
+BadSource badSources[4] = {};                 // lancapTask: sources whose handshake failed lately
+int badNext = 0;
 
 void lancapSet(bool connected, uint32_t peer) {
   portENTER_CRITICAL(&lock);
@@ -808,6 +814,14 @@ void lancapTask(void*) {
     unsigned port = 0; char extra = 0;
     const int fields = sscanf(beacon, "LANCAP|1|%u%c", &port, &extra);
     if(!((fields == 1 || (fields == 2 && (extra == '\n' || extra == '\r'))) && port >= 1 && port <= 65535)) continue;
+    // Anyone on the network can send a beacon. For 2 minutes after a session the LANcap that authenticated is the only
+    // one answered, and a source whose handshake failed is not tried again for 60 s: beacons from someone else cannot
+    // keep the panel away from the real LANcap.
+    const uint32_t src = uint32_t(from);
+    if(trustedPeer && src != trustedPeer && millis() - trustedAt < 120000) continue;
+    bool blocked = false;
+    for(const BadSource& b : badSources) if(b.ip == src && millis() - b.at < 60000) blocked = true;
+    if(blocked) continue;
     if(tried && millis() - lastTry < LANCAP_RETRY_MS) continue;      // slow down after a failure or drop
     tried = true; lastTry = millis();
     NetworkClient c;
@@ -815,7 +829,12 @@ void lancapTask(void*) {
     c.setNoDelay(true);
     uint8_t kenc[32], kmac[32];
     lancapRedialFlag = false;   // asked of the session that just ended: this is the new one
-    if(!handshake(c, eventReader, kenc, kmac)) { c.stop(); lancapCount(false, "auth"); lastTry = millis(); continue; }
+    if(!handshake(c, eventReader, kenc, kmac)) {
+      c.stop(); lancapCount(false, "auth"); lastTry = millis();
+      badSources[badNext] = {src, millis() | 1}; badNext = (badNext + 1) % 4;
+      continue;
+    }
+    trustedPeer = src;
     // Empty the command queue before "connected" is published: nothing queued earlier may go out in this
     // session, and a lancapSend() accepted from now on is not wiped.
     lancapRedialFlag = false;
@@ -854,6 +873,7 @@ void lancapTask(void*) {
     }
     rsMode = false; rsState = RS_OFF;   // the bus went with the link (the link task returns to the EW11)
     lancapSet(false, 0);       // first: lancapSend() refuses from here on
+    trustedAt = millis();      // the same LANcap is expected back first
     lancapTx = nullptr;
     xQueueReset(lancapCmdQueue);   // a command that never got out is dropped, not sent later
     c.stop();
@@ -886,6 +906,7 @@ int videoShown = -1, videoHeld = -1;          // buffer indexes (under videoLock
 uint16_t videoW = 0, videoH = 0;
 uint32_t videoPictureSeq = 0;
 VideoStatus video = {};                       // under videoLock
+uint32_t cryptoUsLeft = 0, pictureUsLeft = 0;  // video task: sub-millisecond rests of video.cryptoMs / pictureMs
 
 // ---- LANcap recordings over the same link (WALLPAD_PROXY.md 7.5) ----
 void videoTag(const uint8_t kmac[32], const char* label, uint32_t seq, const uint8_t* ct, size_t n, uint8_t out[32]);
@@ -915,10 +936,24 @@ const uint8_t* vKmac = nullptr;
 uint32_t vUpSeq = 0, playSentSerial = 0, playAskedAt = 0;
 bool playOpen = false;                        // a P went out since the last X or end
 
-// Connect for: a call, a playback, thumbnails. Stay connected also for a thumbnail on the way and for the linger.
+// ---- the complex CCTV over the same link (WALLPAD_PROXY.md 7.7): panel -> LANcap C<ch> (0: stop), LANcap -> panel
+// J<ch>|<JPEG> and Q<ch>|<why> ----
+struct CctvWish { uint8_t ch; uint32_t serial; };
+CctvWish cctvWish = {};                       // under videoLock: the channel the UI wants (serial: every start, change, stop)
+CctvStatus cctvStat = {};                     // under videoLock
+bool cctvShowing = false;                     // under videoLock: CCTV pictures go to the screen
+uint32_t cctvSentSerial = 0, cctvSentAt = 0;  // video task
+bool cctvOpen = false;                        // video task: LANcap is sending (a C<ch> went out, no Q or C0 since)
+int cctvBadRun = 0;                           // video task: pictures in a row that did not decode
+uint8_t* cctvTestBuf = nullptr;               // serial CCTV TEST: a JPEG for the video task to show (PSRAM)
+volatile size_t cctvTestLen = 0;
+constexpr uint32_t CCTV_REPEAT_MS = 30000;    // LANcap ends a view after 120 s without C
+constexpr int CCTV_MAX_W = 704, CCTV_MAX_H = 576;   // larger pictures are refused (halved, these fill the video box)
+
+// Connect for: a call, a playback, thumbnails, the CCTV. Stay connected also for a thumbnail on the way and for the linger.
 bool linkWanted(bool connected) {
   portENTER_CRITICAL(&videoLock);
-  bool w = videoOn || playWish.want || thumbCount > 0 || (connected && thumbAsked);
+  bool w = videoOn || playWish.want || thumbCount > 0 || (connected && thumbAsked) || cctvWish.ch != 0;
   portEXIT_CRITICAL(&videoLock);
   if(w) return true;
   const uint32_t until = linkLingerUntil;
@@ -961,15 +996,28 @@ void thumbFinish(uint8_t how) {   // the T on the link is answered (or given up)
   portEXIT_CRITICAL(&videoLock);
   thumbGot = false;
 }
+void cctvTestStep();
 // Requests from the UI go out from here (the video task owns the socket): between records and while waiting.
 void videoPump() {
+  cctvTestStep();
   if(!vClient) return;
   portENTER_CRITICAL(&videoLock);
   const PlayWish w = playWish;
+  const CctvWish cw = cctvWish;
   const uint32_t next = thumbCount ? thumbQueue[0] : 0;
   const bool live = videoOn, resultWaiting = thumbDoneId != 0;
   portEXIT_CRITICAL(&videoLock);
   playTimeout();
+  // CCTV: a start, change or stop at once; while LANcap sends, C<ch> again every CCTV_REPEAT_MS (not after its Q: a view
+  // that ended starts again only when the UI asks).
+  if(cw.serial != cctvSentSerial || (cw.ch && cctvOpen && millis() - cctvSentAt > CCTV_REPEAT_MS)) {
+    cctvSentSerial = cw.serial;
+    if(cw.ch || cctvOpen) {
+      char t[8]; snprintf(t, sizeof(t), "C%u", unsigned(cw.ch));
+      videoUp(t);   // a failed write: the read fails next and the session ends
+      cctvSentAt = millis(); cctvOpen = cw.ch != 0;
+    }
+  }
   if(w.serial != playSentSerial) {
     playSentSerial = w.serial;
     char t[32];
@@ -1105,14 +1153,116 @@ bool makeThumb() {
       thumbPixels[y * REC_THUMB_W + x] = x < tw && y < th ? videoPixels[target][y * VIDEO_BOX_W + x] : 0;
   return true;
 }
+// ---- CCTV pictures: the P4's JPEG engine (the driver takes turns with the map's and the clip viewer's engines) ----
+jpeg_decoder_handle_t cctvEng = nullptr;
+uint8_t* cctvIn = nullptr; size_t cctvInCap = 0;     // the engine reads aligned DMA memory
+uint8_t* cctvOut = nullptr; size_t cctvOutCap = 0;   // RGB888, grown to the largest picture seen
+// The engine expands Y'CbCr as limited range while a JFIF file is full range (measured for clip.cpp's viewer): each
+// channel is taken back by c * 219 / 255 + 16.
+uint8_t cctvBack[256];
+bool cctvBackReady = false;
+// One JPEG -> a free picture buffer (halved when larger than the video box) -> shown while the CCTV is on screen and
+// this is the channel wanted (ch 0: the serial test's picture).
+bool cctvShow(const uint8_t* jpg, size_t n, int ch) {
+  const uint32_t t0 = micros();
+  int w = 0, h = 0, stride = 0;
+  bool ok = false;
+  do {
+    if(!cctvEng) {
+      jpeg_decode_engine_cfg_t ec = {}; ec.timeout_ms = 200;
+      if(jpeg_new_decoder_engine(&ec, &cctvEng) != ESP_OK) { cctvEng = nullptr; break; }
+    }
+    if(!cctvIn) {
+      jpeg_decode_memory_alloc_cfg_t mi = {}; mi.buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER;
+      cctvIn = static_cast<uint8_t*>(jpeg_alloc_decoder_mem(VIDEO_RECORD_MAX, &mi, &cctvInCap));
+      if(!cctvIn) { cctvInCap = 0; break; }
+    }
+    if(n < 4 || n > cctvInCap) break;
+    memcpy(cctvIn, jpg, n);
+    jpeg_decode_picture_info_t info = {};
+    if(jpeg_decoder_get_info(cctvIn, uint32_t(n), &info) != ESP_OK) break;
+    w = int(info.width); h = int(info.height);
+    if(w < 16 || h < 16 || w > CCTV_MAX_W || h > CCTV_MAX_H) break;
+    const int aw = (w + 15) / 16 * 16, ah = (h + 15) / 16 * 16;
+    const size_t need = size_t(aw) * ah * 3;
+    if(need > cctvOutCap) {
+      if(cctvOut) heap_caps_free(cctvOut);
+      jpeg_decode_memory_alloc_cfg_t mo = {}; mo.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER;
+      cctvOut = static_cast<uint8_t*>(jpeg_alloc_decoder_mem(need, &mo, &cctvOutCap));
+      if(!cctvOut) { cctvOutCap = 0; break; }
+    }
+    jpeg_decode_cfg_t cfg = {};
+    cfg.output_format = JPEG_DECODE_OUT_FORMAT_RGB888; cfg.rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR;
+    cfg.conv_std = JPEG_YUV_RGB_CONV_STD_BT601;
+    uint32_t got = 0;
+    if(jpeg_decoder_process(cctvEng, &cfg, cctvIn, uint32_t(n), cctvOut, uint32_t(cctvOutCap), &got) != ESP_OK) break;
+    stride = got >= size_t(aw) * ah * 3 ? aw : w;   // rows padded to whole blocks, or packed
+    ok = true;
+  } while(false);
+  int target = -1;
+  if(ok) {
+    portENTER_CRITICAL(&videoLock);
+    for(int i = 0; i < VIDEO_BUFFERS; ++i) if(i != videoShown && i != videoHeld) { target = i; break; }
+    portEXIT_CRITICAL(&videoLock);
+  }
+  if(ok && target >= 0 && videoPixels[target]) {
+    if(!cctvBackReady) { for(int c = 0; c < 256; ++c) cctvBack[c] = uint8_t((c * 219 + 127) / 255 + 16); cctvBackReady = true; }
+    const int den = w > VIDEO_BOX_W || h > VIDEO_BOX_H ? 2 : 1, ow = w / den, oh = h / den;
+    uint16_t* o = videoPixels[target];
+    for(int y = 0; y < oh; ++y) {
+      const uint8_t* s = cctvOut + size_t(y * den) * stride * 3;
+      uint16_t* d = o + y * VIDEO_BOX_W;
+      for(int x = 0; x < ow; ++x, s += 3 * den) {   // BGR order: blue first
+        const uint8_t r = cctvBack[s[2]], g = cctvBack[s[1]], b = cctvBack[s[0]];
+        d[x] = uint16_t((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+      }
+    }
+    const uint32_t us = micros() - t0;
+    portENTER_CRITICAL(&videoLock);
+    if(cctvShowing && !videoOn && (ch == 0 || (ch == cctvWish.ch && cctvStat.state != CCTV_ENDED))) {
+      videoShown = target; videoW = uint16_t(ow); videoH = uint16_t(oh);
+      if(++videoPictureSeq == 0) videoPictureSeq = 1;
+      cctvStat.state = CCTV_SHOWING; cctvStat.lastAt = millis() | 1;
+    }
+    ++cctvStat.pictures; cctvStat.w = uint16_t(w); cctvStat.h = uint16_t(h);
+    cctvStat.decodeUs = us; if(us > cctvStat.decodeMaxUs) cctvStat.decodeMaxUs = us;
+    portEXIT_CRITICAL(&videoLock);
+    cctvBadRun = 0;
+    return true;
+  }
+  bool stop = false;
+  portENTER_CRITICAL(&videoLock);
+  ++cctvStat.bad;
+  if(ok) {}   // decoded, but every buffer was busy (the UI holds one, one is shown): this picture is skipped
+  else if(++cctvBadRun >= 5 && ch && ch == cctvWish.ch && cctvStat.state != CCTV_ENDED) {   // nothing decodes: stop asking
+    cctvStat.state = CCTV_ENDED; snprintf(cctvStat.end, sizeof(cctvStat.end), "bad");
+    cctvWish.ch = 0; ++cctvWish.serial; stop = true;
+  }
+  portEXIT_CRITICAL(&videoLock);
+  if(stop) cctvBadRun = 0;
+  return false;
+}
+void cctvTestStep() {   // video task
+  if(!cctvTestLen) return;
+  if(videoMemory()) cctvShow(cctvTestBuf, cctvTestLen, 0);
+  cctvTestLen = 0;
+}
 void playVoice(int side, const uint8_t* p, size_t n) {   // a playback's A (caller) or B (home) record
   if(!voiceDec[side]) return;
+  const uint32_t t0 = micros();
+  uint32_t frames = 0;
   while(n > 0) {
     const int used = g723_pcm_decode(voiceDec[side], p, int(n), voicePcm);
     if(used <= 0) break;
-    p += used; n -= size_t(used);
+    p += used; n -= size_t(used); ++frames;
     soundVoicePush(side, voicePcm, G723_PCM_SAMPLES);
   }
+  static uint32_t usLeft = 0;   // sub-millisecond rest carried over
+  usLeft += micros() - t0;
+  portENTER_CRITICAL(&videoLock);
+  video.voiceFrames += frames; video.voiceMs += usLeft / 1000;
+  portEXIT_CRITICAL(&videoLock);
+  usLeft %= 1000;
 }
 
 void videoTask(void*) {
@@ -1120,6 +1270,7 @@ void videoTask(void*) {
   for(;;) {
     crumbVideo(1);
     playTimeout();
+    cctvTestStep();
     if(!linkWanted(false)) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
     const uint32_t gen = videoGen;
     // Kept only for the recording (the popup was closed) and the clip is over: nothing to reconnect for.
@@ -1153,7 +1304,9 @@ void videoTask(void*) {
     portENTER_CRITICAL(&videoLock);
     video.connected = true; video.error[0] = 0;
     playSentSerial = playWish.want ? playWish.serial - 1 : playWish.serial;   // a wish from before the link: sent now
+    cctvSentSerial = cctvWish.ch && cctvStat.state != CCTV_ENDED ? cctvWish.serial - 1 : cctvWish.serial;   // the same
     portEXIT_CRITICAL(&videoLock);
+    cctvOpen = false; cctvBadRun = 0;
     videoDecoder.reset();   // a new call: wait for its intra picture
     // Keystream: one HMAC context for the session, keyed once (per block only reset/update/finish: about half the
     // SHA-256 work of a fresh HMAC and no allocation; a 70 KB record is ~2200 blocks).
@@ -1197,6 +1350,7 @@ void videoTask(void*) {
       portENTER_CRITICAL(&videoLock);
       ++video.records; video.bytes += n;
       video.waitUs = tCrypto - tWait; video.cryptoUs = tDone - tCrypto;
+      cryptoUsLeft += tDone - tCrypto; video.cryptoMs += cryptoUsLeft / 1000; cryptoUsLeft %= 1000;
       portEXIT_CRITICAL(&videoLock);
       const char t = char(rec[0]);
       if(t == 'S') {   // a call rings (LANcap ends a playback first with Zcall; this is in case it did not)
@@ -1215,6 +1369,28 @@ void videoTask(void*) {
         continue;
       }
       if(videoOn && videoHidden && !clipRecording()) { ended = true; why = ""; break; }   // closed here and the clip is done
+      if(t == 'J') {   // J<ch>|<JPEG>: a CCTV picture
+        if(n < 4 || rec[2] != '|') continue;
+        const int ch = rec[1] - '0';
+        portENTER_CRITICAL(&videoLock);
+        const bool want = cctvShowing && !videoOn && ch >= 1 && ch == cctvWish.ch && cctvStat.state != CCTV_ENDED;
+        portEXIT_CRITICAL(&videoLock);
+        if(want) { crumbVideo(11); cctvShow(rec + 3, n - 3, ch); crumbVideo(12); vTaskDelay(1); }
+        continue;
+      }
+      if(t == 'Q') {   // Q<ch>|<why>: LANcap no longer sends that channel ("stop" answers our own C0 or change)
+        char q[16]; const size_t k = std::min(n - 1, sizeof(q) - 1); memcpy(q, rec + 1, k); q[k] = 0;
+        int ch = -1; char why[10] = "";
+        if(sscanf(q, "%d|%9s", &ch, why) < 1) continue;
+        portENTER_CRITICAL(&videoLock);
+        const bool current = ch == cctvWish.ch;
+        if(current && strcmp(why, "stop") && cctvStat.state != CCTV_ENDED) {
+          cctvStat.state = CCTV_ENDED; snprintf(cctvStat.end, sizeof(cctvStat.end), "%s", *why ? why : "?");
+        }
+        portEXIT_CRITICAL(&videoLock);
+        if(current && strcmp(why, "stop")) cctvOpen = false;   // no more C for it until the UI asks again
+        continue;
+      }
       if(t == 'R' && n >= 2 && n < 64) {   // R<id>|<total s>|<station>|<start s>
         char r[64]; memcpy(r, rec + 1, n - 1); r[n - 1] = 0;
         unsigned long id = 0, total = 0, start = 0; char st[16] = "";
@@ -1287,6 +1463,7 @@ void videoTask(void*) {
       const uint32_t us = micros() - t0;
       portENTER_CRITICAL(&videoLock);
       if(ok) { ++video.pictures; video.decodeUs = us; if(us > video.decodeMaxUs) video.decodeMaxUs = us; }
+      pictureUsLeft += us; video.pictureMs += pictureUsLeft / 1000; pictureUsLeft %= 1000;
       if(r == H263_DAMAGED) ++video.damaged;
       if(r == H263_NEED_INTRA) ++video.waitedIntra;
       if(r == H263_UNSUPPORTED) snprintf(video.error, sizeof(video.error), "unsupported %s", videoDecoder.unsupportedWhat());
@@ -1304,7 +1481,7 @@ void videoTask(void*) {
     }
     playWish.want = false;
     portEXIT_CRITICAL(&videoLock);
-    playOpen = false;
+    playOpen = false; cctvOpen = false;   // a CCTV view still wanted is asked again on the next link
     clipSessionEnd();          // the clip (if any) ends with the session
     mbedtls_md_free(&ksCtx);   // also wipes the keyed pads
     mbedtls_md_free(&upCtx);
@@ -1434,6 +1611,46 @@ VideoStatus videoStatus() {
   portEXIT_CRITICAL(&videoLock);
   return copy;
 }
+void cctvView(int ch) {
+  if(ch < 0 || ch > CCTV_CHANNELS) return;
+  portENTER_CRITICAL(&videoLock);
+  if(ch) {
+    if(ch != cctvWish.ch || cctvStat.state == CCTV_ENDED || cctvStat.state == CCTV_IDLE) {
+      if(ch != cctvWish.ch && cctvShowing && !videoOn) videoShown = -1;   // another camera: not the old one's picture
+      cctvWish.ch = uint8_t(ch); ++cctvWish.serial;
+      cctvStat.ch = uint8_t(ch); cctvStat.state = CCTV_ASKING; cctvStat.end[0] = 0;
+      cctvStat.askedAt = millis(); cctvStat.lastAt = 0;
+    }
+    cctvShowing = true;
+  } else {
+    if(cctvWish.ch) { cctvWish.ch = 0; ++cctvWish.serial; }
+    if(cctvShowing && !videoOn) videoShown = -1;
+    cctvShowing = false;
+    cctvStat.ch = 0; cctvStat.state = CCTV_IDLE; cctvStat.end[0] = 0;
+  }
+  portEXIT_CRITICAL(&videoLock);
+  linkLingerUntil = (millis() + 20000) | 1;   // a C0 still goes out; a quick reopen finds the link up
+  if(videoTaskHandle) xTaskNotifyGive(videoTaskHandle);
+}
+CctvStatus cctvStatus() {
+  portENTER_CRITICAL(&videoLock);
+  const CctvStatus s = cctvStat;
+  portEXIT_CRITICAL(&videoLock);
+  return s;
+}
+bool cctvTestJpeg(const uint8_t* jpeg, size_t n) {
+  if(!videoTaskHandle || !jpeg || n < 4 || n > VIDEO_RECORD_MAX || cctvTestLen) return false;
+  if(!cctvTestBuf) cctvTestBuf = static_cast<uint8_t*>(psramAlloc(VIDEO_RECORD_MAX));
+  if(!cctvTestBuf) return false;
+  memcpy(cctvTestBuf, jpeg, n);
+  portENTER_CRITICAL(&videoLock);
+  if(videoOn) { portEXIT_CRITICAL(&videoLock); return false; }   // never over a call's pictures
+  cctvShowing = true; cctvStat.state = CCTV_ASKING; cctvStat.askedAt = millis(); cctvStat.lastAt = 0;
+  portEXIT_CRITICAL(&videoLock);
+  cctvTestLen = n;
+  xTaskNotifyGive(videoTaskHandle);
+  return true;
+}
 
 void lancapBegin(uint16_t port, const char* keyHex) {
   if(!keyHex || strlen(keyHex) != 64 || port == 0 || lancapQueue) return;
@@ -1459,7 +1676,12 @@ bool lancapPop(char* line, size_t n) {
   return true;
 }
 void lancapRedial() { lancapRedialFlag = true; }
+// Commands for LANcap from the UI. Bus commands (RS|) go only through the builders (rsCommandStep -> lancapSendAny).
 bool lancapSend(const char* text) {
+  if(text && !strncmp(text, "RS|", 3)) return false;
+  return lancapSendAny(text);
+}
+static bool lancapSendAny(const char* text) {
   if(!lancapCmdQueue || !text || !*text || strlen(text) >= size_t(LANCAP_LINE)) return false;
   portENTER_CRITICAL(&lock);
   const bool live = lancap.connected;
