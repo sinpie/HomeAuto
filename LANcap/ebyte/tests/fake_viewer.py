@@ -21,7 +21,11 @@ host, port = arg("--connect", "127.0.0.1"), int(arg("--port", "8893"))
 out = open(arg("--out"), "ab") if arg("--out") else None
 until = time.time() + float(arg("--seconds", "1e9"))
 
-if arg("--stall"):   # --stall T:SEC: a slow pad, small receive buffer, stops reading SEC seconds at T s
+if arg("--rcvbuf"):   # --rcvbuf N: a small receive window, like a microcontroller's TCP stack
+    c = socket.socket(); c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(arg("--rcvbuf"))); c.settimeout(30)
+    if arg("--bind"): c.bind((arg("--bind"), 0))
+    c.connect((host, port))
+elif arg("--stall"):   # --stall T:SEC: a slow pad, small receive buffer, stops reading SEC seconds at T s
     c = socket.socket(); c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192); c.settimeout(10)
     if arg("--bind"): c.bind((arg("--bind"), 0))
     c.connect((host, port))
@@ -63,6 +67,16 @@ def sender(spec):
         time.sleep(float(t)); send_up(rec.encode())
         print(f"{ts()} sent {rec}", flush=True)
 if arg("--send"): threading.Thread(target=sender, args=(arg("--send"),), daemon=True).start()
+# --ota TARGET:BUILD:SIZE:OUT  fetch a pad update with O requests (2 in flight), write it to OUT, print its SHA-256
+OTA = None
+if arg("--ota"):
+    _t, _b, _n, _o = arg("--ota").split(":", 3)
+    OTA = {"t": _t, "b": _b, "size": int(_n), "out": open(_o, "wb"), "next": 0, "got": 0, "busy": 0}
+    def ota_ask():
+        if OTA["next"] < OTA["size"]:
+            ln = min(32768, OTA["size"] - OTA["next"])
+            send_up(f"O{OTA['t']}|{OTA['b']}|{OTA['next']}|{ln}".encode()); OTA["next"] += ln
+    time.sleep(0.3); ota_ask(); ota_ask()
 talking = False; home = 0
 ARR = open(arg("--arrivals"), "w", buffering=1) if arg("--arrivals") else None
 try:
@@ -88,12 +102,21 @@ try:
             if out: out.write(pic); out.flush()
             if "--hashes" in sys.argv: print(f"{ts()} picture {'I' if flags & 1 else 'P'} ts {rts} {len(pic)} B {hashlib.sha256(pic).hexdigest()[:16]}", flush=True)
             elif pics in (1, 10) or pics % 100 == 0: print(f"{ts()} {pics} pictures", flush=True)
-        elif k == b"K": pass
+        elif k == b"K" and len(pt) == 1: pass   # keepalive (K<build>|.. is a pad update piece)
         elif k == b"J":   # a CCTV picture: J<ch>|<JPEG>
             i = pt.index(b"|"); jpg = pt[i + 1:]
             ok_ = jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9"
             print(f"{ts()} cctv {pt[1:i].decode()} {len(jpg)} B {'jpeg' if ok_ else 'NOT-JPEG'} {hashlib.sha256(jpg).hexdigest()[:12]}", flush=True)
             if arg("--jpg"): open(arg("--jpg"), "wb").write(jpg)   # the newest picture (CCTV), overwritten each time
+        elif k == b"K" and OTA:   # a piece of a pad update: K<build>|<offset>|<bytes>
+            i = pt.index(b"|"); j = pt.index(b"|", i + 1); off = int(pt[i + 1:j]); d = pt[j + 1:]
+            OTA["out"].seek(off); OTA["out"].write(d); OTA["got"] += len(d)
+            if OTA["got"] >= OTA["size"]:
+                OTA["out"].close(); print(f"{ts()} ota done {OTA['got']} B in {pt[1:i].decode()}", flush=True)
+            else: ota_ask()
+        elif k == b"Y":
+            print(f"{ts()} Y {pt[1:].decode(errors='replace')}", flush=True)
+            if OTA and pt.endswith(b"|busy"): OTA["next"] -= 0; time.sleep(0.2)
         elif k == b"A":
             audio += 1
             if audio <= 3 or audio % 20 == 0: print(f"{ts()} voice {audio}: {len(pt) - 1} B {pt[1:9].hex()}", flush=True)

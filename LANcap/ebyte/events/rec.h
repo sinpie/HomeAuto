@@ -9,6 +9,7 @@ struct conn;
 struct vconn;
 
 void rec_init(void);
+const char *rec_dir(void);       /* REC_DIR (pad updates keep their files under it, padota.c) */
 int rec_on(void);                 /* REC=1 and the storage is there */
 long long rec_id(void);           /* the call being recorded (0 = none) */
 void rec_start(const char *station, long long epoch);

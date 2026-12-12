@@ -11,6 +11,7 @@
 #include "hist.h"
 #include "pages.h"
 #include "cctv.h"
+#include "padota.h"
 #include "rec.h"
 #include "rs485.h"
 #include "poll.h"
@@ -362,6 +363,11 @@ void status_text(struct buf *o)
 		cctv_status(cc, sizeof cc);
 		if (strncmp(cc, "off (no", 7))
 			buf_addf(o, "cctv: %s\n", cc);
+		{
+			char po[200];
+			padota_status(po, sizeof po);
+			buf_addf(o, "pad updates: %s\n", po);
+		}
 	}
 	if (rs485_on()) {
 		char rs[400];

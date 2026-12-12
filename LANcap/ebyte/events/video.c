@@ -4,6 +4,7 @@
 #include "video.h"
 #include "rec.h"
 #include "cctv.h"
+#include "padota.h"
 #include "capture.h"
 #include "crypto.h"
 #include "door.h"
@@ -641,6 +642,8 @@ void vconn_read(struct vconn *v)   /* viewer -> LANcap records (stage 2: the pan
 			rec_viewer(v, pt, cl);
 		else if (pt[0] == 'C')   /* CCTV (cctv.c) */
 			cctv_viewer(v, pt, cl);
+		else if (pt[0] == 'O')   /* a piece of a pad update (padota.c) */
+			padota_viewer(v, pt, cl);
 	}
 }
 

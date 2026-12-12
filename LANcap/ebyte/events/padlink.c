@@ -1,5 +1,6 @@
 /* Panel links (header of lancap-events: "Discovery", "Security", lines v1/v2). */
 #include "padlink.h"
+#include "padota.h"
 #include "hist.h"
 #include "pages.h"
 #include "cctv.h"
@@ -389,6 +390,7 @@ static void conn_new(struct pend *p, const unsigned char np[8])
 	padx_caps(c);
 	rec_hello(c);   /* REC|S (no line when REC=0: the pad records by itself) */
 	cctv_hello(c);  /* CCTV|S (no line when CCTV is off) */
+	padota_hello(c);   /* OTA|S per target (no lines without the card) */
 	char l[96];
 	if (wallpad_known()) {
 		snprintf(l, sizeof l, "WALLPAD|%s", WALLPAD);

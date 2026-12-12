@@ -110,6 +110,7 @@ static void be32(unsigned char *p, uint32_t v)
 }
 
 int rec_on(void) { return on && ready; }
+const char *rec_dir(void) { return dir; }
 long long rec_id(void) { return wfd >= 0 ? cur.id : 0; }
 
 static void path_of(long long id, char *o, size_t n)

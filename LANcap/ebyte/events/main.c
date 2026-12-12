@@ -12,6 +12,7 @@
 #include "padx.h"
 #include "pages.h"
 #include "cctv.h"
+#include "padota.h"
 #include "rec.h"
 #include "rs485.h"
 #include "persist.h"
@@ -457,6 +458,7 @@ int main(int argc, char **argv)
 		relay_tick();
 		rs485_tick();
 		rec_tick();
+		padota_tick();   /* looks at the update files every 5 s */
 		cctv_tick();   /* every pass: a picture's request goes out on time (it starts it itself) */
 		if (lk_fd() < 0 && RELAY_ON && *call_links())   /* the relay's events (EP) may come before any command */
 			lk_open();

@@ -289,6 +289,37 @@ line 'REC|D|' pad1.txt | grep -q "^REC|D|$ID|ok\$" && line 'REC|D|' pad2.txt | g
 line 'REC|D|' pad2.txt | grep -q '^REC|D|5|fail$' && ! line 'REC|D|' pad1.txt | grep -q '|fail' && pass "an unknown id: fail, to the asker only" || fail "delete of an unknown id"
 line 'REC|S|' pad1.txt | tail -1 | grep -q '^REC|S|ok|2|' && pass "REC|S follows (2 recordings left)" || fail "REC|S: $(line 'REC|S|' pad1.txt | tail -1)"
 [ -e "$T/rec/1001.pad" ] && pass "a file that is not a recording is left alone" || fail "the other file is gone"
+echo "== pad updates (REC_DIR/app: tab and p4)"
+mkdir -p "$T/rec/app"
+head -c 200000 /dev/urandom > "$T/rec/app/tab-123.bin"
+SHA=$(sha256sum "$T/rec/app/tab-123.bin" | cut -c1-64)
+echo "123|200000|$SHA|1.2.3 test" > "$T/rec/app/tab.txt.tmp"; mv "$T/rec/app/tab.txt.tmp" "$T/rec/app/tab.txt"
+head -c 1000 /dev/urandom > "$T/rec/app/p4-77.bin"; echo "77|999|$SHA|wrong size" > "$T/rec/app/p4.txt"
+sleep 6
+line 'OTA|S|tab|' pad1.txt | tail -1 | grep -q "^OTA|S|tab|123|200000|1.2.3 test\$" && pass "a connected pad gets OTA|S|tab when the file comes" || fail "OTA|S|tab: $(line 'OTA|S|tab|' pad1.txt | tr '\n' ' ')"
+[ "$(line 'OTA|H|tab|1|' pad1.txt | tail -1 | cut -d'|' -f5)$(line 'OTA|H|tab|2|' pad1.txt | tail -1 | cut -d'|' -f5)" = "$SHA" ] && pass "the SHA-256 in two OTA|H lines" || fail "H lines: $(line 'OTA|H|' pad1.txt | tr '\n' ' ')"
+line 'OTA|S|p4|' pad2.txt | tail -1 | grep -q '^OTA|S|p4|0|0|-$' && pass "p4: a file of another size is not offered" || fail "OTA|S|p4: $(line 'OTA|S|p4|' pad2.txt | tr '\n' ' ')"
+grep -q 'line too long' "$T/ev.log" && fail "a line too long for the pads: $(grep -m1 'line too long' "$T/ev.log")" || pass "every OTA line fits the 63-byte pad line"
+ip netns exec rc_box python3 "$HERE/tests/fake_viewer.py" --connect 127.0.0.1 --bind 127.0.0.5 --seconds 8 --ota "tab:123:200000:$T/got.bin" >"$T/vo.txt" 2>&1
+grep -q 'ota done 200000 B in 123' "$T/vo.txt" && [ "$(sha256sum "$T/got.bin" | cut -c1-64)" = "$SHA" ] && pass "the whole file arrives in pieces, same SHA-256" || fail "download: $(grep -v picture "$T/vo.txt" | tail -3)"
+V 127.0.0.6 3 '0.3:Otab|999|0|100,0.2:Otab|123|200000|10,0.2:Otab|123|0|40000,0.2:O../x|123|0|1,0.2:Otab|12a|0|1,0.2:Op4|77|0|10' >"$T/vb.txt" 2>&1
+grep -q ' Y 999|gone' "$T/vb.txt" && pass "another build: Y|gone" || fail "no Y999|gone"
+[ "$(grep -c ' Y 123|range' "$T/vb.txt")" = 2 ] && pass "offset at the end, len over 32768: Y|range" || fail "range: $(grep ' Y ' "$T/vb.txt" | tr '\n' ' ')"
+grep -q ' Y 77|gone' "$T/vb.txt" && pass "p4 not offered: Y|gone" || fail "p4: $(grep ' Y ' "$T/vb.txt" | tr '\n' ' ')"
+[ "$(grep -c ' Y ' "$T/vb.txt")" = 4 ] && pass "a bad target or build gets no answer (nothing for a file name)" || fail "answers: $(grep ' Y ' "$T/vb.txt" | tr '\n' ' ')"
+P=$(LANCAP_CTL_SOCKET="$T/ctl.sock" ip netns exec rc_box ${CTL_CMD:-true} status 2>/dev/null | grep '^pad updates:')
+echo "$P" | grep -q '^pad updates: tab 123; p4 none; 7 pieces (0 MB) sent, 4 refused$' && pass "status: $P" || fail "status: $P"
+# a fetch right after the txt changed (before the 5 s look): the new offer must still reach the idle pads
+cp "$T/rec/app/tab-123.bin" "$T/rec/app/tab-124.bin"
+echo "124|200000|$SHA|1.2.4 test" > "$T/rec/app/tab.txt.tmp"; mv "$T/rec/app/tab.txt.tmp" "$T/rec/app/tab.txt"
+V 127.0.0.7 2 '0.2:Otab|123|0|100' >"$T/vg.txt" 2>&1
+grep -q ' Y 123|gone' "$T/vg.txt" && pass "a fetch of the old build right after the change: Y|gone" || fail "old build after change: $(grep ' Y ' "$T/vg.txt")"
+sleep 6
+line 'OTA|S|tab|' pad1.txt | tail -1 | grep -q '^OTA|S|tab|124|200000|1.2.4 test$' && pass "the change noticed by that fetch still reaches the idle pads" || fail "new offer lost: $(line 'OTA|S|tab|' pad1.txt | tail -2 | tr '\n' ' ')"
+rm -f "$T/rec/app/tab.txt"; sleep 6
+line 'OTA|S|tab|' pad1.txt | tail -1 | grep -q '^OTA|S|tab|0|0|-$' && pass "the txt removed: OTA|S|tab|0 to the pads" || fail "after removal: $(line 'OTA|S|tab|' pad1.txt | tail -1)"
+rm -rf "$T/rec/app"
+
 S=$(LANCAP_CTL_SOCKET="$T/ctl.sock" ip netns exec rc_box ${CTL_CMD:-true} status 2>/dev/null | grep '^rec:')
 echo "$S" | grep -q '^rec: ok, none on .*; 2 recording(s), .*; idle; 2 made, 1 removed for room, [0-9]* played, 0 playing now$' && pass "lancap-ctl status names the recordings" || fail "status: $S"
 N=0; for m in $BOX_MACS; do N=$((N + $(grep -c "^[0-9:.]* $m >" "$T/wp.txt" "$T/srv.txt" | awk -F: '{s+=$2} END {print s+0}'))); done
