@@ -19,41 +19,32 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import com.homepanel.tab.core.CallLog
-import com.homepanel.tab.core.Config
 import com.homepanel.tab.core.PanelController
 import com.homepanel.tab.core.PanelHost
-import com.homepanel.tab.core.SkyCache
-import com.homepanel.tab.link.LancapLink
 import com.homepanel.tab.link.VideoLink
-import com.homepanel.tab.link.WallpadLink
 import com.homepanel.tab.ui.DrawStats
-import com.homepanel.tab.ui.MapView
 import com.homepanel.tab.ui.MoonRender
 import com.homepanel.tab.ui.Painter
 import com.homepanel.tab.ui.PanelScreen
 import com.homepanel.tab.ui.Screens
-import com.homepanel.tab.weather.MapTiles
-import com.homepanel.tab.weather.Weather
 
 // The tablet panel. The screen stays on (bright after a touch, dark one minute after the last one); the panel's
 // state lives in PanelController, polled every 250 ms on this (main) thread. The links and the weather run on their
 // own threads and hand over snapshots only.
 class MainActivity : ComponentActivity(), PanelHost {
-    private lateinit var controller: PanelController
-    private lateinit var debug: DebugServer
-    private lateinit var map: MapView
+    private val core by lazy { PanelCore.get(application) }   // the links and the panel's state: they outlive this activity
+    private val controller get() = core.controller
+    private val map get() = core.map
     private var painter: Painter? = null
     private val loop = Handler(Looper.getMainLooper())
     private var multicast: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var ticks = 0
-    private val framePosted = java.util.concurrent.atomic.AtomicBoolean(false)
     private val tick = object : Runnable { override fun run() {
         // a touch's flash ring is drawn for 160 ms: redraw once it is over, or it stays until the next change
         painter?.let { if (it.flash != null && System.currentTimeMillis() > it.flashUntil) controller.invalidate() }
         controller.tick()
-        if (++ticks % 8 == 0 && !(controller.pickerOpen && map.searchOpen)) hideBars()   // the keyboard brings the bars back
+        if (++ticks % 8 == 0 && !(controller.pickerOpen && map.searchOpen) && barsShown()) hideBars()   // the keyboard brings the bars back
         loop.postDelayed(this, 250)
     } }
     // Started after boot the display may already be asleep, and setTurnScreenOn alone did not wake it (SM-T500):
@@ -64,6 +55,8 @@ class MainActivity : ComponentActivity(), PanelHost {
         if (pm.isInteractive) return
         pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "homepanel:wake").acquire(3000)
     }
+    /** They come back with the keyboard or a dialog: looked at every 2 s, hidden again only when they are there. */
+    private fun barsShown() = androidx.core.view.ViewCompat.getRootWindowInsets(window.decorView)?.isVisible(WindowInsetsCompat.Type.statusBars()) != false
     private fun hideBars() = WindowInsetsControllerCompat(window, window.decorView).apply {
         hide(WindowInsetsCompat.Type.systemBars())
         systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -83,33 +76,15 @@ class MainActivity : ComponentActivity(), PanelHost {
         // (held only while needed: PanelController.lowLatency)
         wifiLock = getSystemService(WifiManager::class.java)?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "bus")?.apply { setReferenceCounted(false); acquire() }
 
-        val config = Config(getSharedPreferences("panel", MODE_PRIVATE))
-        val net = AndroidNet(this)
-        val weather = Weather(net, config)
-        val tiles = MapTiles { controller.invalidate() }.also { mapTiles = it }
-        map = MapView(tiles)
-        val calls = CallLog(java.io.File(filesDir, "calls").apply { mkdirs() }).apply { load() }
-        // a new video picture: redraw on the main thread at once (at most one redraw waiting)
-        val video = VideoLink(micAllowed = {
-            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
-                ::controller.isInitialized && controller.talk != PanelController.Talk.NONE   // answered here (security review 2026-12-12)
-        }) {
-            if (framePosted.compareAndSet(false, true)) loop.post { framePosted.set(false); controller.refresh() }
-        }
         // the microphone is used only while this panel has a lobby door call (VideoLink); asked once here, as the call
         // screen has no time for a permission dialog
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
-        // recordings kept on LANcap, played over a link of their own; a picture or a thumbnail redraws like a call's
-        val recPlayer = com.homepanel.tab.link.RecPlayer({ if (framePosted.compareAndSet(false, true)) loop.post { framePosted.set(false); controller.refresh() } }) { id, b, why ->
-            controller.recThumbArrived(id, b, why); loop.post { controller.refresh() }
-        }
-        controller = PanelController(WallpadLink(net), LancapLink(net), weather, SkyCache(), config, this, calls, video, java.io.File(filesDir, "energy_months.txt"), recPlayer)
+        core.host = this; core.debugLine = { debugLine(it) }
+        val config = controller.config
         config.migrateChime(); chime.customFile = ringFile; chime.tune = config.chimeTune; chime.volume = config.chimeVolume; chime.warm()
-        com.homepanel.tab.link.VideoLink.talkGain = (config.talkVolume / 100f).let { it * it }
-        debug = DebugServer { line -> debugLine(line) }
-        debug.start()
-        controller.start()
+        VideoLink.talkGain = (config.talkVolume / 100f).let { it * it }
+        core.start()
         val moon = MoonRender(assets)
         setContent {
             val measurer = rememberTextMeasurer(cacheSize = 512)
@@ -122,13 +97,12 @@ class MainActivity : ComponentActivity(), PanelHost {
     private fun screensFor(p: Painter) = screens ?: Screens(p, controller, map).also { screens = it }
 
     override fun onResume() { super.onResume(); controller.resumed(); loop.removeCallbacks(tick); loop.post(tick) }
-    override fun onPause() { loop.removeCallbacks(tick); chime.stop(); super.onPause() }   // the tick starts it again on resume
+    override fun onPause() { loop.removeCallbacks(tick); chime.stop(); core.recPlayer.close(); super.onPause() }   // the tick starts it again on resume
     override fun onDestroy() {
         leaveSetupWifi(); multicast?.release(); wifiLock?.release(); super.onDestroy()
+        if (core.host === this) { core.host = null; core.debugLine = null }
         // The links, the weather and the debug port run on threads that have no stop. Finished for good (Back on this
-        // root screen): end the process, so a relaunch does not start a second LANcap link (the two would replace each
-        // other at LANcap over and over), a second EW11 connection and a debug port that cannot bind.
-        // (Configuration changes do not recreate this activity: see configChanges in the manifest.)
+        // root screen): end the process. Made again by Android: the next activity goes on with the same PanelCore.
         if (isFinishing) android.os.Process.killProcess(android.os.Process.myPid())
     }
 
@@ -137,7 +111,7 @@ class MainActivity : ComponentActivity(), PanelHost {
         val v = if (percent <= 0) 0.004f else percent.coerceAtMost(100) / 100f
         window.attributes = window.attributes.apply { screenBrightness = v }
     }
-    override fun bridgeOut(line: String) = debug.broadcast(line)
+    override fun bridgeOut(line: String) = core.debug.broadcast(line)
     private val chime = Chime { resources.openRawResource(R.raw.ring).use { it.readBytes() } }
     override fun ringtone(on: Boolean) = chime.set(on)
     // The user's own ringtone: picked with the system's file picker (no storage permission needed), copied into the
@@ -200,8 +174,6 @@ class MainActivity : ComponentActivity(), PanelHost {
         try { cm.requestNetwork(request, cb) }
         catch (e: Exception) { android.util.Log.w("HomePanel", "setup wifi requestNetwork", e); setupRequest = null; controller.wifi.setupNetwork(null) }
     }
-    private var mapTiles: MapTiles? = null
-    override fun pickerClosed() { mapTiles?.release() }
     private var wifiLockHeld = true
     override fun lowLatency(on: Boolean) {
         if (on == wifiLockHeld) return
@@ -232,6 +204,19 @@ class MainActivity : ComponentActivity(), PanelHost {
         try { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) } catch (_: Exception) {}
     }
 
+    /** CIPHER: the library's record cipher against javax.crypto's (same bytes for many lengths), and the time of both for a 20 kB record. */
+    private fun cipherTest(): List<String> {
+        val rnd = java.util.Random(7); val ke = ByteArray(32).also { rnd.nextBytes(it) }; val km = ByteArray(32).also { rnd.nextBytes(it) }
+        val a = com.homepanel.tab.link.VideoLink.RecordCipher(ke, km); val b = com.homepanel.tab.link.VideoLink.RecordCipher(ke, km, native = false)
+        var bad = 0; var n = 0
+        for (len in (1..200) + listOf(511, 512, 513, 4095, 20000, 65537)) for (seq in longArrayOf(1, 0x1234567, 0xFEDCBA98)) {
+            val pt = ByteArray(len).also { rnd.nextBytes(it) }
+            ++n; if (!a.seal(pt, seq).contentEquals(b.seal(pt, seq))) ++bad
+        }
+        val pt = ByteArray(20000)
+        fun us(c: com.homepanel.tab.link.VideoLink.RecordCipher): Long { repeat(20) { c.seal(pt, 1) }; val t = System.nanoTime(); repeat(20) { c.seal(pt, 1) }; return (System.nanoTime() - t) / 20_000 }
+        return listOf("CIPHER|checked|$n|different|$bad|native_us|${us(a)}|java_us|${us(b)}")
+    }
     private fun debugLine(line: String): List<String> {
         val p = painter
         val parts = line.split('|')
@@ -248,6 +233,8 @@ class MainActivity : ComponentActivity(), PanelHost {
                 (r ?: emptyList()).sortedBy { it.frequency }.map { "WIFISCAN|${it.SSID.replace('|', ' ')}|${it.frequency}|${it.level}|${(now - it.timestamp / 1000) / 1000}|${it.capabilities}" } +
                     "WIFISCAN|done|results|${r?.size ?: -1}|scan_started|$started"
             }
+            line == "RECREATE" -> { loop.post { recreate() }; listOf("OK") }   // test: Android making the activity again
+            line == "CIPHER" -> cipherTest()
             line == "PERF" -> {
                 val rt = Runtime.getRuntime()
                 val r = listOf("PERF|draw_us|${DrawStats.lastUs}|max|${DrawStats.maxUs}|frames|${DrawStats.frames}",

@@ -11,6 +11,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.SystemClock
 import android.util.Log
 import java.io.DataInputStream
 import java.io.File
@@ -87,6 +88,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
 
         /** The platform's decoder unless avoided (VIDEOSOFT, or it gave no pictures); the app's where the platform has
          *  none. Null: neither. */
+        const val MIC_RETRY_MS = 1000L
         internal fun newDecoder(size: Pair<Int, Int>, avoidPlatform: Boolean): PictureDecoder? {
             if (!avoidPlatform) try { return PlatformDecoder(size) } catch (e: Exception) { Log.w(TAG, "video: $e, using the app's decoder") }
             return if (NativeCodecs.loaded) AppDecoder(size) else null
@@ -131,14 +133,18 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
 
     /** One link's record keys as HMAC-SHA256 instances made once (a record of a picture has ~150 keystream blocks):
      *  LANcap -> panel records open with keystream "V" and tag "VID|", panel -> LANcap records seal with "U" / "VUP|".
-     *  Not thread-safe: one per thread. */
-    class RecordCipher(kenc: ByteArray, kmac: ByteArray) {
+     *  Not thread-safe: one per thread. The library does it (record.c); without it (PC tests) javax.crypto, the same
+     *  bytes (native = false asks for that one: the CIPHER debug line compares the two). */
+    class RecordCipher(kenc: ByteArray, kmac: ByteArray, native: Boolean = true) {
+        private val encState = IntArray(16); private val macState = IntArray(16)
+        private val fast = native && NativeCodecs.loaded && NativeCodecs.recKey(kenc, encState) == 1 && NativeCodecs.recKey(kmac, macState) == 1
         private val enc = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(kenc, "HmacSHA256")) }
         private val mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(kmac, "HmacSHA256")) }
         private val block = ByteArray(32)
         private fun Mac.be4(v: Long) { update((v shr 24).toByte()); update((v shr 16).toByte()); update((v shr 8).toByte()); update(v.toByte()) }
         /** dst[dstOff ..] = src[srcOff until srcOff + n] xor keystream; block b = HMAC(kenc, prefix seq b). */
         private fun xorStream(prefix: Char, seq: Long, src: ByteArray, srcOff: Int, n: Int, dst: ByteArray, dstOff: Int) {
+            if (fast) { check(NativeCodecs.recXor(encState, prefix.code, seq.toInt(), src, srcOff, dst, dstOff, n) == 1); return }
             var b = 0
             while (b * 32 < n) {
                 enc.update(prefix.code.toByte()); enc.be4(seq); enc.be4(b.toLong()); enc.doFinal(block, 0)
@@ -148,6 +154,10 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
         }
         /** HMAC(kmac, label seq data[off until off + n]) into block. */
         private fun tag(label: String, seq: Long, data: ByteArray, off: Int, n: Int) {
+            if (fast) {
+                check(NativeCodecs.recTag(macState, label.fold(0) { a, c -> (a shl 8) or c.code }, seq.toInt(), data, off, n, block) == 1)
+                return
+            }
             for (c in label) mac.update(c.code.toByte())
             mac.be4(seq); mac.update(data, off, n); mac.doFinal(block, 0)
         }
@@ -196,7 +206,12 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
     @Volatile var clipState = "-"; private set            // -, on, ok, novoice (no sound track), nopicture, failed:<why>, ...
     @Volatile var clipEncoder = "-"; private set
     @Volatile private var recorder: CallRecorder? = null
+    /** The link broke off (not ended by LANcap, not stopped here): worth another try while the call goes on. */
+    @Volatile var broken = false; private set
     @Volatile private var gen = 0
+    private val genLock = Any()
+    /** Runs block only while run g is the current one (start/stop cannot come in between). */
+    private inline fun mine(g: Int, block: () -> Unit): Boolean = synchronized(genLock) { if (g == gen) { block(); true } else false }
     @Volatile private var socket: Socket? = null
     private val random = SecureRandom()
 
@@ -205,7 +220,8 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
     fun start(host: String, port: Int, keyHex: String, clipTo: File? = null) {
         stop()
         val key = keyHex.trim().let { if (it.length == 64) fromHex(it) else null } ?: run { state = State.FAILED; endReason = "key"; return }
-        val g = ++gen
+        val g = synchronized(genLock) { ++gen }
+        broken = false
         frame = null; frames = 0; capture = null; station = ""; endReason = ""
         decoderKind = "-"; noPicture = 0; voiceIn = 0; voiceOut = 0; mic = "-"
         state = State.CONNECTING
@@ -215,10 +231,9 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
         Thread({ run(g, host, port, key, rec) }, "video").apply { isDaemon = true; start() }
     }
     fun stop() {
-        gen++
+        synchronized(genLock) { gen++; if (state == State.CONNECTING || state == State.LIVE) state = State.IDLE }
         try { socket?.close() } catch (_: Exception) {}
         socket = null
-        if (state == State.CONNECTING || state == State.LIVE) state = State.IDLE
     }
     fun active() = state == State.CONNECTING || state == State.LIVE
     /** A clip of this call is still being recorded (the link should run on until it ends). */
@@ -228,10 +243,10 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
         val sock = Socket()
         var decoder: PictureDecoder? = null
         var voice: VoicePlayer? = null
-        var talking = false
+        val mic1 = Mic()
         val linkUp = AtomicBoolean(true)                 // the talk thread runs while this is set
         var kenc = ByteArray(0); var kmac = ByteArray(0)
-        fun end(st: State, why: String) { if (g == gen) { endReason = why; state = st } }
+        fun end(st: State, why: String) { mine(g) { endReason = why; state = st } }
         try {
             socket = sock
             if (g != gen) return
@@ -241,8 +256,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
             val out = sock.getOutputStream()
             val keys = try { handshake(input, out, key, random) } catch (e: Refused) { return end(State.FAILED, e.why) }
             kenc = keys.first; kmac = keys.second
-            if (g != gen) return
-            state = State.LIVE
+            if (!mine(g) { state = State.LIVE }) return
             sock.soTimeout = SILENT_MS
             val cipher = RecordCipher(kenc, kmac)
             var body = ByteArray(4096)
@@ -250,6 +264,7 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
             var wantIntra = true
             var avoidPlatform = forceAppDecoder
             var noDecoder = false
+            var decoderFails = 0
             var platformSilent = 0                   // pictures in a row the platform decoder gave nothing for
             while (g == gen) {
                 val len = input.readInt()
@@ -275,7 +290,16 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
                             decoderKind = decoder.kind
                             platformSilent = 0
                         }
-                        val bmp = decoder.decode(pic)
+                        val bmp = try { decoder.decode(pic) } catch (e: Exception) {
+                            // a decoder that fails (MediaCodec gives up after an error) does not take the call with it:
+                            // the app's own decoder goes on from the next intra picture
+                            Log.w(TAG, "video: ${decoder.kind} failed: $e")
+                            try { decoder.release() } catch (_: Exception) {}
+                            decoder = null; ++noPicture; wantIntra = true
+                            if (avoidPlatform || !NativeCodecs.loaded) { if (++decoderFails >= 5) { noDecoder = true; decoderKind = "none" } }
+                            avoidPlatform = true
+                            continue
+                        }
                         if (bmp == null) ++noPicture
                         if (decoder is PlatformDecoder) {
                             // a platform decoder that takes the pictures but gives none back (2 s): the app's instead
@@ -300,21 +324,22 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
                         voice?.let { voiceIn += it.play(pt, 1, rec) }
                         // the microphone only when the user answered on this panel (and allowed it): asked again on the
                         // next voice record until then, so a voice before the answer does not open it
-                        if (!talking) {
+                        // (and after a microphone error, MIC_RETRY_MS later: one read error must not mute the whole call)
+                        if (!mic1.running && SystemClock.elapsedRealtime() >= mic1.notBefore) {
                             if (!micAllowed()) mic = "not_allowed"
-                            else { talking = true; mic = ""; val ke = kenc.copyOf(); val km = kmac.copyOf()
-                                Thread({ talk(g, linkUp, out, ke, km, rec) }, "talk").apply { isDaemon = true; start() } }
+                            else { mic1.running = true; mic = ""; val ke = kenc.copyOf(); val km = kmac.copyOf()
+                                Thread({ talk(g, linkUp, out, ke, km, rec, mic1) }, "talk").apply { isDaemon = true; start() } }
                         }
                     }
                     else -> {}   // K keepalive
                 }
             }
         } catch (e: Exception) {
-            if (g == gen) end(if (state == State.LIVE) State.ENDED else State.FAILED, e.javaClass.simpleName)
+            mine(g) { broken = true; endReason = e.javaClass.simpleName; state = if (state == State.LIVE) State.ENDED else State.FAILED }
         } finally {
             linkUp.set(false)
             try { sock.close() } catch (_: Exception) {}
-            decoder?.release()
+            try { decoder?.release() } catch (_: Exception) {}
             voice?.release()
             rec?.finish()   // the clip ends with the link (or ended at CLIP_MS)
             kenc.fill(0); kmac.fill(0)
@@ -322,9 +347,12 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
         }
     }
 
+    /** This link's microphone: one talk thread at a time; seq goes on over a restart (LANcap takes each number once). */
+    private class Mic { @Volatile var running = false; @Volatile var notBefore = 0L; @Volatile var seq = 1L }
+
     /** Microphone -> G.723.1 -> panel -> LANcap records, while linkUp (this link's receive thread runs). Runs on its own
      *  thread with copies of the keys; writes only whole records (the receive thread never writes after AUTH). */
-    private fun talk(g: Int, linkUp: AtomicBoolean, out: java.io.OutputStream, kenc: ByteArray, kmac: ByteArray, clipRec: CallRecorder?) {
+    private fun talk(g: Int, linkUp: AtomicBoolean, out: java.io.OutputStream, kenc: ByteArray, kmac: ByteArray, clipRec: CallRecorder?, state: Mic) {
         var rec: AudioRecord? = null
         var enc: G723Encoder? = null
         try {
@@ -349,7 +377,6 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
             val pt = ByteArray(1 + NativeCodecs.G723_FRAME_BYTES).also { it[0] = 'A'.code.toByte() }
             val frame = ByteArray(NativeCodecs.G723_FRAME_BYTES)
             val cipher = RecordCipher(kenc, kmac)
-            var seq = 1L
             r.startRecording()
             mic = "on"
             while (g == gen && linkUp.get()) {
@@ -364,8 +391,9 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
                 clipRec?.voice(CallRecorder.MIC, pcm, pcm.size)
                 enc.encode(pcm, frame)
                 frame.copyInto(pt, 1)
-                if (g != gen || !linkUp.get()) break
-                out.write(cipher.seal(pt, seq++)); out.flush()
+                // hung up here: the link may run on (the clip's end), the microphone must not
+                if (g != gen || !linkUp.get() || !micAllowed()) break
+                out.write(cipher.seal(pt, state.seq++)); out.flush()
                 ++voiceOut
             }
             if (g == gen) mic = "ended"
@@ -376,6 +404,8 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
             rec?.release()
             enc?.close()
             kenc.fill(0); kmac.fill(0)
+            state.notBefore = SystemClock.elapsedRealtime() + MIC_RETRY_MS
+            state.running = false
         }
     }
 

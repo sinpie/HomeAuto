@@ -154,7 +154,10 @@ class CallLog(private val dir: File?) {
     }
     fun hasRecThumb(id: Long) = fresh.containsKey(recThumbName(id)) || (dir != null && File(dir, recThumbName(id)).exists())
     fun dropRecThumb(id: Long) { val name = recThumbName(id); fresh.remove(name); val d = dir ?: return; disk.execute { File(d, name).delete() } }
-    fun loadPhoto(name: String): Bitmap? = fresh[name] ?: photoFile(name)?.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
+    /** A photo or thumbnail of this run that is still in memory (main thread). */
+    fun freshPhoto(name: String): Bitmap? = fresh[name]
+    /** Reads one from the disk (any thread); null: not there (yet) or damaged. */
+    fun readPhoto(name: String): Bitmap? = photoFile(name)?.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
     private val toSave = java.util.concurrent.atomic.AtomicReference<List<CallEntry>?>(null)
     private fun save(dropped: List<String> = emptyList()) {
         val d = dir ?: return

@@ -41,11 +41,15 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
     @Volatile private var posMs = 0L                     // where it was at posAt (elapsedRealtime)
     @Volatile private var posAt = 0L
     @Volatile private var gen = 0
+    private val genLock = Any()
+    /** Runs block only while run g is the current one (open/close cannot come in between). */
+    private inline fun mine(g: Int, block: () -> Unit): Boolean = synchronized(genLock) { if (g == gen) { block(); true } else false }
     @Volatile private var socket: Socket? = null
     // the complex's CCTV (7.7): C<ch> asks for a channel's pictures (again within 60 s), C0 stops; J<ch>|<JPEG>, Q<ch>|<why>
     @Volatile var cctvAsked = 0; private set             // the channel asked for (0: none)
     @Volatile var cctvCh = 0; private set                // the channel the last picture is of
     @Volatile var cctvFrame: Bitmap? = null; private set
+    @Volatile var cctvFrameAt = 0L; private set          // when the last picture came (elapsedRealtime)
     @Volatile var cctvFrames = 0L; private set
     @Volatile var cctvEnded = ""; private set            // why the last viewing ended (Q reason, or "call"/"link")
     @Volatile var cctvBad = 0L; private set              // pictures that did not decode
@@ -55,12 +59,12 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
     fun open(host: String, port: Int, keyHex: String) {
         close()
         val key = keyHex.trim().let { if (it.length == 64) LancapLink.fromHex(it) else null } ?: run { state = State.FAILED; why = "key"; return }
-        val g = ++gen
+        val g = synchronized(genLock) { ++gen }
         val q = LinkedBlockingQueue<String>(); queue = q
         state = State.CONNECTING; why = ""; playing = 0L; asked = 0L
         Thread({ run(g, host, port, key, q) }, "recplay").apply { isDaemon = true; start() }
     }
-    fun close() {
+    fun close() = synchronized(genLock) {
         gen++
         queue.clear()
         try { socket?.close() } catch (_: Exception) {}
@@ -68,9 +72,10 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
         if (playing != 0L) { endedId = playing; ended = "stop" }
         playing = 0L; asked = 0L
         if (cctvAsked != 0) cctvEnded = "link"
-        cctvAsked = 0; cctvCh = 0
+        cctvAsked = 0; cctvGone()
         if (state == State.CONNECTING || state == State.READY) state = State.CLOSED
     }
+    private fun cctvGone() { cctvCh = 0; cctvFrame = null }
     fun ready() = state == State.READY
     fun isOpen() = state == State.CONNECTING || state == State.READY
     /** Play recording id from second s (again while it plays: moves there). */
@@ -84,7 +89,8 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
     fun cctv(ch: Int) {
         if (!isOpen() || ch !in 0..9) return
         if (ch == 0 && cctvAsked == 0) return
-        cctvAsked = ch; if (ch == 0) cctvCh = 0
+        if (ch != cctvAsked) cctvGone()   // another camera's picture is not this one's
+        cctvAsked = ch
         cctvEnded = ""
         queue.add("C$ch")
     }
@@ -102,7 +108,13 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
         var voiceB: VideoLink.VoicePlayer? = null
         var thumbFor = 0L; var thumbGot = false; var thumbBad = false
         var wantIntra = true
-        fun fail(st: State, w: String) { if (g == gen) { why = w; state = st; playing = 0L; asked = 0L; onChange() } }
+        var platformFailed = false
+        fun fail(st: State, w: String) {
+            if (mine(g) {
+                if (playing != 0L) { posMs = positionMs(); endedId = playing; ended = "link" }   // where it broke off: play goes on from there
+                why = w; state = st; playing = 0L; asked = 0L
+            }) onChange()
+        }
         fun stopVoices() { voiceA?.release(); voiceA = null; voiceB?.release(); voiceB = null }
         try {
             socket = sock
@@ -112,8 +124,8 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
             val input = DataInputStream(sock.getInputStream().buffered(65536))
             val out = sock.getOutputStream()
             val (kenc, kmac) = try { VideoLink.handshake(input, out, key, random) } catch (e: VideoLink.Companion.Refused) { return fail(State.FAILED, e.why) }
-            if (g != gen) return
-            state = State.READY; onChange()
+            if (!mine(g) { state = State.READY }) return
+            onChange()
             sock.soTimeout = VideoLink.SILENT_MS
             Thread({
                 val cipher = VideoLink.RecordCipher(kenc, kmac)
@@ -159,7 +171,7 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
                         if (thumbFor != 0L) {   // one picture, its own decoder (the app's where there is one: no warm-up)
                             if (thumbGot || !intra) continue
                             val d = VideoLink.newDecoder(size, avoidPlatform = NativeCodecs.loaded) ?: continue
-                            val b = try { d.decode(pic)?.copy(Bitmap.Config.ARGB_8888, false) } finally { d.release() }
+                            val b = try { d.decode(pic)?.copy(Bitmap.Config.ARGB_8888, false) } catch (e: Exception) { Log.w(VideoLink.TAG, "thumb: $e"); null } finally { try { d.release() } catch (_: Exception) {} }
                             if (b != null) { thumbGot = true; onThumb(thumbFor, b, "") } else thumbBad = true
                             continue
                         }
@@ -169,9 +181,14 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
                         wantIntra = false
                         if (decoder == null || decoder.size != size) {
                             decoder?.release()
-                            decoder = VideoLink.newDecoder(size, VideoLink.forceAppDecoder) ?: continue
+                            decoder = VideoLink.newDecoder(size, VideoLink.forceAppDecoder || platformFailed) ?: continue
                         }
-                        val bmp = decoder.decode(pic) ?: continue
+                        val bmp = try { decoder.decode(pic) } catch (e: Exception) {
+                            Log.w(VideoLink.TAG, "rec: ${decoder.kind} failed: $e")   // the app's decoder from the next intra picture on
+                            try { decoder.release() } catch (_: Exception) {}
+                            decoder = null; platformFailed = true; wantIntra = true
+                            null
+                        } ?: continue
                         if (g == gen) { frame = bmp; frameId = playing; ++frames; onChange() }
                     }
                     'A', 'B' -> {
@@ -196,7 +213,7 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
                                 else if (req != null) { endedId = req.id; ended = w; if (asked == req.id) asked = 0L; onChange() }
                             }
                         }
-                        if (w == "call") { if (cctvAsked != 0) { cctvAsked = 0; cctvCh = 0; cctvEnded = "call" }; return fail(State.CLOSED, "call") }   // a lobby call: the link is the call's now
+                        if (w == "call") { if (cctvAsked != 0) { cctvAsked = 0; cctvGone(); cctvEnded = "call" }; return fail(State.CLOSED, "call") }   // a lobby call: the link is the call's now
                     }
                     'J' -> {   // J<ch>|<JPEG>: one picture of channel ch, drawn as it comes (no time in it)
                         val bar = pt.indexOf('|'.code.toByte())
@@ -205,14 +222,17 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
                         if (ch != cctvAsked) continue   // a picture of the channel left a moment ago
                         val b = try { BitmapFactory.decodeByteArray(pt, bar + 1, pt.size - bar - 1) } catch (e: Exception) { null }
                         if (b == null) { ++cctvBad; continue }
-                        if (g == gen && ch == cctvAsked) { cctvFrame = b; cctvCh = ch; ++cctvFrames; onChange() }
+                        var shown = false
+                        mine(g) { if (ch == cctvAsked) { cctvFrame = b; cctvCh = ch; cctvFrameAt = SystemClock.elapsedRealtime(); ++cctvFrames; shown = true } }
+                        if (shown) onChange()
                     }
                     'Q' -> {   // Q<ch>|<stop|gone|off|call|timeout|busy>: the viewing ended
                         val f = String(pt, 1, pt.size - 1, Charsets.US_ASCII).split('|')
                         val ch = f.getOrNull(0)?.toIntOrNull() ?: continue
                         if (g != gen || ch != cctvAsked) continue   // the end of a channel left (C<new> or C0 sent since)
-                        cctvEnded = f.getOrNull(1)?.filter { it.isLetter() }?.take(12) ?: ""
-                        cctvAsked = 0; cctvCh = 0; onChange()
+                        val w = f.getOrNull(1)?.filter { it.isLetter() }?.take(12) ?: ""
+                        if (w == "stop") continue   // our own C0, answered after the channel was asked for again
+                        cctvEnded = w; cctvAsked = 0; cctvGone(); onChange()
                     }
                     else -> {}   // K keepalive; S/E of a call do not come before Zcall
                 }
@@ -222,7 +242,7 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
         } finally {
             if (g == gen) gen++   // the writer thread ends too
             try { sock.close() } catch (_: Exception) {}
-            decoder?.release()
+            try { decoder?.release() } catch (_: Exception) {}
             stopVoices()
         }
     }

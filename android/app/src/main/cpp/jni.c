@@ -1,10 +1,11 @@
-/* HomePanel: JNI side of com.homepanel.tab.link.NativeCodecs (G.723.1 voice, H.263 pictures).
+/* HomePanel: JNI side of com.homepanel.tab.link.NativeCodecs (G.723.1 voice, H.263 pictures, record cipher).
  * Each handle is used by one thread at a time (the Kotlin wrappers make sure of it). Array lengths are checked here so
  * a wrong call from Kotlin cannot write outside an array. */
 #include <jni.h>
 #include <stdlib.h>
 #include "g723_api.h"
 #include "h263dec.h"
+#include "record.h"
 
 #define FN(name) Java_com_homepanel_tab_link_NativeCodecs_##name
 
@@ -77,5 +78,52 @@ JNIEXPORT jint JNICALL FN(h263Argb)(JNIEnv *env, jclass cls, jlong h, jintArray 
     if (!p) return 0;
     hp_h263_argb((HpH263 *)(intptr_t)h, (uint32_t *)p);
     (*env)->ReleasePrimitiveArrayCritical(env, out, p, 0);
+    return 1;
+}
+
+/* A record key's HMAC states into st (16 words). Returns 1, 0: bad arguments. */
+JNIEXPORT jint JNICALL FN(recKey)(JNIEnv *env, jclass cls, jbyteArray key, jintArray st)
+{
+    jint n = (*env)->GetArrayLength(env, key);
+    if (n <= 0 || n > 64 || (*env)->GetArrayLength(env, st) < 16) return 0;
+    uint8_t k[64];
+    uint32_t s[16];
+    (*env)->GetByteArrayRegion(env, key, 0, n, (jbyte *)k);
+    hp_rec_key(k, n, s);
+    (*env)->SetIntArrayRegion(env, st, 0, 16, (const jint *)s);
+    return 1;
+}
+
+/* dst[dstOff..+n) = src[srcOff..+n) xor the record's keystream (two different arrays). Returns 1, 0: bad arguments. */
+JNIEXPORT jint JNICALL FN(recXor)(JNIEnv *env, jclass cls, jintArray st, jint prefix, jint seq, jbyteArray src, jint srcOff, jbyteArray dst, jint dstOff, jint n)
+{
+    if (n < 0 || srcOff < 0 || dstOff < 0 || n > (*env)->GetArrayLength(env, src) - srcOff ||
+        n > (*env)->GetArrayLength(env, dst) - dstOff || (*env)->GetArrayLength(env, st) < 16) return 0;
+    uint32_t s[16];
+    (*env)->GetIntArrayRegion(env, st, 0, 16, (jint *)s);
+    jbyte *a = (*env)->GetPrimitiveArrayCritical(env, src, NULL);
+    if (!a) return 0;
+    jbyte *b = (*env)->GetPrimitiveArrayCritical(env, dst, NULL);
+    if (b) {
+        hp_rec_xor(s, (uint8_t)prefix, (uint32_t)seq, (const uint8_t *)a + srcOff, (uint8_t *)b + dstOff, n);
+        (*env)->ReleasePrimitiveArrayCritical(env, dst, b, 0);
+    }
+    (*env)->ReleasePrimitiveArrayCritical(env, src, a, JNI_ABORT);
+    return b ? 1 : 0;
+}
+
+/* HMAC(key, label(4) seq(4 BE) data[off..off+n)) into out (32 bytes). Returns 1, 0: bad arguments. */
+JNIEXPORT jint JNICALL FN(recTag)(JNIEnv *env, jclass cls, jintArray st, jint label, jint seq, jbyteArray data, jint off, jint n, jbyteArray out)
+{
+    if (n < 0 || off < 0 || n > (*env)->GetArrayLength(env, data) - off || (*env)->GetArrayLength(env, out) < 32 ||
+        (*env)->GetArrayLength(env, st) < 16) return 0;
+    uint32_t s[16];
+    uint8_t l[4] = {(uint8_t)(label >> 24), (uint8_t)(label >> 16), (uint8_t)(label >> 8), (uint8_t)label}, t[32];
+    (*env)->GetIntArrayRegion(env, st, 0, 16, (jint *)s);
+    jbyte *d = (*env)->GetPrimitiveArrayCritical(env, data, NULL);
+    if (!d) return 0;
+    hp_rec_tag(s, l, (uint32_t)seq, (const uint8_t *)d + off, n, t);
+    (*env)->ReleasePrimitiveArrayCritical(env, data, d, JNI_ABORT);
+    (*env)->SetByteArrayRegion(env, out, 0, 32, (const jbyte *)t);
     return 1;
 }

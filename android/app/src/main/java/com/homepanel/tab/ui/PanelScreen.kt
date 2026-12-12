@@ -152,7 +152,9 @@ private fun ClipPlayer(c: PanelController, screens: Screens, wPx: Float, hPx: Fl
 private fun SearchField(c: PanelController, screens: Screens, map: MapView, wPx: Float, hPx: Float) {
     val density = LocalDensity.current
     @Suppress("UNUSED_VARIABLE") val v2 = c.version
-    val field = if (c.pickerOpen && map.searchOpen) map.searchField else null
+    val call = c.activeRing >= 0   // its popup is on top: no text field over it, and the keyboard goes
+    val field = if (c.pickerOpen && map.searchOpen && !call) map.searchField else null
+    if (call && c.pickerOpen) { val kb = LocalSoftwareKeyboardController.current; LaunchedEffect(Unit) { kb?.hide() } }
     if (field != null) {
         val u = minOf(wPx / screens.designW, hPx / screens.designH)
         val ox = (wPx - screens.designW * u) / 2; val oy = (hPx - screens.designH * u) / 2

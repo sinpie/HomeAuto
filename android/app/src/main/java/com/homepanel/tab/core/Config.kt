@@ -41,6 +41,8 @@ class Config(private val p: SharedPreferences) : LocationStore {
     // name LANcap last reported (fills in the setup form; the tablet cannot read its own saved Wi-Fi password)
     var setupPsk: String get() = p.getString("setup_psk", "") ?: ""; set(v) { p.edit().putString("setup_psk", v).apply() }
     var lancapSsid: String get() = p.getString("lancap_ssid", "") ?: ""; set(v) { if (v != lancapSsid) p.edit().putString("lancap_ssid", v).apply() }
+    // when LANcap's visit history was last asked for and came whole (epoch ms), 0 = never
+    var histSyncAt: Long get() = p.getLong("hist_sync_at", 0L); set(v) { p.edit().putLong("hist_sync_at", v).apply() }
     var debugPort: Int get() = p.getInt("debug_port", 8890); set(v) { p.edit().putInt("debug_port", v).apply() }
 
     fun setConfiguredPlace(name: String, lat: Double, lon: Double) {

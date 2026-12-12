@@ -175,7 +175,8 @@ class EnergyLog(private val max: Int = 600) {
         // a reading that went down (a meter changed or reset) gives no rate
         val avg = if (!oldestV.isNaN() && span >= 2 && newestV >= oldestV) (newestV - oldestV) / span else Double.NaN
         val nowX = xs.last()
-        val forecast = if (avg.isNaN()) Double.NaN else vs.last() - base + avg * (dim - nowX)
+        // (without the month's start the use so far is not known, so neither is its end)
+        val forecast = if (avg.isNaN() || !startKnown) Double.NaN else vs.last() - base + avg * (dim - nowX)
         val ly = if (m == 1) (y - 1) * 100 + 12 else ym - 1
         return MonthChart(dim, xs.toFloatArray(), DoubleArray(vs.size) { vs[it] - base }, startKnown, firstReal, avg, forecast,
             monthUse[ly]?.get(k) ?: Double.NaN)

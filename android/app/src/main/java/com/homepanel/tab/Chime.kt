@@ -250,12 +250,13 @@ class Chime(private val load: () -> ByteArray? = { null }) {
         if (track != null || player != null || failed) return
         val f = customFile
         if (tune == CUSTOM && f != null && f.exists()) {
+            val m = MediaPlayer()
             player = try {
-                MediaPlayer().apply {
+                m.apply {
                     setAudioAttributes(attrs()); setDataSource(f.path); isLooping = true
                     setVolume(gain(), gain()); prepare(); start()
                 }
-            } catch (e: Exception) { Log.w(TAG, "own file: $e"); null }
+            } catch (e: Exception) { Log.w(TAG, "own file: $e"); m.release(); null }
             if (player != null) return     // a file that can't be played: the melody below
         }
         val (rate, pcm) = sound()

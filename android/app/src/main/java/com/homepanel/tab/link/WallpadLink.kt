@@ -20,7 +20,9 @@ const val LIGHT_GROUPS = 8
 const val OUTLETS = 8
 const val COMMAND_QUEUE = 8
 
-fun nowMs(): Long = System.nanoTime() / 1_000_000   // monotonic, like millis() but 64-bit (no wrap)
+/** Monotonic ms, also counting deep sleep (nanoTime stands still there, so ages would come out too young). The PC's unit
+ *  tests have no Android clock (0): nanoTime. */
+fun nowMs(): Long = android.os.SystemClock.elapsedRealtime().let { if (it > 0L) it else System.nanoTime() / 1_000_000 }
 
 enum class LinkState { NOT_CONFIGURED, NO_NETWORK, NO_IP, CONNECTING, CONNECTED }
 
@@ -476,7 +478,7 @@ class WallpadLink(private val net: NetworkInfo) {
                 val want = if (cmdRequested) 5 else if (len != 0 && nowMs() - lastByte <= 30) (31 - (nowMs() - lastByte)).toInt().coerceIn(1, 31) else 20   // a piece idle did not settle waits for bytes
                 if (want != timeout) { socket?.soTimeout = want; timeout = want }
                 val n = try { input!!.read(chunk) } catch (_: SocketTimeoutException) { 0 }
-                if (n < 0) { close(); continue }   // EW11 closed the connection
+                if (n < 0) { close(); Thread.sleep(1000); continue }   // EW11 closed the connection (it may do so again at once: all its places taken)
                 if (n > 0) {
                     for (i in 0 until n) feed(chunk[i].toInt() and 0xFF)
                     lastByte = nowMs()

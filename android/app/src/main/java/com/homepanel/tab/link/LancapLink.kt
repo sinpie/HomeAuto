@@ -35,7 +35,9 @@ class LancapLink(private val net: NetworkInfo) {
         const val SILENT_MS = 30000L  // LANcap pings every 10 s: drop after 30 s without a frame
         const val RETRY_MS = 5000L    // after a failed or dropped connection
         const val SETUP_RETRY_MS = 2000L   // over the Wi-Fi setup network (the user is waiting)
-        const val READ_MS = 1000      // read wait (commands go out from the writer thread, not between reads)
+        const val READ_MS = 1000      // read wait of the handshake
+        const val IDLE_READ_MS = 10000   // and after it: LANcap pings every 10 s (commands go out from the writer thread)
+        const val QUICK_AFTER_MS = 10000L // a session shorter than this is not redialled at once twice in a row
         const val EVENT_WAIT_MS = 5000L   // the UI is that far behind (stopped): the line is dropped and counted
         private val BEACON = Regex("""LANCAP\|1\|(\d{1,5})""")
 
@@ -196,6 +198,10 @@ class LancapLink(private val net: NetworkInfo) {
     fun status(): LancapStatus = synchronized(lock) { status }
     fun pop(): String? = events.poll()
     fun redial() { redialFlag = true }
+    /** Lines of the live session were dropped (the UI stood still for long): what LANcap told us since is incomplete. */
+    @Volatile var linesLost = false; private set
+    /** Ends the live session; the link is made again at once and LANcap tells its state from the start. */
+    fun resync() { try { live?.socket?.close() } catch (_: Exception) {} }
     /** Authenticated sessions so far: a change means the link was made again (lines sent meanwhile were missed). */
     @Volatile var sessions = 0L; private set
     /** Debug (LANCAPHOST): connect to this host:port instead of waiting for a beacon; null = beacons. Lost on restart. */
@@ -288,6 +294,7 @@ class LancapLink(private val net: NetworkInfo) {
         var lastTry = 0L; var tried = false
         var lastGood: InetAddress? = null
         var again: Pair<InetAddress, Int>? = null   // the LANcap of a session that just dropped: try it once at once
+        var wasQuick = false
         val packet = DatagramPacket(ByteArray(64), 64)
         while (true) {
             try {
@@ -308,7 +315,7 @@ class LancapLink(private val net: NetworkInfo) {
                 }
                 val tp = testPeer
                 val from: InetAddress; val port: Int
-                val quick = again; again = null
+                val quick = again; again = null; wasQuick = quick != null
                 if (quick != null) {
                     // A dropped link (a Wi-Fi blip) comes back at once, without waiting for a beacon or RETRY_MS:
                     // LANcap keeps a call for only 5 s for the panel that has it.
@@ -340,12 +347,18 @@ class LancapLink(private val net: NetworkInfo) {
                 // buffered: lines are read a byte at a time (a timeout leaves the buffer as it was)
                 val s = Session(sock, sock.getInputStream().buffered(1024), sock.getOutputStream())
                 val gen = configGen
+                var since = 0L
+                fun dropped() { if (nowMs() - since >= QUICK_AFTER_MS || !wasQuick) again = from to port }   // else beacons and RETRY_MS pace it
                 try {
                     if (!handshake(s, k)) { count(false); continue }
                     // Empty the command queue before "connected" is published: nothing queued earlier may go out
                     // in this session, and a send() accepted from now on is not wiped.
                     redialFlag = false
                     commands.clear()
+                    events.clear(); linesLost = false   // an earlier session's lines (CAPS of this one must have room)
+                    udp?.close(); udp = null            // else beacons pile up in it, and after the session old ones are read first
+                    sock.soTimeout = IDLE_READ_MS
+                    since = nowMs()
                     s.authed = true
                     sessions++   // before the writer can see the session: what was asked earlier is not this one's
                     live = s
@@ -358,11 +371,14 @@ class LancapLink(private val net: NetworkInfo) {
                         if (text == null) { count(false); break }   // gap, replay, forgery
                         ++seq
                         if (!lancapEvent(text)) { count(false); continue }
-                        count(events.offer(text, EVENT_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS))
+                        // once a line is lost the session is made again anyway (resync): no more waiting 5 s for each one
+                        val taken = if (linesLost) events.offer(text) else events.offer(text, EVENT_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        if (!taken) linesLost = true
+                        count(taken)
                     }
-                    if ((rt != null || net.up()) && !redialFlag && gen == configGen) again = from to port   // dropped, not redialled
+                    if ((rt != null || net.up()) && !redialFlag && gen == configGen) dropped()   // not redialled
                 } catch (_: Exception) {
-                    if (s.authed) again = from to port
+                    if (s.authed && !redialFlag && gen == configGen) dropped()
                 } finally {
                     set(false, "")      // first: send() refuses from here on
                     live = null

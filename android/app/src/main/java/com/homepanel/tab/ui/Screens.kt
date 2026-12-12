@@ -40,6 +40,9 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+private const val PICTURES_MAX = 12 * 1024 * 1024   // about 30 visit pictures of 352 x 288
+private const val BOLT_UP = 10f                     // WX_BOLT sits low in its box (it hangs under a cloud)
+
 // The panel's pages (HomePanel/app.cpp draw* functions), drawn with Painter. Landscape uses the panel's own 1024 x 600
 // layout; portrait (600 x 1024) rearranges the same cards: header and elevator on top, cards stacked, the page
 // buttons at the bottom. Touch targets are registered where each control is drawn.
@@ -58,25 +61,36 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     private var callsPage = 0
     private var photoOpen = ""
     var clipOpen = ""; private set   // the clip playing in the photo popup (PanelScreen puts a video view over clipBox)
-    private val photos = LinkedHashMap<String, ImageBitmap>()
+    // Photos (v<at>.jpg) and recordings' thumbnails (r<id>.jpg): read and decoded on a thread of their own, kept up to
+    // PICTURES_MAX bytes while the history is shown, dropped when another page is.
+    private val pictures = object : android.util.LruCache<String, ImageBitmap>(PICTURES_MAX) { override fun sizeOf(key: String, value: ImageBitmap) = value.width * value.height * 4 }
+    private val pictureMiss = HashMap<String, Long>()
+    private val pictureAsked = HashSet<String>()
+    private val picturesIn = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, Bitmap?>>()
+    private val pictureThread = java.util.concurrent.ThreadPoolExecutor(0, 1, 10, java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue()) { r -> Thread(r, "pictures").apply { isDaemon = true } }
+    private fun picture(name: String): ImageBitmap? {
+        while (true) {
+            val (n, b) = picturesIn.poll() ?: break
+            pictureAsked -= n
+            if (b != null) { pictures.put(n, b.asImageBitmap()); pictureMiss -= n } else pictureMiss[n] = nowMs()
+        }
+        if (name.isEmpty()) return null
+        pictures.get(name)?.let { return it }
+        c.calls.freshPhoto(name)?.let { b -> return b.asImageBitmap().also { pictures.put(name, it) } }
+        pictureMiss[name]?.let { if (nowMs() - it < 2000) return null }   // not there a moment ago: not looked for on every frame
+        if (pictureAsked.add(name)) pictureThread.execute {
+            picturesIn.add(name to try { c.calls.readPhoto(name) } catch (_: Throwable) { null })
+            c.invalidate()
+        }
+        return null
+    }
     private var frameSrc: Bitmap? = null; private var frameImg: ImageBitmap? = null
     // recordings kept on LANcap: thumbnails (r<id>.jpg), the player's picture
-    private val recThumbs = LinkedHashMap<Long, ImageBitmap>()
-    private val recThumbMiss = HashMap<Long, Long>()
     private var recFrameSrc: Bitmap? = null; private var recFrameImg: ImageBitmap? = null
-    private fun recThumb(id: Long): ImageBitmap? {
-        recThumbs[id]?.let { return it }
-        val now = System.currentTimeMillis()
-        if (now - (recThumbMiss[id] ?: 0L) < 2000) return null   // not there a moment ago: not looked for on every frame
-        val b = c.calls.loadPhoto(c.calls.recThumbName(id))?.asImageBitmap() ?: run { recThumbMiss[id] = now; return null }
-        recThumbMiss.remove(id)
-        recThumbs[id] = b
-        while (recThumbs.size > 40) recThumbs.remove(recThumbs.keys.first())
-        return b
-    }
+    private fun recThumb(id: Long): ImageBitmap? = picture(c.calls.recThumbName(id))
     private var cctvSrc: Bitmap? = null; private var cctvImg: ImageBitmap? = null
     private fun cctvFrame(): ImageBitmap? {
-        val f = c.recPlayer.cctvFrame ?: return null
+        val f = c.recPlayer.cctvFrame ?: run { cctvSrc = null; cctvImg = null; return null }
         if (f !== cctvSrc) { cctvSrc = f; cctvImg = f.asImageBitmap() }
         return cctvImg
     }
@@ -85,14 +99,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         if (f !== recFrameSrc) { recFrameSrc = f; recFrameImg = f.asImageBitmap() }
         return recFrameImg
     }
-    private fun photo(name: String): ImageBitmap? {
-        if (name.isEmpty()) return null
-        photos[name]?.let { return it }
-        val b = c.calls.loadPhoto(name)?.asImageBitmap() ?: return null   // not written yet: tried again next time
-        photos[name] = b
-        while (photos.size > 24) photos.remove(photos.keys.first())
-        return b
-    }
+    private fun photo(name: String): ImageBitmap? = picture(name)
     private fun videoFrame(): ImageBitmap? {
         val f = c.video.frame ?: return null
         if (f !== frameSrc) { frameSrc = f; frameImg = f.asImageBitmap() }
@@ -105,7 +112,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     }
     private fun drawPage() {
         scrollRect = null
-        if (c.page != scrollPage) { scrollPage = c.page; scrollY = 0f; scrollMax = 0f }
+        if (c.dimmed) { photoOpen = ""; clipOpen = "" }   // nobody looks at it any more, and the page under it may have changed
+        if (c.page != scrollPage) { if (scrollPage == Page.CALLS) { pictures.evictAll(); pictureMiss.clear() }; scrollPage = c.page; scrollY = 0f; scrollMax = 0f }
         if (c.pickerOpen) {
             map.draw(p, c)
             if (c.activeRing >= 0) drawRingOverlay()
@@ -150,7 +158,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             val y = 112 + k * pitch
             val on = c.page == pg
             if (on) { p.shape(24, y, 160, 54, 16, WHITE, 30); p.shape(24, y + 15, 4, 24, 2, ACCENT) }
-            if (pg == Page.ENERGY) p.iconCenter(IconId.WX_BOLT, 40, 54, y + 27, if (on) ACCENT else FAINT)   // the bolt is drawn small in its box
+            if (pg == Page.ENERGY) p.iconCenter(IconId.WX_BOLT, 40, 54, y + 27 - BOLT_UP, if (on) ACCENT else FAINT)   // the bolt is drawn small in its box
             else p.icon(pageIcons.getValue(pg), S24, 42, y + 15, if (on) ACCENT else FAINT)
             p.text(78, y + (54 - Font.BODY.height) / 2, pg.title, if (on) TEXT else MUTED)
             if (pg == Page.CALLS && c.totalRings != c.seenRings && c.page != Page.CALLS) p.circle(168, y + 27, 5, WARN)
@@ -181,8 +189,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             val x = 24 + k * iw
             val on = c.page == pg
             if (on) p.shape(x + 4, 928, iw - 8, 76, 16, WHITE, 30)
-            p.iconCenter(pageIcons.getValue(pg), if (pg == Page.ENERGY) 40 else S24, x + iw / 2, 950, if (on) ACCENT else FAINT)
-            p.centerText(x, 970, iw, pg.title, if (on) TEXT else MUTED, Font.CAPTION)
+            p.iconCenter(pageIcons.getValue(pg), if (pg == Page.ENERGY) 40 else S24, x + iw / 2, 950f - (if (pg == Page.ENERGY) BOLT_UP else 0f), if (on) ACCENT else FAINT)
+            p.centerText(x, 970, iw, if (p.textWidth(pg.title, Font.CAPTION) > iw - 4) pg.title.substringBefore(' ') else pg.title, if (on) TEXT else MUTED, Font.CAPTION)
             if (pg == Page.CALLS && c.totalRings != c.seenRings && c.page != Page.CALLS) p.circle(x + iw / 2 + 20, 940, 5, WARN)
             p.hit(x, 920, iw, 92, flash = false) { _, _ -> c.go(pg) }
         }
@@ -311,8 +319,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         p.glass(x, y, w, h, 26)
         p.hit(x, y, w, h, flash = false) { _, _ -> c.go(Page.WEATHER) }
         val wx = c.weather
-        val sky = if (c.skyReady()) c.skyNow() else null
-        val ev = sky?.event
+        val (ev, evAt) = if (c.skyReady()) c.skyEvent() else (null to 0L)
         if (ev != null) {
             if (wx.valid) {
                 weatherIcon(wx.code, wx.isDay, x + 62, y + 60, S56, c.twilightNow())
@@ -325,7 +332,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
                 p.fitText(x + 24, y + 136, 128, c.weatherStatusText(), FAINT, Font.CAPTION)
             }
             p.shape(x + 160, y + 24, 1, h - 48, 0, WHITE, 28)
-            drawEclipseHalf(ev, x + 176, y, w - 176, h, sky.t)
+            drawEclipseHalf(ev, x + 176, y, w - 176, h, evAt)
             return
         }
         if (!wx.valid) {
@@ -376,7 +383,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             // a call not looked at yet: straight to its recording (or picture), over the list
             val e = if (c.totalRings != c.seenRings) c.callEntries().firstOrNull() else null
             c.go(Page.CALLS)
-            if (e != null && !e.car && photo(e.photo) != null) { photoOpen = e.photo; clipOpen = e.clip }
+            if (e != null && !e.car && e.photo.isNotEmpty()) { photoOpen = e.photo; clipOpen = e.clip }
         }
         p.icon(IconId.BELL, S24, x + 24, y + 20, MUTED)
         p.text(x + 58, y + 18, "방문 호출", TEXT)
@@ -415,8 +422,14 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         }
     }
     /** "오늘 전기 .. · 이번 달 .. · 월말 예상 .." from what is known ("" when nothing is). */
-    private fun homeEnergyLine(): String {
+    private var energyLineKey: List<Any?> = emptyList(); private var energyLine = ""
+    private fun homeEnergyLine(): String {   // worked out once a minute and at a new reading, not on every redraw
         val log = c.energyLog(); val now = System.currentTimeMillis()
+        val key = listOf(now / 60000, log.samples.lastOrNull()?.at, log.days.size, c.energyPosted(0))
+        if (key != energyLineKey) { energyLine = makeEnergyLine(log, now); energyLineKey = key }
+        return energyLine
+    }
+    private fun makeEnergyLine(log: com.homepanel.tab.core.EnergyLog, now: Long): String {
         val key = Calendar.getInstance().let { it.get(Calendar.YEAR) * 10000 + (it.get(Calendar.MONTH) + 1) * 100 + it.get(Calendar.DAY_OF_MONTH) }
         val today = log.view(0, SkyCache.localMidnight(now / 1000), log.days[key]?.get(0) ?: Double.NaN)?.today ?: Double.NaN
         val soFar = EnergyStats.monthSoFar(log, 0, now)
@@ -444,7 +457,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     }
     private fun formatCountdown(left: Long): String {
         val d = left / 86400; val h = left / 3600 % 24; val m = left / 60 % 60; val s = left % 60
-        val hms = two(h) + ":" + two(m) + ":" + two(s)
+        val hms = two(h) + ":" + two(m) + (if (c.dimmed) "" else ":" + two(s))   // dark: redrawn once a minute
         return if (d != 0L) "${d}일 $hms" else hms
     }
     private fun shadowAt(t: Long) = Astro.lunarShadow(t)?.let { MoonShadow(it.dx.toFloat(), it.dy.toFloat(), it.umbraR.toFloat(), it.penumbraR.toFloat()) }
@@ -970,6 +983,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         val chans = c.cctvChannels()
         val pl = c.recPlayer
         if (chans.isEmpty()) {
+            if (c.cctvLive == null) { p.centerText(x, y0 + h / 2 - 12, w, "LANcap에 연결하는 중입니다", FAINT); return }
             p.centerText(x, y0 + h / 2 - 30, w, if (c.cctvLive?.all { it == '-' } == true) "카메라를 확인하는 중입니다" else "응답하는 카메라가 없습니다", FAINT)
             p.centerText(x, y0 + h / 2 + 6, w, "LANcap이 한 시간마다 다시 확인합니다", FAINT, Font.CAPTION)
             return
@@ -980,7 +994,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         val vw = w - 44 - (if (portrait) 0f else bw + 18)
         val vh = if (portrait) vw * 3 / 4 else h - 44
         p.shape(vx, vy, vw, vh, 14, BLACK, 256)
-        val showing = pl.cctvCh == c.cctvCh && pl.cctvAsked == c.cctvCh
+        val showing = !c.dimmed && pl.cctvCh == c.cctvCh && pl.cctvAsked == c.cctvCh
         val img = if (showing) cctvFrame() else null
         if (img != null) {
             val k = min(vw / img.width, vh / img.height)
@@ -994,7 +1008,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
                 "gone" -> "이 카메라가 응답하지 않습니다"; "off" -> "CCTV가 꺼져 있습니다"; "busy" -> "지금은 볼 수 없습니다"
                 "call" -> "호출이 와서 멈췄습니다"; else -> "다시 연결하는 중"
             }
-            img == null -> "화면을 받는 중"
+            c.dimmed -> ""   // stopped (C0) until the screen is touched
+            img == null || c.cctvLate() -> "화면을 받는 중"
             else -> ""
         }
         if (status.isNotEmpty()) {
@@ -1017,8 +1032,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         val it = c.recs.items.firstOrNull { r -> r.id == c.recOpen } ?: run { c.closeRec(); return }
         val pl = c.recPlayer
         p.dim(); p.modal()
-        val x0 = if (portrait) 16f else 20f; val y0 = if (portrait) 96f else 14f
-        val pw = designW - 2 * x0; val ph = if (portrait) 832f else designH - 28
+        val x0 = if (portrait) 16f else 20f; val y0 = if (portrait) 44f else 14f
+        val pw = designW - 2 * x0; val ph = if (portrait) 936f else designH - 28
         p.shape(x0, y0, pw, ph, 30, GLASS, 252)
         p.shape(x0, y0, pw, ph, 30, WHITE, 60, 1.2f)
         // the picture (4:3)
@@ -1785,7 +1800,8 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         return Rect(x + 24, y + 24, x + pw - 24, y + 24 + ih)
     }
     private fun drawPhoto() {
-        val img = photo(photoOpen) ?: run { photoOpen = ""; clipOpen = ""; return }
+        val img = photo(photoOpen)
+        if (img == null && photoOpen in pictureMiss) { photoOpen = ""; clipOpen = ""; return }   // gone or damaged; else being read
         val clip = c.callEntries().firstOrNull { !it.car && it.photo == photoOpen }?.clip ?: ""
         if (clip.isEmpty()) clipOpen = ""
         p.dim(); p.modal()
@@ -1794,7 +1810,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         val x = r.left - 24; val y = r.top - 24
         p.shape(x, y, pw, ph, 34, GLASS, 236)
         p.shape(x, y, pw, ph, 34, WHITE, 60, 1.2f)
-        if (clipOpen.isEmpty()) p.image(img, r.left, r.top, r.width, r.height)
+        if (clipOpen.isEmpty() && img != null) p.image(img, r.left, r.top, r.width, r.height)
         else p.shape(r.left, r.top, r.width, r.height, 0, BLACK, 256)   // under the video view
         val by = y + ph - 24 - 68
         if (clip.isEmpty()) {

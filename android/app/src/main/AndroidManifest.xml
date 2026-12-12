@@ -27,7 +27,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|uiMode|fontScale|locale|layoutDirection|navigation|touchscreen"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|uiMode|fontScale|locale|layoutDirection|navigation|touchscreen|fontWeightAdjustment|mcc|mnc|colorMode"
             android:windowSoftInputMode="adjustNothing"
             android:screenOrientation="fullUser"
             android:launchMode="singleTask">

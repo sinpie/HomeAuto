@@ -51,6 +51,18 @@ class LancapPeerTest {
         assertEquals(0L, link.status().rejected)
     }
 
+    @Test fun aUiThatStoodStillGetsANewSession() {
+        connect()
+        val s1 = link.sessions
+        fake.send(*Array(70) { "ELEV|${it % 20 + 1}|0|0" })        // the queue holds 64; nobody takes any for over 5 s
+        assertTrue("lost", waitFor(9000) { link.linesLost })
+        link.resync()
+        assertTrue(fake.accept()); assertTrue(waitFor { link.sessions == s1 + 1 && link.status().connected })
+        assertFalse(link.linesLost)
+        fake.send("CAPS|1|rs")
+        assertEquals(listOf("CAPS|1|rs"), popAll(1))               // the old session's lines are gone, this one's first is there
+    }
+
     @Test fun sequenceGapDropsTheLinkAndItComesBackAtOnce() {
         connect()
         val s1 = link.sessions

@@ -117,6 +117,25 @@ class RecPlayerTest {
         assertEquals(0, r.cctvAsked)
     }
 
+    @Test fun lateStopOfAnEarlierViewingIsIgnored() = session { p, r ->
+        r.cctv(2); assertEquals("C2", p.up())
+        r.cctv(0); assertEquals("C0", p.up())
+        r.cctv(2); assertEquals("C2", p.up())
+        p.record("Q2|stop"); p.record("J2|x")      // the C0's answer comes after the second C2
+        waitFor { r.cctvBad == 1L }
+        assertEquals(2, r.cctvAsked); assertEquals("", r.cctvEnded)
+    }
+
+    @Test fun brokenLinkKeepsThePosition() = session { p, r ->
+        r.play(5, 0); assertEquals("P5|0", p.up())
+        p.record("R5|60|8003|20")
+        waitFor { r.playing == 5L }
+        p.sock.close()
+        waitFor { !r.isOpen() }
+        assertEquals(5L, r.endedId); assertEquals("link", r.ended)
+        assertTrue(r.positionMs() in 20000L..25000L)
+    }
+
     @Test fun lobbyCallClosesTheLink() = session { p, r ->
         r.play(5, 0)
         assertEquals("P5|0", p.up())

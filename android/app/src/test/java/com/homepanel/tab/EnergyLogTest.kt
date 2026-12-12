@@ -114,6 +114,15 @@ class EnergyLogTest {
         assertEquals(300.0, ch.lastMonth, 0.0)
     }
 
+    @Test fun noForecastWithoutTheMonthsStart() {
+        val log = EnergyLog()
+        val cal = Calendar.getInstance().apply { clear(); set(2026, Calendar.DECEMBER, 10, 12, 0) }
+        for (d in 3..10) log.addDay(20261200 + d, doubleArrayOf(1000.0 + 10 * d, Double.NaN, Double.NaN, Double.NaN, Double.NaN))
+        val ch = log.month(0, cal.timeInMillis)!!
+        assertFalse(ch.startKnown); assertEquals(10.0, ch.dailyAvg, 1e-9)
+        assertTrue(ch.forecast.isNaN())                       // the first two days' use is missing
+    }
+
     @Test fun monthChartWithoutEnoughDays() {
         val log = EnergyLog()
         val cal = Calendar.getInstance().apply { clear(); set(2026, Calendar.DECEMBER, 10, 12, 0) }

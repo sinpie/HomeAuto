@@ -29,6 +29,10 @@ object NativeCodecs {
     @JvmStatic external fun h263Decode(h: Long, input: ByteArray, len: Int): Int
     @JvmStatic external fun h263Size(h: Long): Int
     @JvmStatic external fun h263Argb(h: Long, out: IntArray): Int
+    // the link's record cipher (record.c, used by VideoLink.RecordCipher): 1 = done, 0 = bad arguments
+    @JvmStatic external fun recKey(key: ByteArray, state: IntArray): Int
+    @JvmStatic external fun recXor(state: IntArray, prefix: Int, seq: Int, src: ByteArray, srcOff: Int, dst: ByteArray, dstOff: Int, n: Int): Int
+    @JvmStatic external fun recTag(state: IntArray, label: Int, seq: Int, data: ByteArray, off: Int, n: Int, out: ByteArray): Int
 
     /** Size in bytes of the G.723.1 frame that starts with this byte (from its 2 low bits). */
     fun g723FrameBytes(first: Byte) = when (first.toInt() and 3) { 0 -> 24; 1 -> 20; 2 -> 4; else -> 1 }

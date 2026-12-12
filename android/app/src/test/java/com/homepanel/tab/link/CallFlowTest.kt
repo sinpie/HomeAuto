@@ -62,6 +62,35 @@ class CallFlowTest {
         assertEquals("8003", c.callEntries()[0].station); assertEquals(1, c.callEntries()[0].door)
     }
 
+    @Test fun aCallClosedHereDoesNotRingAgainOnANewLink() {
+        fake.send("RING|1", "DOOR|ring|8003|1797000000")
+        until { c.activeRing == 1 && c.ringStation == "8003" }
+        c.dismissRing()
+        fake.send("RING|2"); until { c.activeRing == 2 }; c.dismissRing()
+        val n = c.callEntries().size
+        fake.send("DOOR|ring|8003|1797000000", "STAT|1|1|1")        // LANcap repeats the call on every connect
+        until { c.lancapStat == "1|1|1" }
+        assertEquals(-1, c.activeRing); assertEquals(n, c.callEntries().size)
+        fake.send("DOOR|ring|8003|1797000099")                       // another call
+        until { c.activeRing >= 0 }
+        assertEquals(n + 1, c.callEntries().size)
+    }
+
+    @Test fun twoSettingsChangedOfflineAreBothSent() {
+        fake.drop(); until { !c.lancapStatus.connected }
+        c.setEnergyGoal(0, 300); c.pickLocation(37.5, 127.0)
+        assertTrue(fake.accept())
+        val got = listOf(sent(), sent())
+        assertTrue(got.toString(), got.any { it!!.startsWith("SET|egoal|300|") } && got.any { it!!.startsWith("SET|loc|37.5") })
+    }
+
+    @Test fun aHomeDoorBellIsNotTheLobbyCallOfTheSameMinute() {
+        c.addRing(0); c.dismissRing()
+        fake.send("HIST|V|${System.currentTimeMillis() / 1000}|8003|miss|-|-|1f", "HIST|END|1")
+        until { c.callEntries().size == 2 }
+        assertEquals(setOf(0, 1), c.callEntries().map { it.door }.toSet())
+    }
+
     @Test fun answerOpenHangUp() {
         ring(); answer()
         assertTrue(c.canOpenDoor())

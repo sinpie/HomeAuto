@@ -46,7 +46,8 @@ class MapTiles(private val onTile: () -> Unit) {
     @Volatile var error = ""; private set
     private object EMPTY
     /** The picker closed: its tiles (up to ~65 MB) are not kept for the weeks until it opens again. */
-    fun release() { cache.evictAll(); labels.evictAll() }
+    fun release() { synchronized(pending) { ++round }; cache.evictAll(); labels.evictAll() }
+    @Volatile private var round = 0   // a download of an earlier round is not kept (it would fill the released cache)
 
     private fun key(z: Int, x: Int, y: Int) = (z.toLong() shl 48) or (x.toLong() shl 24) or y.toLong()
 
@@ -59,10 +60,11 @@ class MapTiles(private val onTile: () -> Unit) {
             failedAt[k]?.let { if (System.currentTimeMillis() - it < 10000) return null }
             pending += k
         }
+        val r = round
         pool.execute {
-            val b = try { fetch(z, x, y) } catch (_: Throwable) { null }   // out of memory while decoding too: the tile must leave `pending`
-            synchronized(pending) { pending -= k; if (b == null) failedAt[k] = System.currentTimeMillis() else failedAt.remove(k) }
-            if (b != null) { cache.put(k, b); error = "" }
+            val b = if (r != round) null else try { fetch(z, x, y, r) } catch (_: Throwable) { null }   // out of memory while decoding too: the tile must leave `pending`
+            synchronized(pending) { pending -= k; if (r != round) failedAt.remove(k) else if (b == null) failedAt[k] = System.currentTimeMillis() else failedAt.remove(k) }
+            if (b != null) synchronized(pending) { if (r == round) { cache.put(k, b); error = "" } }
             onTile()
         }
         return null
@@ -86,7 +88,7 @@ class MapTiles(private val onTile: () -> Unit) {
         } catch (e: Exception) { lastCode.set(-1); error = "지도 연결 실패"; null } finally { c.disconnect() }
     }
 
-    private fun fetch(z: Int, x: Int, y: Int): Bitmap? {
+    private fun fetch(z: Int, x: Int, y: Int, r: Int): Bitmap? {
         val satellite = z > MAP_STREET_MAX_ZOOM
         val bytes = download("$BASE${if (satellite) "World_Imagery" else "World_Street_Map"}/MapServer/tile/$z/$y/$x") ?: return null
         // RGB 565 like the panel's own screen: half the memory (twice the tiles in the cache), labels still blend onto it
@@ -104,7 +106,7 @@ class MapTiles(private val onTile: () -> Unit) {
             if (label == null) {
                 val b = download("$BASE${LABEL_LAYERS[k]}/MapServer/tile/$lz/$py/$px")
                 label = b?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } ?: if (lastCode.get() == 404) EMPTY else null
-                if (label != null) labels.put(lk, label)
+                if (label != null) synchronized(pending) { if (r == round) labels.put(lk, label) }
             }
             if (label is Bitmap) {
                 val part = TILE shr shift
