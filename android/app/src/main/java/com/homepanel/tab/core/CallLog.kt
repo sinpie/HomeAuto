@@ -18,7 +18,8 @@ import java.util.concurrent.Executors
  *  caller: the calling device's address as LANcap saw it (CALLER|<station>|<ip>, HIST), "" = not known. */
 data class CallEntry(val car: Boolean, val at: Long, val door: Int = 0, val station: String = "", val outcome: String = "",
                      val photo: String = "", val time: String = "", val plate: String = "", val kind: String = "",
-                     val clip: String = "", val caller: String = "")
+                     val clip: String = "", val caller: String = "",
+                     val rec: Long = 0L)   // made only from LANcap's recording rec (goes with it); 0: a call seen here or in LANcap's history
 
 object CallFormat {
     /** The outcome after a call was answered ("talk") or the door opened ("open") at where ("", "@here", "@other"):
@@ -27,15 +28,17 @@ object CallFormat {
         if (what == "talk" && old.substringBefore('@') == "open") old else what + where
     private fun clean(s: String) = s.filter { it != '\t' && it != '\n' && it != '\r' }
     fun line(e: CallEntry): String = if (e.car) listOf("C", e.at, clean(e.kind), clean(e.time), clean(e.plate)).joinToString("\t")
-        else listOf("V", e.at, e.door, clean(e.station), clean(e.outcome), clean(e.photo), clean(e.clip), clean(e.caller)).joinToString("\t")
+        else (listOf("V", e.at, e.door, clean(e.station), clean(e.outcome), clean(e.photo), clean(e.clip), clean(e.caller)) +
+              (if (e.rec != 0L) listOf(e.rec) else emptyList())).joinToString("\t")
     fun parse(l: String): CallEntry? {
         val f = l.split('\t')
         val at = f.getOrNull(1)?.toLongOrNull() ?: return null
         return when {
             f[0] == "C" && f.size == 5 -> CallEntry(true, at, kind = f[2], time = f[3], plate = f[4])
-            f[0] == "V" && f.size in 6..8 -> {   // 6: before clips, 7: before the caller's address
+            f[0] == "V" && f.size in 6..9 -> {   // 6: before clips, 7: before the caller's address, 9: made from a recording
                 val door = f[2].toIntOrNull()?.takeIf { it in DOOR_NAMES.indices } ?: return null
-                CallEntry(false, at, door, f[3], f[4], f[5], clip = f.getOrElse(6) { "" }, caller = f.getOrElse(7) { "" })
+                CallEntry(false, at, door, f[3], f[4], f[5], clip = f.getOrElse(6) { "" }, caller = f.getOrElse(7) { "" },
+                          rec = f.getOrNull(8)?.toLongOrNull() ?: 0L)
             }
             else -> null
         }

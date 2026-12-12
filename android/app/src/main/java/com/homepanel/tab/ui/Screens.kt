@@ -52,7 +52,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
     private val noteY get() = if (portrait) 880f else 554f
 
     private val pageIcons = mapOf(Page.HOME to IconId.HOME, Page.WEATHER to IconId.CLOUD_SUN, Page.BOILER to IconId.FLAME,
-        Page.CONTROL to IconId.POWER, Page.ENERGY to IconId.WX_BOLT, Page.CALLS to IconId.BELL, Page.SETTINGS to IconId.GEAR)
+        Page.CONTROL to IconId.POWER, Page.ENERGY to IconId.WX_BOLT, Page.CALLS to IconId.BELL, Page.CCTV to IconId.CCTV, Page.SETTINGS to IconId.GEAR)
     private val doorIcons = listOf(IconId.DOOR, IconId.BUILDING, IconId.PARKING, IconId.BUILDING, IconId.HEADSET, IconId.HEADSET)
     // calls page: which page of the history, and the photo shown large ("" = none)
     private var callsPage = 0
@@ -73,6 +73,12 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         recThumbs[id] = b
         while (recThumbs.size > 40) recThumbs.remove(recThumbs.keys.first())
         return b
+    }
+    private var cctvSrc: Bitmap? = null; private var cctvImg: ImageBitmap? = null
+    private fun cctvFrame(): ImageBitmap? {
+        val f = c.recPlayer.cctvFrame ?: return null
+        if (f !== cctvSrc) { cctvSrc = f; cctvImg = f.asImageBitmap() }
+        return cctvImg
     }
     private fun recFrame(): ImageBitmap? {
         val f = c.recPlayer.frame ?: return null
@@ -113,7 +119,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         DrawStats.time("page_" + c.page.name.lowercase()) {
             when (c.page) {
                 Page.HOME -> drawHome(); Page.WEATHER -> drawWeather(); Page.BOILER -> drawBoiler()
-                Page.CONTROL -> drawControl(); Page.ENERGY -> drawEnergy(); Page.CALLS -> drawCalls(); Page.SETTINGS -> drawSettings()
+                Page.CONTROL -> drawControl(); Page.ENERGY -> drawEnergy(); Page.CALLS -> drawCalls(); Page.CCTV -> drawCctv(); Page.SETTINGS -> drawSettings()
             }
         }
         drawNotice()
@@ -139,7 +145,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         p.iconCenter(IconId.HOME, S24, 46, 51, ON_ACCENT)
         p.text(80, 34, "우리집", TEXT, Font.TITLE)
         val pages = c.navPages()
-        val pitch = if (pages.size > 6) 61 else 66   // seven pages still end above the date
+        val pitch = if (pages.size > 7) 54 else if (pages.size > 6) 61 else 66   // seven or eight pages still end above the date
         pages.forEachIndexed { k, pg ->
             val y = 112 + k * pitch
             val on = c.page == pg
@@ -955,6 +961,58 @@ class Screens(private val p: Painter, private val c: PanelController, private va
 
     /** The player: a recording kept on LANcap, picture and both voices, with a seek bar, 10 s steps, the recordings
      *  before and after it, and delete (asked first: it goes from every pad). */
+    /** The complex's CCTV: the live channels LANcap found (CCTV|S), the chosen one's pictures as they come. */
+    private fun drawCctv() {
+        val x = contentX; val w = contentW
+        val y0 = if (portrait) 216f else 126f
+        val h = if (portrait) 690f else 460f
+        p.glass(x, y0, w, h, 26)
+        val chans = c.cctvChannels()
+        val pl = c.recPlayer
+        if (chans.isEmpty()) {
+            p.centerText(x, y0 + h / 2 - 30, w, if (c.cctvLive?.all { it == '-' } == true) "카메라를 확인하는 중입니다" else "응답하는 카메라가 없습니다", FAINT)
+            p.centerText(x, y0 + h / 2 + 6, w, "LANcap이 한 시간마다 다시 확인합니다", FAINT, Font.CAPTION)
+            return
+        }
+        // the picture: as large as fits, buttons beside it (landscape) or under it (portrait)
+        val bw = if (portrait) 0f else 168f
+        val vx = x + 22; val vy = y0 + 22
+        val vw = w - 44 - (if (portrait) 0f else bw + 18)
+        val vh = if (portrait) vw * 3 / 4 else h - 44
+        p.shape(vx, vy, vw, vh, 14, BLACK, 256)
+        val showing = pl.cctvCh == c.cctvCh && pl.cctvAsked == c.cctvCh
+        val img = if (showing) cctvFrame() else null
+        if (img != null) {
+            val k = min(vw / img.width, vh / img.height)
+            p.image(img, vx + (vw - img.width * k) / 2, vy + (vh - img.height * k) / 2, img.width * k, img.height * k)
+        }
+        val status = when {
+            c.activeRing >= 0 || c.talk != PanelController.Talk.NONE -> "통화 중에는 볼 수 없습니다"
+            pl.state == com.homepanel.tab.link.RecPlayer.State.FAILED -> "LANcap에 연결할 수 없습니다"
+            !pl.ready() -> "연결 중"
+            pl.cctvAsked == 0 && pl.cctvEnded.isNotEmpty() -> when (pl.cctvEnded) {
+                "gone" -> "이 카메라가 응답하지 않습니다"; "off" -> "CCTV가 꺼져 있습니다"; "busy" -> "지금은 볼 수 없습니다"
+                "call" -> "호출이 와서 멈췄습니다"; else -> "다시 연결하는 중"
+            }
+            img == null -> "화면을 받는 중"
+            else -> ""
+        }
+        if (status.isNotEmpty()) {
+            val sw = p.textWidth(status, Font.CAPTION) + 32
+            p.shape(vx + vw / 2 - sw / 2, vy + vh / 2 - 17, sw, 34, 17, BLACK, 200)
+            p.centerText(vx + vw / 2 - sw / 2, vy + vh / 2 - 12, sw, status, TEXT, Font.CAPTION)
+        }
+        p.hit(vx, vy, vw, vh, flash = false) { _, _ -> c.cctvRetry() }
+        // one button per live channel
+        chans.forEachIndexed { i, ch ->
+            val on = ch == c.cctvCh
+            val (bx, by, bwd) = if (portrait) Triple(vx + (i % 2) * ((vw + 16) / 2), vy + vh + 22 + (i / 2) * 74, (vw - 16) / 2)
+                                else Triple(vx + vw + 18, vy + i * 74, bw)
+            p.button(bx, by, bwd, 60, "카메라 $ch", if (on) ACCENT else WHITE, if (on) 256 else 30, if (on) ON_ACCENT else TEXT, IconId.CCTV)
+            p.hit(bx, by, bwd, 60) { _, _ -> c.cctvPick(ch) }
+        }
+    }
+
     private fun drawRecPlayer() {
         val it = c.recs.items.firstOrNull { r -> r.id == c.recOpen } ?: run { c.closeRec(); return }
         val pl = c.recPlayer

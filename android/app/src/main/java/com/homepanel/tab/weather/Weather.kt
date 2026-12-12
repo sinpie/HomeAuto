@@ -180,7 +180,7 @@ class Weather(private val net: NetworkInfo, private val store: LocationStore) {
             c.instanceFollowRedirects = true
             lastHttpCode = c.responseCode
             if (lastHttpCode != 200) { c.disconnect(); return null }
-            c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            c.inputStream.use { String(readCapped(it, 512 * 1024) ?: return null, Charsets.UTF_8) }
         } catch (e: Exception) { lastHttpCode = -1; null }
     }
     private fun failure(what: String) = "$what ($lastHttpCode)"
@@ -196,7 +196,7 @@ class Weather(private val net: NetworkInfo, private val store: LocationStore) {
         } catch (e: Exception) { if (report) error = "위치 응답 오류"; null }
     }
     private fun placeName(la: Double, lo: Double): String? {
-        val body = httpGet("https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=%.4f&lon=%.4f&zoom=14&accept-language=ko".format(java.util.Locale.ROOT, la, lo)) ?: return null
+        val body = httpGet("https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=%.3f&lon=%.3f&zoom=14&accept-language=ko".format(java.util.Locale.ROOT, la, lo)) ?: return null
         return try { placeNameFrom(body) } catch (e: Exception) { null }
     }
     private fun fetch(): Boolean {
@@ -289,5 +289,15 @@ class Weather(private val net: NetworkInfo, private val store: LocationStore) {
             } catch (e: InterruptedException) { return }
             catch (e: Exception) { error = e.javaClass.simpleName; try { Thread.sleep(2000) } catch (_: InterruptedException) { return } }
         }
+    }
+}
+
+/** All of input, or null if it is longer than max bytes (a hostile or broken server cannot fill the memory). */
+fun readCapped(input: java.io.InputStream, max: Int): ByteArray? {
+    val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192)
+    while (true) {
+        val n = input.read(buf); if (n < 0) return out.toByteArray()
+        if (out.size() + n > max) return null
+        out.write(buf, 0, n)
     }
 }

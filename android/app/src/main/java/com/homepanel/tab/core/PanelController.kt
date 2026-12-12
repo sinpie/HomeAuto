@@ -42,7 +42,7 @@ import kotlin.math.roundToLong
 // so the screen is recomposed only then.
 // Unknown values are shown as unknown; no command is assumed to succeed.
 
-enum class Page(val title: String) { HOME("홈"), WEATHER("날씨"), BOILER("보일러"), CONTROL("제어"), ENERGY("에너지"), CALLS("방문 호출"), SETTINGS("설정") }
+enum class Page(val title: String) { HOME("홈"), WEATHER("날씨"), BOILER("보일러"), CONTROL("제어"), ENERGY("에너지"), CALLS("방문 호출"), CCTV("CCTV"), SETTINGS("설정") }
 
 // 0..2 = the panels' RING|<n> doors; 3 = a lobby station LANcap has no index for (INTERCOM_DOORS)
 // 0 the flat's own door (bus), 1 and 2 the lobby doors LANcap numbers (RING|n), 3 a lobby station not known,
@@ -115,6 +115,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         const val ANSWER_VIDEO_MS = 3000L        // ANSWER waits for the video link (it carries the voice) this long
         const val HIST_SAME_MS = 90_000L         // a HIST visit this close to one seen here (same station) is that call
         private val CALLER_ADDR = Regex("""[0-9A-Fa-f.:]{2,39}""")
+        const val WATCH_IDLE_MS = 300_000L      // a recording or the CCTV being watched keeps the screen on this long
         const val REC_KEEP_MS = 60_000L         // the recordings link stays this long after the last look at them
         const val REC_RETRY_MS = 10_000L
         const val REC_SKIP_S = 10
@@ -164,7 +165,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     }
     private fun checkIdle() {
         if (dimmed || activeRing >= 0) return
-        if (nowMs() - lastTouchAt > config.idleSec * 1000L) {
+        // watching a recording or the CCTV: the screen stays on for 5 minutes without a touch (then dark, and C0)
+        val watching = recPlaying() || (page == Page.CCTV && recPlayer.cctvAsked != 0)
+        val idle = if (watching) maxOf(config.idleSec * 1000L, WATCH_IDLE_MS) else config.idleSec * 1000L
+        if (nowMs() - lastTouchAt > idle) {
             dimmed = true; host.setBrightness(config.dimLevel); dirty = true
             if (config.homeOnIdle && !pickerOpen && !wifi.open && !gasConfirm && talk == Talk.NONE) page = Page.HOME
         }
@@ -720,8 +724,9 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                     .minByOrNull { kotlin.math.abs(it.at - at) }
                 if (same != null) {
                     val door = if (same.door == 3 && kindDoor != null) kindDoor else same.door
-                    if ((same.caller.isEmpty() && ip.isNotEmpty()) || (same.outcome.isEmpty() && outcome.isNotEmpty()) || door != same.door)
-                        updateEntry(same) { it.copy(caller = it.caller.ifEmpty { ip }, outcome = it.outcome.ifEmpty { outcome }, door = door) }   // the call on screen keeps pointing at it
+                    if ((same.caller.isEmpty() && ip.isNotEmpty()) || (same.outcome.isEmpty() && outcome.isNotEmpty()) || door != same.door || same.rec != 0L)
+                        updateEntry(same) { it.copy(caller = it.caller.ifEmpty { ip }, outcome = it.outcome.ifEmpty { outcome }, door = door,
+                                                    station = it.station.ifEmpty { st }, rec = 0L) }   // the call on screen keeps pointing at it
                     return
                 }
                 val door = kindDoor ?: calls.entries.firstOrNull { !it.car && it.station == st }?.door ?: 3
@@ -791,12 +796,43 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     fun recEntry(r: RecItem): CallEntry? = callEntries().filter { !it.car && (r.station.isEmpty() || it.station.isEmpty() || it.station == r.station) && kotlin.math.abs(it.at - r.atMs) < HIST_SAME_MS }
         .minByOrNull { kotlin.math.abs(it.at - r.atMs) }
     fun recNoPicture(id: Long) = id in recNoThumb
+    // ---------- the complex's CCTV (LANcap 7.7, user 2026-12-12) ----------
+    // CCTV|S|<one character per channel: 1 live, 0 no answer, - not checked yet>; never received: no CCTV (menu hidden).
+    // Only live channels are shown. The pictures come over the playback link (C<ch> / J / Q); LANcap stores none.
+    var cctvLive: String? = null; private set
+    var cctvCh = 0                                  // the channel chosen on the page
+    private var cctvSentAt = 0L
+    fun cctvChannels(): List<Int> = cctvLive?.mapIndexedNotNull { i, ch -> if (ch == '1') i + 1 else null } ?: emptyList()
+    fun cctvVisible() = cctvLive != null && !demo
+    fun cctvPick(ch: Int) { if (ch in cctvChannels() && ch != cctvCh) { cctvCh = ch; cctvSentAt = 0L; dirty = true } }
+    fun cctvRetry() { cctvSentAt = 0L; dirty = true }
+    private fun cctvLine(l: String) {
+        val v = l.substringAfter("CCTV|S|", "")
+        if (v.isEmpty() || v.length > 8 || v.any { it != '0' && it != '1' && it != '-' }) return
+        cctvLive = v
+        if (cctvCh !in cctvChannels()) cctvCh = cctvChannels().firstOrNull() ?: 0
+        if (page == Page.CCTV && !cctvVisible()) go(Page.HOME)
+        dirty = true
+    }
+    /** The CCTV page's pictures: asked for while it is shown (again every 30 s; LANcap ends a viewing after 60 s without C). */
+    private fun checkCctv(now: Long) {
+        val pl = recPlayer
+        val watching = page == Page.CCTV && !dimmed && activeRing < 0 && talk == Talk.NONE && cctvCh in cctvChannels()
+        if (!pl.ready()) return
+        if (!watching) { if (pl.cctvAsked != 0) pl.cctv(0); return }   // left the page: C0 at once (the link may stay a while)
+        if (pl.playing != 0L || pl.asked != 0L) return
+        // an ended viewing (gone, off, busy...) is asked again after 10 s, not on every tick
+        val again = if (pl.cctvAsked == cctvCh) 30_000L else if (pl.cctvEnded.isEmpty() || pl.cctvEnded == "timeout") 0L else 10_000L
+        if (now - cctvSentAt >= again) { pl.cctv(cctvCh); cctvSentAt = now }
+    }
     private fun recLine(l: String) {
         val before = recs.deleted; val failed = recs.deleteFailed
         recs.line(l)
         recs.itemOf(l)?.let { recToHistory(it) }
         if (recs.deleted != before) {
             calls.dropRecThumb(recs.deleted); recHaveThumb -= recs.deleted
+            // a visit known only from that recording goes with it (as on the P4, user 2026-12-12)
+            calls.entries.filter { !it.car && it.rec == recs.deleted }.forEach { calls.remove(it) }
             if (recOpen == recs.deleted) { closeRec(); notice("녹화를 지웠습니다") }
         }
         if (recs.deleteFailed != failed && recs.deleteFailed == recOpen) notice("녹화를 지우지 못했습니다")
@@ -822,7 +858,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             else -> "miss"
         }
         val door = kindDoor ?: calls.entries.firstOrNull { !it.car && r.station.isNotEmpty() && it.station == r.station }?.door ?: 3
-        calls.insert(CallEntry(false, r.atMs, door, r.station, outcome))
+        calls.insert(CallEntry(false, r.atMs, door, r.station, outcome, rec = r.id))
         ++histAdded; dirty = true
     }
     /** The history page shows calls older than the recordings listed so far: the next page of them. */
@@ -889,7 +925,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             else recNoThumb += id
             dirty = true
         }
-        val looking = page == Page.CALLS || recOpen != 0L
+        val looking = page == Page.CALLS || recOpen != 0L || page == Page.CCTV
         if (looking) recLookAt = now
         // not while the call's link runs (the photo, the pad's own clip): a second link from this address would end it
         val want = recs.recording() && activeRing < 0 && talk == Talk.NONE && !video.active() && (looking || now - recLookAt < REC_KEEP_MS) && recLookAt != 0L
@@ -901,6 +937,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             if (h != null && config.lancapKey.length == 64) { recOpenTry = now; recPlayer.open(h, VideoLink.PORT, config.lancapKey) }
         }
         if (!recPlayer.isOpen()) recTried.clear()   // asked on a link that is gone: no answer will come
+        checkCctv(now)
         if (recPlayer.ready()) {
             if (recOpen != 0L && recPlayAt >= 0) { recPlayer.play(recOpen, recPlayAt); recPlayAt = -1 }
             if (!recPlayer.busy() && recOpen == 0L) {   // thumbnails of the listed ones (T is refused while playing)
@@ -917,9 +954,10 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     }
 
     // ---------- navigation ----------
-    fun navPages(): List<Page> = Page.entries.filter { it != Page.CONTROL || controlVisible() }
+    fun navPages(): List<Page> = Page.entries.filter { (it != Page.CONTROL || controlVisible()) && (it != Page.CCTV || cctvVisible()) }
     fun go(p: Page) {
-        if (p == Page.ENERGY) { energyView = 2; dirty = true }   // the energy menu always opens on the monthly view (user request 2026-12-11)
+        if (p == Page.ENERGY) { energyView = 2; dirty = true }
+        if (p == Page.CCTV && cctvCh !in cctvChannels()) cctvCh = cctvChannels().firstOrNull() ?: 0   // the energy menu always opens on the monthly view (user request 2026-12-11)
         if (p != page) { page = p; dirty = true }; if (p == Page.CALLS) seeCalls()
     }
     fun seeCalls() { if (seenRings != totalRings) { seenRings = totalRings; dirty = true } }
@@ -1409,12 +1447,13 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             fromLancap && l.startsWith("ENERGY|") -> { energyLine(l); return }
             fromLancap && l.startsWith("HIST|") -> { histLine(l); return }
             fromLancap && l.startsWith("REC|") -> { recLine(l); return }
+            fromLancap && l.startsWith("CCTV|") -> { cctvLine(l); return }
             fromLancap && l.startsWith("NOTICE|") -> { noticeRaw.addLast(l); while (noticeRaw.size > NOTICE_RAW_MAX) noticeRaw.removeFirst(); return }
             fromLancap && l.startsWith("CAPS|") -> {   // CAPS|<version>|<feature>,<feature>..
                 // a second CAPS line in the same session adds to the first (the list may outgrow one 63-byte line)
                 val got = l.split('|').getOrNull(2)?.split(',')?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
                 val before = lancapCaps
-                if (capsSession != lancap.sessions) recs.reset()   // a new link: REC|S follows when LANcap records
+                if (capsSession != lancap.sessions) { recs.reset(); cctvLive = null }   // CCTV|S follows when LANcap has it   // a new link: REC|S follows when LANcap records
                 if (before != null && capsSession == lancap.sessions) { if (!before.containsAll(got)) { elogAsked = -1L; histAsked = -1L; energyRefreshAt = 0L }; lancapCaps = before + got }
                 else lancapCaps = got
                 capsSession = lancap.sessions; dirty = true
@@ -1636,6 +1675,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 for (it in recs.items.take(10)) out += "REC|item|${it.id}|${it.sec}|${it.station.ifEmpty { "-" }}|${it.kb}|${it.flags.ifEmpty { "-" }}|thumb|${calls.hasRecThumb(it.id)}"
             }
             line.startsWith("RECLINE|") -> { recLine(line.substring(8)); out += "OK" }   // test: as if LANcap sent it
+            line.startsWith("CCTVLINE|") -> { cctvLine(line.substring(9)); out += "OK" }   // test: CCTVLINE|CCTV|S|0100
+            line == "CCTV" -> out += "CCTV|live|${cctvLive ?: "-"}|ch|$cctvCh|asked|${recPlayer.cctvAsked}|showing|${recPlayer.cctvCh}|frames|${recPlayer.cctvFrames}|bad|${recPlayer.cctvBad}|ended|${recPlayer.cctvEnded.ifEmpty { "-" }}|player|${recPlayer.state}"
             line.startsWith("CALLDROP|") -> {   // test cleanup: drop the visit entries of station <s> (CALLDROP|<station>)
                 val st = line.substring(9)
                 val gone = calls.entries.filter { !it.car && st.isNotEmpty() && it.station == st }

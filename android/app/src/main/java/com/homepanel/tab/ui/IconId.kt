@@ -56,4 +56,5 @@ enum class IconId(val res: Int) {
     BACKSPACE(R.drawable.ic_backspace),
     SHIFT(R.drawable.ic_shift),
     CAR(R.drawable.ic_car),
+    CCTV(R.drawable.ic_cctv),
 }

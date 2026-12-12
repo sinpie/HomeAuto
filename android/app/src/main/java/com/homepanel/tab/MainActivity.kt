@@ -90,7 +90,10 @@ class MainActivity : ComponentActivity(), PanelHost {
         map = MapView(tiles)
         val calls = CallLog(java.io.File(filesDir, "calls").apply { mkdirs() }).apply { load() }
         // a new video picture: redraw on the main thread at once (at most one redraw waiting)
-        val video = VideoLink(micAllowed = { checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED }) {
+        val video = VideoLink(micAllowed = {
+            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                ::controller.isInitialized && controller.talk != PanelController.Talk.NONE   // answered here (security review 2026-12-12)
+        }) {
             if (framePosted.compareAndSet(false, true)) loop.post { framePosted.set(false); controller.refresh() }
         }
         // the microphone is used only while this panel has a lobby door call (VideoLink); asked once here, as the call

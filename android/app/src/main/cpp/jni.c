@@ -21,7 +21,7 @@ JNIEXPORT void JNICALL FN(g723Free)(JNIEnv *env, jclass cls, jlong h) { free((vo
 /* One frame from in[off..off+len) into out (240 samples). Returns the bytes used, 0: too short / bad arguments. */
 JNIEXPORT jint JNICALL FN(g723Decode)(JNIEnv *env, jclass cls, jlong h, jbyteArray in, jint off, jint len, jshortArray out)
 {
-    if (!h || off < 0 || len <= 0 || off + len > (*env)->GetArrayLength(env, in) ||
+    if (!h || off < 0 || len <= 0 || len > (*env)->GetArrayLength(env, in) - off ||
         (*env)->GetArrayLength(env, out) < HP_G723_SAMPLES) return 0;
     uint8_t buf[HP_G723_FRAME_BYTES];
     int n = len < HP_G723_FRAME_BYTES ? len : HP_G723_FRAME_BYTES;

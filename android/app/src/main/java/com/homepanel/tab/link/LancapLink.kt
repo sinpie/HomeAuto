@@ -40,7 +40,7 @@ class LancapLink(private val net: NetworkInfo) {
         private val BEACON = Regex("""LANCAP\|1\|(\d{1,5})""")
 
         fun lancapEvent(s: String) = s == "PING" || s == "ELEVERR" || s == "OFFICEERR" ||
-            s.startsWith("ELEV|") || s.startsWith("ELEVLAST|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") || s.startsWith("WIFI|") ||
+            s.startsWith("ELEV|") || s.startsWith("ELEVLAST|") || s.startsWith("CCTV|") || s.startsWith("RING|") || s.startsWith("OFFICE|") || s.startsWith("WALLPAD|") || s.startsWith("WIFI|") ||
             s.startsWith("DOOR|") || s.startsWith("CAR|") ||   // lobby door calls and car arrivals (receive only)
             s.startsWith("SET|") ||   // shared settings relayed by LANcap from another panel
             s.startsWith("RES|ANSWER|") || s.startsWith("RES|OPEN|") ||   // replies to this panel's intercom relay commands
@@ -286,6 +286,7 @@ class LancapLink(private val net: NetworkInfo) {
         var udp: DatagramSocket? = null
         var udpPort = 0
         var lastTry = 0L; var tried = false
+        var lastGood: InetAddress? = null
         var again: Pair<InetAddress, Int>? = null   // the LANcap of a session that just dropped: try it once at once
         val packet = DatagramPacket(ByteArray(64), 64)
         while (true) {
@@ -329,7 +330,9 @@ class LancapLink(private val net: NetworkInfo) {
                     port = m.groupValues[1].toInt()
                     if (port !in 1..65535) continue
                 }
-                if (quick == null && tried && nowMs() - lastTry < gap) continue   // slow down after a failure or drop
+                // slow down after a failure or drop; the LANcap this panel last talked to is tried at once (other senders'
+                // beacons cannot keep it out)
+                if (quick == null && tried && nowMs() - lastTry < gap && from != lastGood) continue
                 tried = true; lastTry = nowMs()
                 val sock = try { rt?.socket() ?: Socket() } catch (_: Exception) { Thread.sleep(1000); continue }
                 try { sock.connect(InetSocketAddress(from, port), 3000) } catch (_: Exception) { sock.close(); continue }
@@ -347,6 +350,7 @@ class LancapLink(private val net: NetworkInfo) {
                     sessions++   // before the writer can see the session: what was asked earlier is not this one's
                     live = s
                     set(true, from.hostAddress ?: "")
+                    lastGood = from
                     var seq = 1L
                     while ((rt != null || net.up()) && !redialFlag && gen == configGen) {   // redial is noticed at the next line (PING every 10 s)
                         val line = readLine(s, FRAME, SILENT_MS) ?: break

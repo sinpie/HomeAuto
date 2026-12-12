@@ -15,6 +15,7 @@ Options: -s SERIAL (adb device), --port 8890.
 """
 import argparse
 import re
+import atexit
 import socket
 import subprocess
 import sys
@@ -83,6 +84,8 @@ def config_lines(values):
 class Link:
     def __init__(self, serial=None, port=DEBUG_PORT):
         adb(serial, 'forward', f'tcp:{port}', f'localabstract:{DEBUG_SOCKET}', capture_output=True)
+        # the forward listens on the PC's loopback only while this tool runs
+        atexit.register(subprocess.run, ['adb'] + (['-s', serial] if serial else []) + ['forward', '--remove', f'tcp:{port}'], capture_output=True)
         self.sock = socket.create_connection(('127.0.0.1', port), timeout=10)
         self.buf = b''
 

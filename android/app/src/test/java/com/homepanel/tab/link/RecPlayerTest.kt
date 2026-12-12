@@ -96,6 +96,27 @@ class RecPlayerTest {
         assertEquals("busy", r.ended); assertEquals(0L, r.playing); assertFalse(r.busy())
     }
 
+    // The complex's CCTV on the same link (7.7): C<ch> up, J<ch>|<JPEG> (up to 128 kB) and Q<ch>|<why> down
+    @Test fun cctvPicturesAndEnd() = session { p, r ->
+        r.cctv(2)
+        assertEquals("C2", p.up())
+        assertTrue(r.busy())                       // no thumbnails while watching
+        p.record("J2|".toByteArray() + ByteArray(128 * 1024))   // the largest picture: the link stays (no decoder here: a bad picture)
+        p.record("J1|".toByteArray() + ByteArray(10))            // a channel not asked for: ignored
+        waitFor { r.cctvBad == 1L }
+        assertTrue(r.ready())
+        r.cctv(3)
+        assertEquals("C3", p.up())
+        p.record("Q2|stop")                        // the end of the channel left: not this one
+        p.record("Q3|gone")
+        waitFor { r.cctvAsked == 0 }
+        assertEquals("gone", r.cctvEnded); assertFalse(r.busy())
+        r.cctv(0)                                  // nothing asked: no C0
+        r.cctv(4); assertEquals("C4", p.up())
+        r.cctv(0); assertEquals("C0", p.up())
+        assertEquals(0, r.cctvAsked)
+    }
+
     @Test fun lobbyCallClosesTheLink() = session { p, r ->
         r.play(5, 0)
         assertEquals("P5|0", p.up())

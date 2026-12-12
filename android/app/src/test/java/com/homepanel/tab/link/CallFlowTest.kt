@@ -242,6 +242,10 @@ class CallFlowTest {
         assertEquals(1, e[0].door); assertEquals("open", e[0].outcome); assertEquals("8003", e[0].station)
         assertEquals(now - 600, c.recFor(e[0])?.id); assertEquals(now - 7195, c.recFor(e[1])?.id)
         assertTrue(c.recs.recording())
+        // deleting: the visit made only from the recording goes with it, the one in LANcap's history stays (user 2026-12-12)
+        fake.send("REC|D|${now - 600}|ok", "REC|D|${now - 7195}|ok")
+        until { c.callEntries().size == 1 }
+        assertEquals("8005", c.callEntries()[0].station)
     }
 
     // ELEVLAST (the last move LANcap saw) and the shared energy goals (SET|egoal), WALLPAD_PROXY.md 7.6

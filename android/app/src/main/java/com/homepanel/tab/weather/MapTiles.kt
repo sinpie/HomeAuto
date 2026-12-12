@@ -82,7 +82,7 @@ class MapTiles(private val onTile: () -> Unit) {
             lastCode.set(code)
             if (code == 404) { null }
             else if (code != 200) { error = "지도 서버 오류 ($code)"; null }
-            else c.inputStream.use { it.readBytes() }
+            else c.inputStream.use { readCapped(it, 2 * 1024 * 1024) }
         } catch (e: Exception) { lastCode.set(-1); error = "지도 연결 실패"; null } finally { c.disconnect() }
     }
 

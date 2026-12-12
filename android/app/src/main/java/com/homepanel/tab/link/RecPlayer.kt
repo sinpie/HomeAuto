@@ -1,6 +1,7 @@
 package com.homepanel.tab.link
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Log
 import java.io.DataInputStream
@@ -23,6 +24,7 @@ import java.util.concurrent.TimeUnit
 class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long, picture: Bitmap?, why: String) -> Unit) {
     enum class State { CLOSED, CONNECTING, READY, FAILED }
     private class Req(val thumb: Boolean, val id: Long)
+    companion object { const val MAX_RECORD = 140_000 }   // a CCTV picture is up to 128 kB (7.7); the call's link keeps VideoLink.MAX_RECORD
 
     @Volatile var state = State.CLOSED; private set
     @Volatile var why = ""; private set                  // why the link closed or failed
@@ -40,6 +42,13 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
     @Volatile private var posAt = 0L
     @Volatile private var gen = 0
     @Volatile private var socket: Socket? = null
+    // the complex's CCTV (7.7): C<ch> asks for a channel's pictures (again within 60 s), C0 stops; J<ch>|<JPEG>, Q<ch>|<why>
+    @Volatile var cctvAsked = 0; private set             // the channel asked for (0: none)
+    @Volatile var cctvCh = 0; private set                // the channel the last picture is of
+    @Volatile var cctvFrame: Bitmap? = null; private set
+    @Volatile var cctvFrames = 0L; private set
+    @Volatile var cctvEnded = ""; private set            // why the last viewing ended (Q reason, or "call"/"link")
+    @Volatile var cctvBad = 0L; private set              // pictures that did not decode
     @Volatile private var queue = LinkedBlockingQueue<String>()   // each run its own: a dead run's writer takes nothing of the next
     private val random = SecureRandom()
 
@@ -58,6 +67,8 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
         socket = null
         if (playing != 0L) { endedId = playing; ended = "stop" }
         playing = 0L; asked = 0L
+        if (cctvAsked != 0) cctvEnded = "link"
+        cctvAsked = 0; cctvCh = 0
         if (state == State.CONNECTING || state == State.READY) state = State.CLOSED
     }
     fun ready() = state == State.READY
@@ -68,7 +79,15 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
     fun stop() { if (playing != 0L || asked != 0L) queue.add("X") }
     /** The first picture of recording id (onThumb). Not while a recording plays (LANcap would say busy). */
     fun thumb(id: Long) { if (isOpen()) queue.add("T$id") }
-    fun busy() = playing != 0L || asked != 0L
+    fun busy() = playing != 0L || asked != 0L || cctvAsked != 0
+    /** Asks for CCTV channel ch's pictures (again within 60 s while watching); 0 stops. */
+    fun cctv(ch: Int) {
+        if (!isOpen() || ch !in 0..9) return
+        if (ch == 0 && cctvAsked == 0) return
+        cctvAsked = ch; if (ch == 0) cctvCh = 0
+        cctvEnded = ""
+        queue.add("C$ch")
+    }
     /** Where the playback is (ms from the recording's start); after it stopped, where it stopped. */
     fun positionMs(): Long {
         val p = if (playing != 0L) posMs + (SystemClock.elapsedRealtime() - posAt) else posMs
@@ -112,7 +131,7 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
             var seq = 1L
             while (g == gen) {
                 val len = input.readInt()
-                if (len < 4 + 1 + 16 || len > VideoLink.MAX_RECORD) return fail(State.FAILED, "length")
+                if (len < 4 + 1 + 16 || len > MAX_RECORD) return fail(State.FAILED, "length")
                 if (body.size < len) body = ByteArray(len)
                 input.readFully(body, 0, len)
                 val pt = cipher.open(body, len, seq) ?: return fail(State.FAILED, "record")
@@ -177,7 +196,23 @@ class RecPlayer(private val onChange: () -> Unit, private val onThumb: (id: Long
                                 else if (req != null) { endedId = req.id; ended = w; if (asked == req.id) asked = 0L; onChange() }
                             }
                         }
-                        if (w == "call") return fail(State.CLOSED, "call")   // a lobby call: the link is the call's now
+                        if (w == "call") { if (cctvAsked != 0) { cctvAsked = 0; cctvCh = 0; cctvEnded = "call" }; return fail(State.CLOSED, "call") }   // a lobby call: the link is the call's now
+                    }
+                    'J' -> {   // J<ch>|<JPEG>: one picture of channel ch, drawn as it comes (no time in it)
+                        val bar = pt.indexOf('|'.code.toByte())
+                        if (bar !in 2..3 || g != gen) continue
+                        val ch = String(pt, 1, bar - 1, Charsets.US_ASCII).toIntOrNull() ?: continue
+                        if (ch != cctvAsked) continue   // a picture of the channel left a moment ago
+                        val b = try { BitmapFactory.decodeByteArray(pt, bar + 1, pt.size - bar - 1) } catch (e: Exception) { null }
+                        if (b == null) { ++cctvBad; continue }
+                        if (g == gen && ch == cctvAsked) { cctvFrame = b; cctvCh = ch; ++cctvFrames; onChange() }
+                    }
+                    'Q' -> {   // Q<ch>|<stop|gone|off|call|timeout|busy>: the viewing ended
+                        val f = String(pt, 1, pt.size - 1, Charsets.US_ASCII).split('|')
+                        val ch = f.getOrNull(0)?.toIntOrNull() ?: continue
+                        if (g != gen || ch != cctvAsked) continue   // the end of a channel left (C<new> or C0 sent since)
+                        cctvEnded = f.getOrNull(1)?.filter { it.isLetter() }?.take(12) ?: ""
+                        cctvAsked = 0; cctvCh = 0; onChange()
                     }
                     else -> {}   // K keepalive; S/E of a call do not come before Zcall
                 }

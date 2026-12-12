@@ -27,8 +27,16 @@ def icon_car(p):   # tablet only (call history: car arrivals)
     p.arc(0.71, 0.72, 0.09, 0, 360)
 
 
+def icon_cctv(p):   # tablet only (the complex's CCTV page): a box camera on a wall arm
+    p.line((0.14, 0.30), (0.70, 0.30), (0.70, 0.56), (0.14, 0.56), closed=True)
+    p.line((0.70, 0.36), (0.88, 0.28), (0.88, 0.58), (0.70, 0.50))
+    p.line((0.36, 0.56), (0.36, 0.74))
+    p.line((0.14, 0.74), (0.50, 0.74))
+    p.arc(0.26, 0.43, 0.04, 0, 360)
+
+
 # Icons only the tablet draws (the panel's pack is unchanged).
-EXTRA_ICONS = [('CAR', icon_car)]
+EXTRA_ICONS = [('CAR', icon_car), ('CCTV', icon_cctv)]
 
 
 def icons():

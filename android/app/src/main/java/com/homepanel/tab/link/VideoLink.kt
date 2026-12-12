@@ -298,10 +298,11 @@ class VideoLink(private val micAllowed: () -> Boolean = { false }, private val o
                         if (!NativeCodecs.loaded || pt.size < 2) continue
                         if (voice == null) voice = try { VoicePlayer() } catch (e: Exception) { Log.w(TAG, "voice: $e"); null }
                         voice?.let { voiceIn += it.play(pt, 1, rec) }
+                        // the microphone only when the user answered on this panel (and allowed it): asked again on the
+                        // next voice record until then, so a voice before the answer does not open it
                         if (!talking) {
-                            talking = true
-                            if (!micAllowed()) mic = "no_permission"
-                            else { val ke = kenc.copyOf(); val km = kmac.copyOf()
+                            if (!micAllowed()) mic = "not_allowed"
+                            else { talking = true; mic = ""; val ke = kenc.copyOf(); val km = kmac.copyOf()
                                 Thread({ talk(g, linkUp, out, ke, km, rec) }, "talk").apply { isDaemon = true; start() } }
                         }
                     }
