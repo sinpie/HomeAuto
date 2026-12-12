@@ -5,6 +5,7 @@
 #include "ep.h"
 #include "ep_msg.h"
 #include "ctl.h"
+#include "cctv.h"
 
 static struct sockaddr_un ctl_peer;
 static socklen_t ctl_peer_len;
@@ -35,6 +36,7 @@ void ctl_event(const char *fmt, ...)
  * EP k <number> <caller ip> <own|template> (the broker is this call's endpoint: the caller's number from its SETUP, "-"
  * when it has none; answered with the station's own script or another station's as the template);
  * k = <caller ip>:<caller port>
+ * lancap-events -> relay: CCTVPIC <camera ip>\n<the camera's whole answer> (a picture for the wallpad, cctv.c)
  * any sender: STATUS (the scripts, the template, the recent lobby calls; see status_send) */
 #define CTL_FAIL(...) do { ctl_event(__VA_ARGS__); return; } while (0)
 
@@ -82,13 +84,17 @@ static struct flow *call_find(const char *ips, int port)
 
 void ctl_read(void)
 {
-	char b[6144];
+	static char b[140 * 1024];   /* a CCTV picture is one datagram (cctv.c) */
 	struct sockaddr_un from;
 	socklen_t fl_len = sizeof from;
 	ssize_t n = recvfrom(rs.ctl_fd, b, sizeof b - 1, MSG_DONTWAIT, (struct sockaddr *)&from, &fl_len);
 	if (n <= 0)
 		return;
 	b[n] = 0;
+	if (n > 8 && !memcmp(b, "CCTVPIC ", 8)) {   /* not a command: the peer stays */
+		cctv_picture((const unsigned char *)b, (size_t)n);
+		return;
+	}
 	if (!strncmp(b, "STATUS", 6) && (!b[6] || b[6] == ' ' || b[6] == '\n')) {   /* a query: answered to its sender, */
 		if (fl_len > offsetof(struct sockaddr_un, sun_path)) {                   /* which does not become the peer */
 			st_to = &from;

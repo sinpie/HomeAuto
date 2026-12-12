@@ -13,7 +13,7 @@ mkdir -p "$OUT"
 R=$HERE/relay
 # the modules (relay/*.h: their interfaces; state.h: the shared state; ringback.h: relay/make-ringback.sh)
 SRC=()
-for m in main state util ports broker learned flow tcp take elev ras script ep ep_msg tpl ring media ctl stats; do
+for m in main state util ports broker learned flow tcp take elev ras script ep ep_msg tpl ring media ctl stats cctv; do
 	SRC+=("$R/$m.c")
 done
 CFLAGS=(-Wall -Wextra -Werror -I"$R")

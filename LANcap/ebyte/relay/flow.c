@@ -3,10 +3,14 @@
 #include "tcp.h"
 #include "take.h"
 #include "elev.h"
+#include "cctv.h"
 #include "ep.h"
 #include "ctl.h"
 
-static const char *mode_name(int m) { return m == M_THROUGH ? "through" : m == M_ELEV ? "elevator" : "elevator (cached)"; }
+static const char *mode_name(int m)
+{
+	return m == M_THROUGH ? "through" : m == M_ELEV ? "elevator" : m == M_ELEV_CACHED ? "elevator (cached)" : m == M_CCTV ? "cctv" : "cctv (answered)";
+}
 
 void flow_log(struct flow *fl, const char *what)
 {
@@ -29,6 +33,7 @@ void flow_finish(struct flow *fl)
 		fl->done = 1;
 		fl->done_at = now();
 		fl->c.rto_at = fl->r.rto_at = 0;
+		cctv_flow_free(fl);
 		if (fl->cx)
 			ep_finish(fl);
 		if (fl->call && fl->take) {
@@ -235,8 +240,10 @@ void on_seg(struct flow *fl, struct leg *l, uint8_t flags, uint32_t seq, uint32_
 				if (!fl->r_dead)
 					fl->r.fin_pending = 1;
 			}
-		} else if (fl->mode == M_ELEV_CACHED)
-			fl->c.fin_pending = 1;     /* the broker answered as the server: it closes too */
+		} else if (fl->mode == M_ELEV_CACHED || fl->mode == M_CCTV_CACHED) {
+			if (!fl->src)
+				fl->c.fin_pending = 1;     /* the broker answered as the server: it closes too (after the whole picture) */
+		}
 		else
 			o->fin_pending = 1;
 	} else if ((flags & F_FIN) && l->fin_rcvd)
@@ -247,7 +254,9 @@ void on_seg(struct flow *fl, struct leg *l, uint8_t flags, uint32_t seq, uint32_
 		take_try(fl);
 	if (fl->mode == M_ELEV && !fl->r_open && l == &fl->c)
 		elev_decide(fl);
-	if (fl->mode != M_ELEV_CACHED && (fl->mode != M_ELEV || fl->r_open))
+	if (fl->mode == M_CCTV && !fl->r_open && l == &fl->c)
+		cctv_decide(fl);
+	if (fl->mode != M_ELEV_CACHED && fl->mode != M_CCTV_CACHED && ((fl->mode != M_ELEV && fl->mode != M_CCTV) || fl->r_open))
 		output(fl, o);
 	output(fl, l);
 	check_done(fl);
@@ -353,6 +362,8 @@ void broker_tick(void)
 		}
 		if (fl->mode == M_ELEV && !fl->r_open)
 			elev_decide(fl);
+		if (fl->mode == M_CCTV && !fl->r_open)
+			cctv_decide(fl);
 		if (fl->take == T_TAKEN && fl->c.fin_rcvd && !fl->c.fin_pending && t - fl->cfin_at > 3) {
 			fl->c.fin_pending = 1;   /* the caller closed and lancap-events did not: close our side too */
 			output(fl, &fl->c);

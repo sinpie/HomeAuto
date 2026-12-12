@@ -31,6 +31,9 @@ void stats(struct port *a, struct port *b)
 	}
 	logm("as the wallpad: %lu connections accepted at once (RELAY_ACCEPT), %lu ARP requests answered%s; %lu stray link segments not passed",
 	     cnt.n_accepted, cnt.n_arp, cfg.arp_answer ? "" : " (RELAY_ARP off)", cnt.n_stray);
+	if (cfg.n_cctv)
+		logm("cctv (%d camera(s)): %lu wallpad requests answered with lancap-events' pictures, %lu passed to the camera; %lu pictures came",
+		     cfg.n_cctv, cnt.n_cctv_cached, cnt.n_cctv_fwd, cnt.n_cctv_pics);
 	if (cfg.poll_base)
 		logm("poll replies (ports %d..%d) kept from the wallpad: %lu", cfg.poll_base, cfg.poll_base + 63, cnt.n_poll_drop);
 }

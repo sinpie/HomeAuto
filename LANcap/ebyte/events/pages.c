@@ -27,6 +27,7 @@
  *   EDAY|<since yyyymmdd> -> EDAY|S|<yyyymmdd>|<E>|<G>|<W>|<H>|<T> ... EDAY|END|<n>  (the first sample between 00:00 and
  *                           01:00 local time of each day, 62 days, kept in PAGES_FILE);  ELOG|FAIL|off, EDAY|FAIL|off */
 #include "pages.h"
+#include "cctv.h"
 #include "door.h"
 #include "estore.h"
 #include "elev.h"
@@ -68,7 +69,7 @@ static char cookie[64];
 static unsigned counter;
 
 /* ---------------------------------------------------------------- jobs */
-enum { J_ENERGY, J_NLIST, J_NGET };
+enum { J_ENERGY, J_NLIST, J_NGET, J_RAW };   /* J_RAW: a request of another module (CCTV) */
 struct job {
 	int kind;
 	int y, m;           /* ENERGY (0 = the current month: the periodic sample) */
@@ -80,6 +81,12 @@ struct job {
 	struct notice_list nl[2];   /* NLIST: all.do pages, ones.do */
 	struct buf acc;     /* NGET: the detail's content address */
 	char date[11];
+	/* J_RAW: the request bytes as they go, to this host; the answer to cb (raw and body only during the call) */
+	char host[16];
+	char *raw_req;
+	double tmo;
+	pages_raw_cb cb;
+	int tag;
 };
 static struct job *jobs[QMAXJOBS];
 static int njobs;
@@ -310,6 +317,8 @@ void pages_wallpad_syn(const struct seg *t)   /* the wallpad opens port 80 itsel
 {
 	if (!on || srv_cfg[0] || (t->fl & 0x12) != 0x02 || !WALLPAD[0] || strcmp(t->sa, WALLPAD) || !strcmp(srv_seen, t->da))
 		return;
+	if (cctv_host_index(t->da) >= 0)   /* its CCTV screen (a camera server), not its page server */
+		return;
 	snprintf(srv_seen, sizeof srv_seen, "%s", t->da);
 	logmsg("pages: the wallpad's own page server is %s", srv_seen);
 	dirty = 1;
@@ -433,7 +442,7 @@ void pages_quit(void)
 }
 
 /* why no request can go now ("" = it can); *code: the pad's reason */
-static const char *blocked(const char **code)
+static const char *blocked(const char **code, int need_server)
 {
 	*code = "off";
 	if (!on)
@@ -446,7 +455,7 @@ static const char *blocked(const char **code)
 	      strchr(HOP_MAC, ':')))
 		return "the wallpad's address is not proven or its request not learned";
 	*code = "server";
-	if (!server()[0])
+	if (need_server && !server()[0])
 		return "no server address (the wallpad's own page request not seen, SERVER_HTTP not set)";
 	*code = "off";
 	if (!filter_ok())
@@ -488,6 +497,28 @@ static void req_send(const char *path, const char *referer)
 	}
 }
 
+static void req_send_raw(const struct job *j)
+{
+	const char *sp = strchr(j->raw_req, ' ');
+	snprintf(h_path, sizeof h_path, "%s %.*s", j->host, sp ? (int)strcspn(sp + 1, " \r\n") : 0, sp ? sp + 1 : "");
+	snprintf(h_srv, sizeof h_srv, "%s", j->host);
+	buf_clear(&h_req);
+	buf_adds(&h_req, j->raw_req);
+	h_port = poll_take_port();
+	h_isn = poll_isn();
+	h_snd = h_isn + 1;
+	h_rcv = 0;
+	h_eof = 0;
+	buf_clear(&h_raw);
+	h_deadline = mono_f() + j->tmo;
+	h_state = H_SYN;
+	next_req_at = mono_f() + 0.2;   /* the caller paces its own requests */
+	if (!tx(0x02, NULL, 0, (const unsigned char *)"\x02\x04\x05\xb4", 4)) {
+		h_state = H_IDLE;
+		result(0, "off", NULL);
+	}
+}
+
 static void got_all(void)
 {
 	struct http_resp r = { 0 };
@@ -505,7 +536,7 @@ static void got_all(void)
 		logmsg("pages: %s: not an answer that can be read", h_path);
 		result(0, "parse", NULL);
 	} else {
-		if (r.cookie[0])
+		if (r.cookie[0] && !(njobs && jobs[0]->kind == J_RAW))
 			snprintf(cookie, sizeof cookie, "%s", r.cookie);
 		result(1, "", &r);
 	}
@@ -778,12 +809,18 @@ static void job_free(struct job *j)
 	notice_list_free(&j->nl[0]);
 	notice_list_free(&j->nl[1]);
 	buf_free(&j->acc);
+	free(j->raw_req);
 	free(j);
 }
 
 static void job_fail(struct job *j, const char *why)
 {
 	char l[64];
+	if (j->kind == J_RAW) {
+		if (j->cb)
+			j->cb(0, why, 0, NULL, 0, NULL, 0, j->tag);
+		return;
+	}
 	if (j->kind == J_ENERGY) {
 		int ym = j->y * 100 + j->m;
 		struct ecache *c = j->m ? ec_get(ym) : NULL;
@@ -821,6 +858,10 @@ static void step(void)   /* the next request of jobs[0] */
 {
 	struct job *j = jobs[0];
 	char p[200];
+	if (j->kind == J_RAW) {
+		req_send_raw(j);
+		return;
+	}
 	if (j->kind == J_ENERGY) {
 		if (j->m)
 			snprintf(p, sizeof p, BASE "energy.do?energyYear=%04d&energyMonth=%02d", j->y, j->m);
@@ -985,6 +1026,14 @@ static void result(int ok, const char *why, struct http_resp *r)
 	if (!njobs)
 		return;
 	struct job *j = jobs[0];
+	if (j->kind == J_RAW) {   /* the caller judges the answer; nothing of the page session changes */
+		if (ok && j->cb)
+			j->cb(1, "", r->status, BUF_D(&h_raw), h_raw.len, BUF_D(&r->body), r->body.len, j->tag);
+		else
+			job_fail(j, why);
+		job_done();
+		return;
+	}
 	if (ok && r->status == 500 && j->tries < 1) {   /* a new session's first answer: ask again (as the wallpad did) */
 		logmsg("pages: %s: answer 500 (a new session), asking again", h_path);
 		j->tries++;
@@ -1043,7 +1092,7 @@ static void backfill(void)
 		return;
 	}
 	const char *code;
-	if (*blocked(&code))
+	if (*blocked(&code, 1))
 		return;
 	for (int i = 0; i < bf_months; i++) {
 		struct energy e;
@@ -1076,7 +1125,7 @@ void pages_tick(void)
 		int was = h_state;
 		conn_end(1);
 		if (was != H_CLOSING) {
-			logmsg("pages: %s: no whole answer in %d s", h_path, REQ_TIMEOUT);
+			logmsg("pages: %s: no whole answer in time", h_path);
 			result(0, "timeout", NULL);
 		}
 	}
@@ -1086,7 +1135,7 @@ void pages_tick(void)
 		conn_end(1);
 	if (emin && mono_s() >= next_sample) {   /* the energy sample */
 		const char *code;
-		if (wall_synced() && !*blocked(&code)) {
+		if (wall_synced() && !*blocked(&code, 1)) {
 			next_sample = mono_s() + sample_every();
 			int have = 0;
 			for (int i = 0; i < njobs; i++)
@@ -1103,7 +1152,7 @@ void pages_tick(void)
 		}
 	}
 	if (njobs && h_state == H_IDLE && mono_f() >= next_req_at) {
-		const char *code, *why = blocked(&code);
+		const char *code, *why = blocked(&code, jobs[0]->kind != J_RAW);
 		static double held;   /* the elevator poll has the connection for a moment: wait up to 8 s, not FAIL|busy */
 		if (*why && !strcmp(code, "busy") && !relay_busy()) {
 			if (!held)
@@ -1130,6 +1179,33 @@ void pages_tick(void)
 		store_at = mono_s();
 		estore_flush();
 	}
+}
+
+/* ---------------------------------------------------------------- requests of other modules (CCTV) */
+const char *pages_raw_blocked(void)
+{
+	const char *code;
+	return blocked(&code, 0);
+}
+
+int pages_raw(const char *host, const char *req, double tmo, pages_raw_cb cb, int tag)
+{
+	unsigned char b[4];
+	if (!on || !ip_parse(host, b) || strlen(req) > 1000 || njobs == QMAXJOBS)
+		return 0;
+	struct job *j = calloc(1, sizeof *j);
+	if (!j)
+		abort();
+	j->kind = J_RAW;
+	snprintf(j->host, sizeof j->host, "%s", host);
+	j->raw_req = strdup(req);
+	if (!j->raw_req)
+		abort();
+	j->tmo = tmo;
+	j->cb = cb;
+	j->tag = tag;
+	jobs[njobs++] = j;
+	return 1;
 }
 
 /* ---------------------------------------------------------------- pad commands */
@@ -1339,7 +1415,7 @@ void pages_status(char *o, size_t n)
 		snprintf(o, n, "off (SERVER_PAGES=0)");
 		return;
 	}
-	const char *code, *why = blocked(&code);
+	const char *code, *why = blocked(&code, 1);
 	char es[320];
 	estore_status(es, sizeof es);
 	snprintf(o, n, "on, server %s; %d queued%s%s; %d energy samples, %d days kept; store: %s", server()[0] ? server() : "unknown", njobs,

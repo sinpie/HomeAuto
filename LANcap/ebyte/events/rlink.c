@@ -147,6 +147,25 @@ int lk_send(const char *line)
 	return 0;
 }
 
+int lk_send_bin(const void *d, size_t n)
+{
+	const char *ctl = RL && RL->links[0] ? RL->links : lk_ctl;
+	struct sockaddr_un a;
+	if (!ctl[0] || !lk_open())
+		return 0;
+	memset(&a, 0, sizeof a);
+	a.sun_family = AF_UNIX;
+	snprintf(a.sun_path, sizeof a.sun_path, "%s", ctl);
+	if (sendto(lk_sock, d, n, MSG_DONTWAIT, (struct sockaddr *)&a, sizeof a) >= 0)
+		return 1;
+	static long logged = NEVER;
+	if (mono_s() - logged >= 60) {
+		logged = mono_s();
+		logmsg("relay: picture to lancap-relay (%s): %s", ctl, strerror(errno));
+	}
+	return 0;
+}
+
 /* STATUS to the relay (lancap-ctl status): 1 = asked (or an answer is on its way), 0 = no relay to ask */
 int lk_status_ask(void)
 {

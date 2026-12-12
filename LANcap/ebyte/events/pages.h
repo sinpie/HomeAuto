@@ -19,5 +19,12 @@ void pages_pkt(const struct seg *t);           /* apartment port: a segment from
 void pages_wallpad_syn(const struct seg *t);   /* wallpad port: the wallpad opens port 80 (its server) */
 int pages_busy(void);      /* a page connection is open */
 void pages_abort(const char *why);   /* cut it (an elevator call goes first) */
+/* a GET of another module (CCTV) on the same connection, as the wallpad: the request bytes exactly as they go, to host
+ * port 80, no whole answer in tmo seconds = "timeout". cb gets ok, the reason when not ok (off, busy, server, timeout,
+ * parse), the status, the raw answer and its body (valid only during the call). 1 = queued (cb comes later) */
+typedef void (*pages_raw_cb)(int ok, const char *why, int status, const unsigned char *raw, size_t rawn,
+                             const unsigned char *body, size_t bodyn, int tag);
+int pages_raw(const char *host, const char *req, double tmo, pages_raw_cb cb, int tag);
+const char *pages_raw_blocked(void);   /* "" = a request can go now, else why not */
 
 #endif

@@ -10,6 +10,7 @@
 #include "rlink.h"
 #include "hist.h"
 #include "pages.h"
+#include "cctv.h"
 #include "rec.h"
 #include "rs485.h"
 #include "poll.h"
@@ -355,6 +356,12 @@ void status_text(struct buf *o)
 		char pg[300];
 		pages_status(pg, sizeof pg);
 		buf_addf(o, "pages: %s\n", pg);
+	}
+	{
+		char cc[200];
+		cctv_status(cc, sizeof cc);
+		if (strncmp(cc, "off (no", 7))
+			buf_addf(o, "cctv: %s\n", cc);
 	}
 	if (rs485_on()) {
 		char rs[400];

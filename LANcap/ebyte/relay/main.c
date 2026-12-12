@@ -105,6 +105,15 @@ int main(int argc, char **argv)
 	}
 	cfg.arp_answer = getenv("RELAY_ARP") && !strcmp(getenv("RELAY_ARP"), "1");
 	cfg.poll_base = getenv("RELAY_POLL_BASE") ? atoi(getenv("RELAY_POLL_BASE")) : 0;
+	if (getenv("RELAY_CCTV_HOSTS")) {   /* the camera servers of the wallpad's CCTV screen, channel order */
+		char cb[200], *save = NULL;
+		snprintf(cb, sizeof cb, "%s", getenv("RELAY_CCTV_HOSTS"));
+		for (char *p = strtok_r(cb, " ,", &save); p && cfg.n_cctv < CCTV_MAX; p = strtok_r(NULL, " ,", &save)) {
+			struct in_addr a;
+			if (inet_aton(p, &a))
+				cfg.cctv_hosts[cfg.n_cctv++] = a.s_addr;
+		}
+	}
 	if (cfg.poll_base <= 0 || cfg.poll_base > 65472 || cfg.poll_base % 64)
 		cfg.poll_base = 0;
 	if (cfg.call_port < 0 || cfg.call_port > 65535)

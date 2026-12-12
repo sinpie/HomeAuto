@@ -6,7 +6,7 @@ Usage: fake_viewer.py --connect HOST [--port 8893] [--keyfile local.env] [--out 
 --talk N: after the first caller voice record (A) arrives, send N voice records (A + one 24-byte G.723.1 frame whose
 bytes 1..5 are "UPnnn", nnn = 0, 1, 2 ..) 30 ms apart (stage 2, "Intercom relay" in the header).
 --send "T[:REC]..": records sent up after the link is there, each T seconds after the one before (recordings: "0.5:P1765400000|0",
-"1:T1765400000", "3:X"). B records (the home's voice of a recording) are counted like A.
+"1:T1765400000", "3:X"; CCTV: "0.5:C2", "5:C0"). J records (CCTV pictures) print one line each. B records (the home's voice of a recording) are counted like A.
 Test key by default (never the real PANEL_KEY); --keyfile reads PANEL_KEY=... from a private file and never prints it."""
 import hashlib, hmac, os, socket, struct, sys, threading, time
 
@@ -77,6 +77,10 @@ try:
             if "--hashes" in sys.argv: print(f"{ts()} picture {'I' if flags & 1 else 'P'} ts {rts} {len(pic)} B {hashlib.sha256(pic).hexdigest()[:16]}", flush=True)
             elif pics in (1, 10) or pics % 100 == 0: print(f"{ts()} {pics} pictures", flush=True)
         elif k == b"K": pass
+        elif k == b"J":   # a CCTV picture: J<ch>|<JPEG>
+            i = pt.index(b"|"); jpg = pt[i + 1:]
+            ok_ = jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9"
+            print(f"{ts()} cctv {pt[1:i].decode()} {len(jpg)} B {'jpeg' if ok_ else 'NOT-JPEG'} {hashlib.sha256(jpg).hexdigest()[:12]}", flush=True)
         elif k == b"A":
             audio += 1
             if audio <= 3 or audio % 20 == 0: print(f"{ts()} voice {audio}: {len(pt) - 1} B {pt[1:9].hex()}", flush=True)

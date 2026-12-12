@@ -7,6 +7,7 @@
 #include "ras.h"
 #include "ep.h"
 #include "media.h"
+#include "cctv.h"
 
 static int is_accept_port(int p)
 {
@@ -225,6 +226,8 @@ int broker_frame(int pi, const unsigned char *f, size_t len)
 	int mode = 0;
 	if (pi == rs.wp_port && from_wp && sip == rs.wp_ip && cfg.elev_port && dpt == cfg.elev_port)
 		mode = M_ELEV;
+	else if (pi == rs.wp_port && from_wp && sip == rs.wp_ip && dpt == 80 && cctv_index(dip) >= 0)
+		mode = M_CCTV;   /* the wallpad's CCTV screen (cctv.c) */
 	else if (pi != rs.wp_port && dip == rs.wp_ip && !memcmp(f, rs.wp_mac, 6) && is_splice_port(dpt))
 		mode = M_THROUGH;
 	if (!mode)

@@ -29,7 +29,10 @@ struct relay_cfg {                  /* from the environment (main.c), not change
 	const char *scr_path;           /* RELAY_CALL_SCRIPT */
 	const char *tpl_path;           /* RELAY_CALL_TEMPLATE: the script for stations without one (NULL: the first) */
 	int rb_port;   /* RELAY_CALL_MEDIA_PORT: the lobby station's and the wallpad's media port (40000) */
+	uint32_t cctv_hosts[4];      /* RELAY_CCTV_HOSTS: the camera servers in channel order (network order) */
+	int n_cctv;
 };
+#define CCTV_MAX 4
 
 struct relay_state {
 	volatile sig_atomic_t stop, dump;   /* SIGTERM/SIGINT; SIGUSR1 (log the counters) */
@@ -53,6 +56,7 @@ struct relay_counters {
 	unsigned long n_ras_local, n_ras_fwd, n_ras_own, n_ras_fail;
 	unsigned long n_ep, n_ep_splice, n_ep_unknown, n_hush, n_ring;   /* n_hush: wallpad sound held back before an answer */
 	unsigned long n_ep_tpl, n_ep_tpl_refused;   /* calls answered through the template; SETUPs it could not explain */
+	unsigned long n_cctv_cached, n_cctv_fwd, n_cctv_pics;   /* the wallpad's CCTV requests answered / passed on; pictures */
 };
 
 extern struct relay_cfg cfg;

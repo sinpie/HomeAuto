@@ -1,6 +1,7 @@
 /* lancap-relay: one TCP leg of a broker link (segments out, retransmission timer, window) */
 #include "state.h"
 #include "tcp.h"
+#include "cctv.h"
 
 /* one TCP segment on a leg; returns 0 when sent */
 static int tcp_tx(struct leg *l, uint8_t flags, uint32_t seq, uint32_t ack, const unsigned char *d, size_t n, int mss)
@@ -114,6 +115,8 @@ void output(struct flow *fl, struct leg *l)
 {
 	if (!l->syn_acked)
 		return;
+	if (fl->src && l == &fl->c)
+		cctv_refill(fl);
 	int send_failed = 0;
 	for (;;) {
 		uint32_t off = l->snd_nxt - l->bseq;

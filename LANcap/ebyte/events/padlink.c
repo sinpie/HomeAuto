@@ -2,6 +2,7 @@
 #include "padlink.h"
 #include "hist.h"
 #include "pages.h"
+#include "cctv.h"
 #include "rs485.h"
 #include "rec.h"
 #include "padx.h"
@@ -387,6 +388,7 @@ static void conn_new(struct pend *p, const unsigned char np[8])
 	send_to(c, "PING");
 	padx_caps(c);
 	rec_hello(c);   /* REC|S (no line when REC=0: the pad records by itself) */
+	cctv_hello(c);  /* CCTV|S (no line when CCTV is off) */
 	char l[96];
 	if (wallpad_known()) {
 		snprintf(l, sizeof l, "WALLPAD|%s", WALLPAD);

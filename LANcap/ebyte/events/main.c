@@ -11,6 +11,7 @@
 #include "hist.h"
 #include "padx.h"
 #include "pages.h"
+#include "cctv.h"
 #include "rec.h"
 #include "rs485.h"
 #include "persist.h"
@@ -352,6 +353,7 @@ static void housekeeping(void)
 	drops_tick();
 	padx_tick();
 	hist_tick();
+	cctv_tick();    /* first: a picture it asks for goes out in this pass */
 	pages_tick();
 	snprintf(l, sizeof l, "%d,%s", NCONNS, poll_mode());
 	store_set(T_LINK, l, 0);
@@ -379,6 +381,7 @@ int main(int argc, char **argv)
 	persist_init();
 	hist_init();
 	pages_init();
+	cctv_init();
 	rs485_init();
 	settings_init();
 	wifi_init();
@@ -520,6 +523,9 @@ int main(int argc, char **argv)
 		rw = rec_wait_ms();   /* a recording being played: its next record's moment */
 		if (rw >= 0 && rw < wait)
 			wait = rw;
+		rw = cctv_wait_ms();   /* a pad watches a camera: the next picture's request */
+		if (rw >= 0 && rw < wait)
+			wait = rw;
 		int r = poll(pf, (nfds_t)n, wait);
 		if (r < 0) {
 			if (errno != EINTR)
@@ -616,5 +622,6 @@ int main(int argc, char **argv)
 	pages_quit();
 	rs485_quit();
 	rec_quit();
+	cctv_quit();
 	quit(0);
 }

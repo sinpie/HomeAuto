@@ -11,6 +11,7 @@ const char *call_links(void);     /* the relay's control socket while it carries
 int lk_open(void);
 int lk_fd(void);
 int lk_send(const char *line);
+int lk_send_bin(const void *d, size_t n);   /* one datagram as it is (CCTVPIC: a text head line, then bytes) */
 void lk_read(void);
 uint64_t lk_next_id(void);
 int lk_ep_has(const char *ck);    /* the broker is the endpoint of this call */

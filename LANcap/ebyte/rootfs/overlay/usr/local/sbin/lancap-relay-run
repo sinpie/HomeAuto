@@ -35,6 +35,9 @@ if [ "${BROKER_LINKS:-1}" = 1 ]; then
 	export RELAY_ARP="${WALLPAD_ARP:-1}" RELAY_ACCEPT="${ACCEPT_PORTS-7001}"
 	# replies to lancap-events' poll ports never go to the wallpad (lancap-bridge's tc filter, done earlier by the relay)
 	export RELAY_POLL_BASE="${POLL_PORT_BASE:-40000}"
+	# the camera servers of the wallpad's CCTV screen (events/cctv.c, relay/cctv.c; private: local.conf): the wallpad's
+	# requests are answered with lancap-events' pictures while a pad watches that camera
+	[ "${CCTV:-1}" = 0 ] || export RELAY_CCTV_HOSTS="${CCTV_HOSTS:-}"
 	# The wallpad's port until its first frame shows it (a quiet wallpad sends nothing for up to 6 minutes): LAN_IF, or
 	# the other one when lancap-events found the cables the other way round (the same rule as lancap-bridge).
 	wp_if="$LAN_IF"

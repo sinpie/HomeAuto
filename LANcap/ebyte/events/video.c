@@ -3,6 +3,7 @@
  * 2048 bytes a frame, opened at the ring and closed at the end or the wallpad's answer. */
 #include "video.h"
 #include "rec.h"
+#include "cctv.h"
 #include "capture.h"
 #include "crypto.h"
 #include "door.h"
@@ -78,6 +79,7 @@ static void vdrop(struct vconn *v, const char *why)
 		}
 	v->dead = 1;
 	rec_viewer_gone(v);
+	cctv_viewer_gone(v);
 	close(v->fd);
 	v->fd = -1;
 	struct vconn **g = realloc(grave, sizeof *grave * (size_t)(ngrave + 1));
@@ -637,6 +639,8 @@ void vconn_read(struct vconn *v)   /* viewer -> LANcap records (stage 2: the pan
 			relay_audio_out(v->peer, pt + 1, cl - 1);
 		else if (pt[0] == 'P' || pt[0] == 'T' || pt[0] == 'X')   /* recordings (rec.c); anything else: ignored */
 			rec_viewer(v, pt, cl);
+		else if (pt[0] == 'C')   /* CCTV (cctv.c) */
+			cctv_viewer(v, pt, cl);
 	}
 }
 

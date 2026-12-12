@@ -54,7 +54,7 @@ struct leg {
 	struct tpk tp;
 };
 
-enum { M_THROUGH = 1, M_ELEV, M_ELEV_CACHED };
+enum { M_THROUGH = 1, M_ELEV, M_ELEV_CACHED, M_CCTV, M_CCTV_CACHED };
 
 struct flow {
 	int used, mode, done, r_open;
@@ -76,6 +76,8 @@ struct flow {
 	struct leg c, r;                  /* c: the side that sent the SYN, r: the other one */
 	double last, born, done_at;
 	int cx;                           /* a lobby call's context (cxs[cx - 1]): the broker as its endpoint, or recorded */
+	unsigned char *src;               /* M_CCTV_CACHED: the picture still to go to the wallpad (cctv.c) */
+	size_t src_n, src_off;
 };
 
 void flow_log(struct flow *fl, const char *what);
