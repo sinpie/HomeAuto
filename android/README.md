@@ -308,7 +308,8 @@ py -3 tools\android_panel.py shot shot.png
 | `WIFILOCK|on/off/auto` | 시험용: WiFi 저지연 잠금 강제 켬·끔 / 자동(기본, 앱을 다시 시작하면 자동). 답 `WIFILOCK|mode|…|held|…` |
 | `WIFISETUP`, `WIFISETUP|open/ssid|…/psk|…/submit/close/forget` | 시험용: LANcap Wi-Fi 입력 창을 손 대신 조작, 상태(`step`·`mode`·`last_fail`·`setup_psk` set/none·`msg`). `forget` = 기억한 이름 지움 |
 | `PAGE|HOME` 등 | 페이지 이동 |
-| `TAP|x|y` | 설계 좌표 터치(손가락과 같이 깨우기·고스트 규칙을 거침), `TAP|done`/`TAP|ignored` |
+| `TAP|x|y` | 설계 좌표 터치(손가락과 같이 깨우기·고스트 규칙을 거침), `TAP|done`/`TAP|ignored`. **실제 단추가 눌림**: 엘리베이터 카드는 왼쪽 글자 부분까지 아래 호출이라 2026-12-12 화면을 깨우려던 (600,20)이 엘리베이터를 실제로 여러 번 부름 → 이제 디버그 터치로는 엘리베이터 호출이 나가지 않음(`TAP|blocked|elevator`, 데모는 예외). `adb shell input tap`은 진짜 손가락과 같아 막히지 않음 |
+| `WAKE` | 화면을 밝히고 대기 시간을 처음부터 다시 셈. 아무것도 누르지 않음 |
 | `PAN|dx|dy` | 지도 끌기 |
 | `CONFIG|ew11|host|port`, `CONFIG|lancap|<64hex>|port`, `CONFIG|place|이름|lat|lon`, `CONFIG|dim|<0..100>`, `CONFIG|setup|<hex>`(LANcap 설정 망 비밀번호), `CONFIG|show` | 설정 |
 | `PING`, `ELEV|…`, `RING|…`, `OFFICE|…`, `DOOR|…`, `CAR|…` | `tools/ha_bridge.py`와 같은 브리지 줄(`DOOR`·`CAR`는 시험용) |
@@ -506,7 +507,7 @@ LANcap이 공동현관 통화를 처음부터 끝까지(그림 + 방문자 음�
 - 지도를 닫은 뒤 끝난 내려받기가 캐시를 다시 채우던 것, 벨소리 파일 오류 때 `MediaPlayer`가 남던 것.
 - 시험용 디버그 줄: `CIPHER`(네이티브 암호와 javax.crypto를 618가지로 비교, 속도), `RECREATE`(액티비티 다시 만들기).
 - **호출 뒤 재생·CCTV**: 호출 때문에 앱이 재생 링크를 닫은 뒤에도 "10초에 한 번만 다시 열기"가 걸려, 호출 직후 녹화나 CCTV를 열면 최대 10초 기다리던 것 → 앱이 닫은 경우에는 바로 다시 엶.
-- **태블릿에서 확인(가짜 LANcap, PC ↔ `adb reverse`, `LANCAPHOST`; 월패드·실제 LANcap에는 아무것도 안 감)**:
+- **태블릿에서 확인(가짜 LANcap, PC ↔ `adb reverse`, `LANCAPHOST`)**:
   CCTV·녹화 재생 중 호출(영상으로 바뀌고 재생 창은 닫힘, 끝나면 CCTV 이어짐), 울리는 중·통화 중 영상 끊김 뒤 재연결(통화 중이면 마이크도), 통화 중 이벤트 링크 끊김 뒤 통화 유지,
   손상된 그림 3초 뒤에도 그림·통화 계속, 패드 녹화가 도는 동안에도 끊으면 마이크 바로 멈춤, 닫은 호출이 재접속 때 다시 안 울림, 패드 녹화 저장, 호출 직후 녹화 재생 5번,
   LANcap 포트가 바뀌었을 때 옛 신호가 쌓여 있어도 약 2초 만에 새 쪽에 연결(같은 주소의 다른 포트로 시험), 세로 화면(모든 메뉴·호출 창·녹화 재생 창).

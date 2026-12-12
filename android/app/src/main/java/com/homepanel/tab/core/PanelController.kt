@@ -996,7 +996,17 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     // ---------- elevator / office ----------
     // dir: 1 = up call, -1 = down call. Through LANcap (encrypted "CALL|U"/"CALL|D"; the state changes only on its
     // answer: ELEV|..|1 = accepted, ELEVERR = refused or failed) or, if present, the USB bridge.
+    /** Runs a debug touch (TAP): it presses everything like a finger except the elevator call, which is the neighbours'
+     *  elevator too (test touches really called it on 2026-12-12). Returns whether a call was held back. */
+    fun debugTouch(block: () -> Unit): Boolean {
+        debugTouch = true; elevatorHeld = false
+        try { block() } finally { debugTouch = false }
+        return elevatorHeld
+    }
+    private var debugTouch = false
+    private var elevatorHeld = false
     fun callElevator(dir: Int) {
+        if (debugTouch && !demo) { elevatorHeld = true; return }
         if (demo) {
             elev.callDir = dir
             if (elev.floor == DEMO_HOME_FLOOR) elev.arrivedAt = nowMs() else elev.calling = true

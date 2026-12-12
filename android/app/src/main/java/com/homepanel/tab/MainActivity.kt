@@ -245,10 +245,12 @@ class MainActivity : ComponentActivity(), PanelHost {
             }
             parts[0] == "TAP" && parts.size == 3 && p != null -> {   // design coordinates, through the wake rule like a finger
                 val x = parts[1].toFloatOrNull() ?: return listOf("ERROR|tap"); val y = parts[2].toFloatOrNull() ?: return listOf("ERROR|tap")
-                val acted = controller.touchDown(x, y) && p.tap(x, y)
+                var acted = false
+                val held = controller.debugTouch { acted = controller.touchDown(x, y) && p.tap(x, y) }
                 controller.refresh()
-                listOf("TAP|${if (acted) "done" else "ignored"}")
+                listOf("TAP|${if (held) "blocked|elevator" else if (acted) "done" else "ignored"}")
             }
+            line == "WAKE" -> { controller.resumed(); controller.refresh(); listOf("WAKE|done") }   // bright again, presses nothing
             parts[0] == "PAN" && parts.size == 3 -> {
                 map.drag(parts[1].toFloatOrNull() ?: 0f, parts[2].toFloatOrNull() ?: 0f); controller.refresh(); listOf("OK")
             }
