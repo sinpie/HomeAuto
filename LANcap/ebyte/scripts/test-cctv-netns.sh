@@ -183,6 +183,32 @@ JB=$(grep -c 'cctv 2 .* jpeg' "$T/B.log" || true); JC=$(grep -c 'cctv 2 .* jpeg'
 [ "$JB" -ge 8 ] && [ "$JC" -ge 8 ] && pass "both viewers get pictures ($JB, $JC)" || fail "viewers got $JB and $JC pictures"
 [ "$R" -le 14 ] && pass "$R requests for two viewers in about 7.5 s (one stream)" || fail "$R requests for two viewers"
 
+echo "== a slow pad: stops reading 6 s while another watches; it then gets the newest, not a backlog"
+ip netns exec cc_box python3 "$HERE/tests/fake_viewer.py" --connect 127.0.0.1 --bind 127.0.0.8 --seconds 12 --send "0.3:C2" --stall 2:6 >"$T/S.log" 2>&1 & PIDS+=($!)
+view F 127.0.0.9 12 "0.3:C2"
+sleep 13
+FJ=$(grep -c 'cctv 2 .* jpeg' "$T/F.log" || true)
+[ "$FJ" -ge 14 ] && pass "the other pad kept its rate ($FJ pictures in about 11 s)" || fail "the other pad got only $FJ"
+RS=$(sed -n 's/^\([0-9:]*\) resumed/\1/p' "$T/S.log")
+BURST=$(awk -v r="$RS" '$1==r && / cctv 2 /' "$T/S.log" | wc -l)
+[ -n "$RS" ] && [ "$BURST" -le 5 ] && pass "the slow pad got $BURST pictures in the second it resumed (no backlog)" || fail "the slow pad got $BURST pictures at once after resuming"
+grep -q 'skipped for a pad behind' <<<"$(ip netns exec cc_box /usr/local/sbin/lancap-ctl status 2>/dev/null || true)$(cat "$T/ev.log")" || true
+sleep 1
+
+echo "== the kill switch while a pad watches: Q2|off after a few seconds, no requests, no busy loop"
+view K 127.0.0.7 14 "0.3:C2"
+sleep 2
+touch /run/lancap-poll-off
+N0=$(reqs 10.99.0.42 40000 40063); C0=$(awk '{print $14+$15}' /proc/$EV/stat)
+sleep 9
+[ "$(reqs 10.99.0.42 40000 40063)" -le "$((N0 + 1))" ] && pass "no camera requests with the kill switch" || fail "requests with the kill switch"
+grep -q 'Q 2|off' "$T/K.log" && pass "the viewer got Q2|off" || fail "no Q2|off: $(grep ' Q ' "$T/K.log")"
+CPU=$(( $(awk '{print $14+$15}' /proc/$EV/stat) - C0 ))
+[ "$CPU" -lt 300 ] && pass "lancap-events used $CPU ticks in 9 s (no busy loop)" || fail "lancap-events used $CPU ticks in 9 s"
+[ "$(grep -c 'pages: not requested' "$T/ev.log")" -le 3 ] && pass "no request spam in the log" || fail "$(grep -c 'pages: not requested' "$T/ev.log") 'not requested' lines"
+rm -f /run/lancap-poll-off
+sleep 4
+
 echo "== the wallpad watches channel 2 while a pad does"
 N0=$(reqs 10.99.0.42 40000 40063); W0=$(reqs 10.99.0.42 50000 50999)
 view D 127.0.0.6 12 "0.3:C2"

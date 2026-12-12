@@ -32,7 +32,9 @@
 #include "pparse.h"
 #include "rlink.h"
 #include "video.h"
+#include <linux/sockios.h>
 #include <stdio.h>
+#include <sys/ioctl.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,6 +43,8 @@
 #define PIC_MAX (64 * 1024)   /* a pad's video record holds at most 70000 bytes (P4); real pictures are about 20 kB */
 
 static int on, nch, probe_min, period_ms, view_sec;
+static int nextc;              /* the next channel to check */
+static double blocked_since;   /* a pad watches but no request can go (kill switch, guards): since when */
 static char host[NCH][16];
 static char flag[NCH + 1] = "----";
 static int fails[NCH];
@@ -49,7 +53,7 @@ static int pending[NCH], probing = -1;
 static unsigned char *pic[NCH];
 static size_t picn[NCH];
 static double pic_at[NCH];
-static long pics, fetch_fail, relayed;
+static long pics, fetch_fail, relayed, behind;
 static const char REQ[] = "GET /cgi-bin/fwcamimg.cgi?FwModId=0&PortId=0&FwCgiVer=0x0001 HTTP /1.1\r\n\r\n";
 
 static struct view {
@@ -80,7 +84,9 @@ void cctv_init(void)
 				snprintf(host[nch++], sizeof host[0], "%s", p);
 		}
 	}
-	on = nch > 0 && strcmp(cfg_or("CCTV", "1"), "0") != 0;
+	on = nch > 0 && strcmp(cfg_or("CCTV", "1"), "0") != 0 && pages_on();
+	if (nch > 0 && !pages_on())
+		logmsg("cctv off: it needs SERVER_PAGES=1 (the page connection)");
 	probe_min = cfg_int("CCTV_PROBE_MIN", 60, 1);
 	period_ms = cfg_int("CCTV_PERIOD_MS", 600, 300);
 	view_sec = cfg_int("CCTV_VIEW_SEC", 120, 30);
@@ -103,12 +109,17 @@ void cctv_hello(struct conn *c)
 
 static void vend(struct view *w, const char *why)
 {
-	char r[24];
-	int n = snprintf(r, sizeof r, "Q%d|%s", w->ch, why);
-	video_send(w->v, (const unsigned char *)r, (size_t)n, 0, 0);
-	logmsg("cctv: channel %d to %s ended (%s)", w->ch, w->v->peer, why);
+	/* the slot is cleared first: the send may drop the pad, and its drop clears the slots of that link (review
+	 * 2026-12-12: the log used w->v after a send that had dropped it) */
+	struct vconn *v = w->v;
+	int ch = w->ch;
+	char r[24], peer[48];
 	w->ch = 0;
 	w->v = NULL;
+	snprintf(peer, sizeof peer, "%s", v->peer);
+	int n = snprintf(r, sizeof r, "Q%d|%s", ch, why);
+	video_send(v, (const unsigned char *)r, (size_t)n, 0, 0);
+	logmsg("cctv: channel %d to %s ended (%s)", ch, peer, why);
 }
 
 static void set_flag(int i, char f)
@@ -131,17 +142,36 @@ static void set_flag(int i, char f)
 
 static int jpeg(const unsigned char *b, size_t n) { return n >= 4 && b[0] == 0xff && b[1] == 0xd8; }
 
-static void to_viewers(int i)
+/* a pad that has not taken the last picture yet (in our queue or the socket's) gets no new one: it sees the newest,
+ * never a backlog (2026-12-12: the pads showed pictures seconds apart; the general limit of 256 KB was ~12 pictures) */
+static int pad_behind(struct vconn *v)
 {
+	int unsent = 0;
+	if (ioctl(v->fd, SIOCOUTQ, &unsent) < 0)
+		unsent = 0;
+	return video_queued(v) + (size_t)unsent > 24 * 1024;
+}
+
+static void send_pic(struct vconn *v, int i)
+{
+	if (pad_behind(v)) {
+		behind++;
+		return;
+	}
 	unsigned char *r = malloc(picn[i] + 8);
 	if (!r)
 		abort();
 	int h = snprintf((char *)r, 8, "J%d|", i + 1);
 	memcpy(r + h, pic[i], picn[i]);
+	video_send(v, r, (size_t)h + picn[i], 1, 1);
+	free(r);
+}
+
+static void to_viewers(int i)
+{
 	for (int k = 0; k < NVIEW; k++)
 		if (V[k].ch == i + 1)
-			video_send(V[k].v, r, (size_t)h + picn[i], 1, 1);   /* a picture: skipped while that pad is behind */
-	free(r);
+			send_pic(V[k].v, i);
 }
 
 static void to_relay(int i, const unsigned char *raw, size_t rawn)
@@ -163,8 +193,17 @@ static void got(int ok, const char *why, int status, const unsigned char *raw, s
 {
 	int i = tag & 0xff, probe = tag >> 8;
 	pending[i] = 0;
-	if (probe)
+	if (probe) {
 		probing = -1;
+		int recheck = !(ok && status == 200 && jpeg(body, bodyn)) && flag[i] == '1' && fails[i] < 2;
+		if (recheck)   /* a live channel failed its check: the same one again in a minute (3 failures take it off) */
+			next_probe = mono_f() + 60;
+		else if (!(!ok && (!strcmp(why, "off") || !strcmp(why, "busy")))) {   /* answered (or not): the next channel */
+			nextc = (i + 1) % nch;
+			if (!nextc)
+				next_probe = mono_f() + probe_min * 60.0;
+		}
+	}
 	if (ok && status == 200 && jpeg(body, bodyn) && bodyn > PIC_MAX) {   /* the camera answers, the picture is too big */
 		fails[i] = 0;
 		set_flag(i, '1');
@@ -180,11 +219,11 @@ static void got(int ok, const char *why, int status, const unsigned char *raw, s
 		/* off/busy: LANcap could not ask (a call, the guards): says nothing about the camera */
 		if (!ok && (!strcmp(why, "off") || !strcmp(why, "busy"))) {
 			if (probe)
-				next_probe = mono_f() + 60;   /* the check again in a minute */
+				next_probe = mono_f() + 60;   /* the same channel again in a minute */
 			return;
 		}
 		fetch_fail++;
-		if (probe || ++fails[i] >= 3) {
+		if (++fails[i] >= 3 || (probe && flag[i] != '1')) {   /* a live channel goes after 3 failures, also checked */
 			if (flag[i] != '0')
 				logmsg("cctv: channel %d does not answer (%s%s%d)", i + 1, ok ? "" : why, ok ? "answer " : " ", ok ? status : 0);
 			set_flag(i, '0');
@@ -228,31 +267,68 @@ void cctv_tick(void)
 			if (V[k].ch)
 				vend(&V[k], "call");
 	}
-	if (probing < 0 && t >= next_probe && !*pages_raw_blocked()) {   /* the channel check, one channel at a time */
-		static int nextc;
+	int watching = 0;
+	for (int i = 0; i < nch; i++)
+		if (flag[i] == '1' && watched(i))
+			watching = 1;
+	const char *bl = "", *code = "";
+	if (watching || (probing < 0 && t >= next_probe))   /* only when something would go (it checks files, the filter) */
+		bl = pages_raw_blocked(&code);
+	if (probing < 0 && t >= next_probe && !*bl) {   /* the channel check, one channel at a time */
 		int i = nextc;
-		if (!pending[i] && pages_raw(host[i], REQ, 4, got, 1 << 8 | i)) {
-			pending[i] = 1;
-			probing = i;
-			last_req[i] = t;
+		if (pic[i] && t - pic_at[i] < 10) {   /* being watched and answering: that is the check */
 			nextc = (i + 1) % nch;
 			if (!nextc)
 				next_probe = t + probe_min * 60.0;
+		} else if (!pending[i] && pages_raw(host[i], REQ, 4, got, 1 << 8 | i)) {
+			pending[i] = 1;
+			probing = i;
+			last_req[i] = t;
 		}
 	}
+	int any = 0;
 	for (int i = 0; i < nch; i++)
-		if (flag[i] == '1' && watched(i) && !pending[i] && (t - last_req[i]) * 1000 >= period_ms) {
-			if (pages_raw(host[i], REQ, 3, got, i)) {
+		if (flag[i] == '1' && watched(i)) {
+			any = 1;
+			if (*bl || pending[i] || (t - last_req[i]) * 1000 < period_ms)
+				continue;
+			last_req[i] = t;   /* also when the queue is full: tried again a period later */
+			if (pages_raw(host[i], REQ, 3, got, i))
 				pending[i] = 1;
-				last_req[i] = t;
-			}
 		}
+	/* no request can go: the pads are told after a while, not left waiting. "busy" (the elevator poll or a call holds the
+	 * connection) passes by itself: only an off that lasts (kill switch, guards) ends the watching */
+	if (any && *bl && !strcmp(code, "off")) {
+		if (!blocked_since)
+			blocked_since = t;
+		else if (t - blocked_since > 5) {
+			logmsg("cctv: no request can go (%s): watching ended", bl);
+			for (int k = 0; k < NVIEW; k++)
+				if (V[k].ch)
+					vend(&V[k], "off");
+		}
+	} else {
+		blocked_since = 0;
+	}
+	if (any)
+		pages_kick();   /* a request just queued goes out now, not at the next housekeeping */
 }
 
 int cctv_wait_ms(void)
 {
 	int best = -1;
 	double t = mono_f();
+	if (!on)
+		return -1;
+	int pw = pages_raw_wait_ms();   /* a request queued, waiting for its moment */
+	if (pw >= 0)
+		best = pw;
+	int w = 0;
+	for (int i = 0; i < nch; i++)
+		if (flag[i] == '1' && watched(i))
+			w = 1;
+	if (!w || *pages_raw_blocked(NULL))
+		return best;
 	for (int i = 0; i < nch; i++)
 		if (flag[i] == '1' && watched(i) && !pending[i]) {
 			double ms = period_ms - (t - last_req[i]) * 1000;
@@ -281,10 +357,12 @@ void cctv_viewer(struct vconn *v, const unsigned char *pt, int n)   /* C<ch> */
 	char r[24];
 	const char *why = !on ? "off" : ch < 1 || ch > nch ? "gone" : flag[ch - 1] != '1' ? "gone" : relay_busy() ? "call" : NULL;
 	if (why) {
-		int m = snprintf(r, sizeof r, "Q%d|%s", ch < 0 ? 0 : ch, why);
-		video_send(v, (const unsigned char *)r, (size_t)m, 0, 0);
 		if (w && w->ch != ch)
 			vend(w, "stop");
+		if (v->dead)
+			return;
+		int m = snprintf(r, sizeof r, "Q%d|%s", ch < 0 ? 0 : ch, why);
+		video_send(v, (const unsigned char *)r, (size_t)m, 0, 0);
 		return;
 	}
 	if (w && w->ch == ch) {   /* the same channel again: still watching */
@@ -300,19 +378,14 @@ void cctv_viewer(struct vconn *v, const unsigned char *pt, int n)   /* C<ch> */
 	}
 	if (w->ch)
 		vend(w, "stop");
+	if (v->dead)
+		return;
 	w->v = v;
 	w->ch = ch;
 	w->at = mono_f();
 	logmsg("cctv: channel %d to %s", ch, v->peer);
-	if (pic[ch - 1] && mono_f() - pic_at[ch - 1] < 10) {   /* the newest one at once */
-		unsigned char *rr = malloc(picn[ch - 1] + 8);
-		if (!rr)
-			abort();
-		int h = snprintf((char *)rr, 8, "J%d|", ch);
-		memcpy(rr + h, pic[ch - 1], picn[ch - 1]);
-		video_send(v, rr, (size_t)h + picn[ch - 1], 1, 1);
-		free(rr);
-	}
+	if (pic[ch - 1] && mono_f() - pic_at[ch - 1] < 10)   /* the newest one at once */
+		send_pic(v, ch - 1);
 }
 
 void cctv_viewer_gone(struct vconn *v)
@@ -327,14 +400,14 @@ void cctv_viewer_gone(struct vconn *v)
 void cctv_status(char *o, size_t n)
 {
 	if (!on) {
-		snprintf(o, n, "off%s", nch ? " (CCTV=0)" : " (no CCTV_HOSTS)");
+		snprintf(o, n, "off%s", !nch ? " (no CCTV_HOSTS)" : !pages_on() ? " (needs SERVER_PAGES=1)" : " (CCTV=0)");
 		return;
 	}
 	int w = 0;
 	for (int k = 0; k < NVIEW; k++)
 		w += V[k].ch != 0;
-	snprintf(o, n, "on, channels %s; %d watching; %ld pictures, %ld failed, %ld to the relay; next check in %.0f s", flag, w,
-	         pics, fetch_fail, relayed, next_probe - mono_f() > 0 ? next_probe - mono_f() : 0);
+	snprintf(o, n, "on, channels %s; %d watching; %ld pictures, %ld failed, %ld to the relay, %ld skipped for a pad behind; next check in %.0f s", flag, w,
+	         pics, fetch_fail, relayed, behind, next_probe - mono_f() > 0 ? next_probe - mono_f() : 0);
 }
 
 void cctv_quit(void)

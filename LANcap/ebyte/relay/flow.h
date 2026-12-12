@@ -91,6 +91,8 @@ void leg_hdr(struct leg *l, int port, const unsigned char *dmac, const unsigned 
              uint16_t sport, uint16_t dport, unsigned char ttl, int df, uint16_t ipid);
 struct flow *flow_find(uint32_t sip, uint16_t sp, uint32_t dip, uint16_t dpt, struct leg **lp);
 struct flow *flow_new(void);
+void flow_clear(struct flow *fl);     /* a new slot: all but the buffers set to 0 */
+void flow_release(struct flow *fl);   /* the slot is free: its buffers' memory goes back to the kernel */
 int ended_recently(uint32_t sip, uint16_t sp, uint32_t dip, uint16_t dpt);
 void broker_tick(void);
 

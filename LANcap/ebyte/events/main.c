@@ -353,7 +353,6 @@ static void housekeeping(void)
 	drops_tick();
 	padx_tick();
 	hist_tick();
-	cctv_tick();    /* first: a picture it asks for goes out in this pass */
 	pages_tick();
 	snprintf(l, sizeof l, "%d,%s", NCONNS, poll_mode());
 	store_set(T_LINK, l, 0);
@@ -458,6 +457,7 @@ int main(int argc, char **argv)
 		relay_tick();
 		rs485_tick();
 		rec_tick();
+		cctv_tick();   /* every pass: a picture's request goes out on time (it starts it itself) */
 		if (lk_fd() < 0 && RELAY_ON && *call_links())   /* the relay's events (EP) may come before any command */
 			lk_open();
 		if (dump_flag) {

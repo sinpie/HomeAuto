@@ -201,7 +201,7 @@ int broker_frame(int pi, const unsigned char *f, size_t len)
 	struct leg *l;
 	struct flow *fl = flow_find(sip, sp, dip, dpt, &l);
 	if (fl && fl->done && (flags & (F_SYN | F_ACK | F_RST)) == F_SYN && l == &fl->c && seq != fl->c.irs) {
-		fl->used = 0;   /* the same addresses and ports again: a new connection */
+		flow_release(fl);   /* the same addresses and ports again: a new connection */
 		fl = NULL;
 	}
 	if (fl) {
@@ -233,7 +233,7 @@ int broker_frame(int pi, const unsigned char *f, size_t len)
 	if (!mode)
 		return 0;
 	fl = flow_new();
-	memset(fl, 0, sizeof *fl);
+	flow_clear(fl);
 	fl->used = 1;
 	fl->mode = mode;
 	fl->cip = sip; fl->cport = sp; fl->rip = dip; fl->rport = dpt;

@@ -311,7 +311,12 @@ void pages_init(void)
 }
 
 /* SERVER_HTTP set: only that address. Else the one the wallpad itself opened port 80 to. */
-static const char *server(void) { return srv_cfg[0] ? srv_cfg : srv_seen; }
+static const char *server(void)
+{
+	if (srv_cfg[0])
+		return srv_cfg;
+	return cctv_host_index(srv_seen) >= 0 ? "" : srv_seen;   /* an older build may have learned a camera */
+}
 
 void pages_wallpad_syn(const struct seg *t)   /* the wallpad opens port 80 itself: that is its server */
 {
@@ -1182,16 +1187,30 @@ void pages_tick(void)
 }
 
 /* ---------------------------------------------------------------- requests of other modules (CCTV) */
-const char *pages_raw_blocked(void)
+void pages_kick(void)   /* a raw request queued: started now when the connection is free (not only in pages_tick) */
 {
-	const char *code;
-	return blocked(&code, 0);
+	if (on && njobs && jobs[0]->kind == J_RAW && h_state == H_IDLE && mono_f() >= next_req_at && !*pages_raw_blocked(NULL))
+		step();
+}
+
+const char *pages_raw_blocked(const char **code)
+{
+	const char *c;
+	return blocked(code ? code : &c, 0);
+}
+
+int pages_raw_wait_ms(void)   /* a raw request queued and waiting for its moment: how long (-1 = none) */
+{
+	if (!on || !njobs || jobs[0]->kind != J_RAW || h_state != H_IDLE)
+		return -1;
+	double d = next_req_at - mono_f();
+	return d <= 0 ? 0 : (int)(d * 1000) + 1;
 }
 
 int pages_raw(const char *host, const char *req, double tmo, pages_raw_cb cb, int tag)
 {
 	unsigned char b[4];
-	if (!on || !ip_parse(host, b) || strlen(req) > 1000 || njobs == QMAXJOBS)
+	if (!on || !ip_parse(host, b) || strlen(req) > 1000 || njobs >= QMAXJOBS - 2)   /* room for a pad's and the sample's */
 		return 0;
 	struct job *j = calloc(1, sizeof *j);
 	if (!j)

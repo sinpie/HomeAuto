@@ -66,6 +66,9 @@ for my $p (@plates) {
 my %pat; $pat{$_->[0]} = [ 'STRONG', $_->[1] ] for @strong;
 $pat{$_->[0]} = [ 'MEDIUM', $_->[1] ] for @medium;
 $pat{$_->[0]} = [ 'WEAK', $_->[1] ] for @weak;
+# the order and one pre-check, made once (they were made again for every packet)
+my @order = sort { ($pat{$a}[0] cmp $pat{$b}[0]) || ($a cmp $b) } keys %pat;
+my $anypat = @order ? do { my $alt = join('|', map { quotemeta $pat{$_}[1] } @order); qr/$alt/ } : undef;
 
 # ---- output with caps ----
 mkdir $dir, 0700 unless -d $dir;
@@ -95,7 +98,7 @@ sub dump_bytes {
 my $fh;
 if ($stdin) { $fh = \*STDIN }
 else {
-    open($fh, '-|', 'tcpdump', '-U', '-n', '-s', '0', '-i', $if, '-w', '-') or die "tcpdump: $!";
+    open($fh, '-|', 'tcpdump', '-U', '-n', '-s', '0', '-B', '1024', '-i', $if, '-w', '-') or die "tcpdump: $!";   # -B: 1 MiB buffer (the default 2 MiB stays resident)
 }
 binmode $fh;
 sub rd { my $n = shift; my $b = ''; while (length $b < $n) { my $r = read($fh, $b, $n - length $b, length $b); return undef unless $r } $b }
@@ -163,14 +166,17 @@ while (1) {
     if ($s->{n} == 1 && keys(%sig) <= 2000) {
         out('new.log', sprintf("%s NEW %s  %s:%d > %s:%d  len %d\n%s", ts($t), $key, $src, $sp, $dst, $dp, length $payload, dump_bytes($payload, 0, 96)));
     }
-    delete $sig{(sort { $sig{$a}{last} <=> $sig{$b}{last} } keys %sig)[0]} if keys(%sig) > 3000;
+    if (keys(%sig) > 3000) {   # the 500 least recent go at once (one at a time sorted all 3000 for every new kind)
+        my @old = sort { $sig{$a}{last} <=> $sig{$b}{last} } keys %sig;
+        delete @sig{ @old[0 .. 499] };
+    }
 
     # plate search over the payload plus the end of the previous segment of the same flow
     my $fk = "$src:$sp>$dst:$dp";
     my $tail = $flowtail{$fk} // '';
     my $hay = $tail . $payload;
     my %seen_level;
-    for my $label (sort { ($pat{$a}[0] cmp $pat{$b}[0]) || ($a cmp $b) } keys %pat) {
+    for my $label (defined $anypat && $hay =~ $anypat ? @order : ()) {
         my ($level, $bytes) = @{ $pat{$label} };
         my $at = index($hay, $bytes);
         next if $at < 0;

@@ -1,5 +1,8 @@
 /* lancap-relay: broker links (TCP ended on both sides, see main.c): the connection table and its segments */
 #include "state.h"
+#include <stddef.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include "tcp.h"
 #include "take.h"
 #include "elev.h"
@@ -320,6 +323,31 @@ int ended_recently(uint32_t sip, uint16_t sp, uint32_t dip, uint16_t dpt)
 	return 0;
 }
 
+/* Memory: the two 16 KB buffers of a slot are given back to the kernel when the slot ends, and a new slot clears everything
+ * but them (their bytes are never read before written). So only buffers in use stay resident, not every slot ever used
+ * (2026-12-12: 64 slots x 2 x 16 KB = 2.3 MB resident after the wallpad's CCTV, one connection per picture). */
+static void buf_give_back(unsigned char *b, size_t n)
+{
+	uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE), s = ((uintptr_t)b + pg - 1) & ~(pg - 1), e = ((uintptr_t)b + n) & ~(pg - 1);
+	if (e > s)
+		madvise((void *)s, e - s, MADV_DONTNEED);   /* the contents do not matter: zero (or old) bytes come back */
+}
+
+void flow_release(struct flow *fl)
+{
+	fl->used = 0;
+	buf_give_back(fl->c.buf, sizeof fl->c.buf);
+	buf_give_back(fl->r.buf, sizeof fl->r.buf);
+}
+
+void flow_clear(struct flow *fl)
+{
+	unsigned char *p = (unsigned char *)fl, *cb = fl->c.buf, *rb = fl->r.buf, *end = p + sizeof *fl;
+	memset(p, 0, (size_t)(cb - p));
+	memset(cb + BUFSZ, 0, (size_t)(rb - (cb + BUFSZ)));
+	memset(rb + BUFSZ, 0, (size_t)(end - (rb + BUFSZ)));
+}
+
 struct flow *flow_new(void)
 {
 	struct flow *best = NULL;
@@ -352,7 +380,7 @@ void broker_tick(void)
 			int wp_open = fl->r_open && w->syn_rcvd && !w->fin_rcvd && !fl->r_dead;
 			if (t - fl->done_at > (wp_open ? WP_LINGER : LINGER)) {
 				ended_add(fl);
-				fl->used = 0;
+				flow_release(fl);
 			}
 			continue;
 		}

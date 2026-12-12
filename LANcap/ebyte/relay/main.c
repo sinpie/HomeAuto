@@ -228,7 +228,7 @@ int main(int argc, char **argv)
 						rs.finish_why = "bridge back";   /* a taken call cannot go on: lancap-events is told */
 						flow_finish(&flows[i]);
 					}
-					flows[i].used = 0;
+					flow_release(&flows[i]);
 				}
 				rs.media_ip = 0;
 			} else if (!br && !rs.link_fwd)

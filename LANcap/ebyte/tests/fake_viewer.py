@@ -6,7 +6,7 @@ Usage: fake_viewer.py --connect HOST [--port 8893] [--keyfile local.env] [--out 
 --talk N: after the first caller voice record (A) arrives, send N voice records (A + one 24-byte G.723.1 frame whose
 bytes 1..5 are "UPnnn", nnn = 0, 1, 2 ..) 30 ms apart (stage 2, "Intercom relay" in the header).
 --send "T[:REC]..": records sent up after the link is there, each T seconds after the one before (recordings: "0.5:P1765400000|0",
-"1:T1765400000", "3:X"; CCTV: "0.5:C2", "5:C0"). J records (CCTV pictures) print one line each. B records (the home's voice of a recording) are counted like A.
+"1:T1765400000", "3:X"; CCTV: "0.5:C2", "5:C0"). J records (CCTV pictures) print one line each; --jpg FILE keeps the newest one. B records (the home's voice of a recording) are counted like A.
 Test key by default (never the real PANEL_KEY); --keyfile reads PANEL_KEY=... from a private file and never prints it."""
 import hashlib, hmac, os, socket, struct, sys, threading, time
 
@@ -21,7 +21,12 @@ host, port = arg("--connect", "127.0.0.1"), int(arg("--port", "8893"))
 out = open(arg("--out"), "ab") if arg("--out") else None
 until = time.time() + float(arg("--seconds", "1e9"))
 
-c = socket.create_connection((host, port), timeout=10, source_address=(arg("--bind"), 0) if arg("--bind") else None)
+if arg("--stall"):   # --stall T:SEC: a slow pad, small receive buffer, stops reading SEC seconds at T s
+    c = socket.socket(); c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192); c.settimeout(10)
+    if arg("--bind"): c.bind((arg("--bind"), 0))
+    c.connect((host, port))
+else:
+    c = socket.create_connection((host, port), timeout=10, source_address=(arg("--bind"), 0) if arg("--bind") else None)
 f = c.makefile("rb")
 hello = f.readline().decode().strip()
 assert hello.startswith("HELLO|LANcap|"), hello
@@ -59,17 +64,24 @@ def sender(spec):
         print(f"{ts()} sent {rec}", flush=True)
 if arg("--send"): threading.Thread(target=sender, args=(arg("--send"),), daemon=True).start()
 talking = False; home = 0
+ARR = open(arg("--arrivals"), "w", buffering=1) if arg("--arrivals") else None
 try:
+    stall_at = time.time() + float(arg("--stall").split(":")[0]) if arg("--stall") else 1e18
     while time.time() < until:
+        if time.time() >= stall_at:
+            stall_at = 1e18; time.sleep(float(arg("--stall").split(":")[1])); print(f"{ts()} resumed", flush=True)
         ln, s = struct.unpack(">II", read_n(8))
         assert 20 <= ln <= 70000, f"bad length {ln}"
         body = read_n(ln - 4)
         ct, tag = body[:-16], body[-16:]
+        t_rx = time.monotonic()
         assert hmac.compare_digest(H(kmac, b"VID|" + struct.pack(">I", s) + ct)[:16], tag), "BAD TAG"
         assert s == last + 1, f"seq gap {last}->{s}"; last = s
         pt = b"".join(bytes(x ^ y for x, y in zip(ct[b * 32:(b + 1) * 32], H(kenc, b"V" + struct.pack(">II", s, b))))
                       for b in range((len(ct) + 31) // 32))
         k = pt[:1]
+        if arg("--arrivals") and k in (b"A", b"B", b"F"):   # --arrivals FILE: arrival time, kind, length (playback pacing)
+            ARR.write(f"{t_rx:.4f} {k.decode()} {len(pt) - 1}\n")
         if k == b"F":
             flags, rts = pt[1], struct.unpack(">I", pt[2:6])[0]; pic = pt[6:]
             pics += 1
@@ -81,6 +93,7 @@ try:
             i = pt.index(b"|"); jpg = pt[i + 1:]
             ok_ = jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9"
             print(f"{ts()} cctv {pt[1:i].decode()} {len(jpg)} B {'jpeg' if ok_ else 'NOT-JPEG'} {hashlib.sha256(jpg).hexdigest()[:12]}", flush=True)
+            if arg("--jpg"): open(arg("--jpg"), "wb").write(jpg)   # the newest picture (CCTV), overwritten each time
         elif k == b"A":
             audio += 1
             if audio <= 3 or audio % 20 == 0: print(f"{ts()} voice {audio}: {len(pt) - 1} B {pt[1:9].hex()}", flush=True)

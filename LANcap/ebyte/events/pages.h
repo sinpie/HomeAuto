@@ -25,6 +25,8 @@ void pages_abort(const char *why);   /* cut it (an elevator call goes first) */
 typedef void (*pages_raw_cb)(int ok, const char *why, int status, const unsigned char *raw, size_t rawn,
                              const unsigned char *body, size_t bodyn, int tag);
 int pages_raw(const char *host, const char *req, double tmo, pages_raw_cb cb, int tag);
-const char *pages_raw_blocked(void);   /* "" = a request can go now, else why not */
+const char *pages_raw_blocked(const char **code);   /* "" = a request can go now, else why not (code: off/busy/server) */
+int pages_raw_wait_ms(void);           /* a queued raw request starts in this many ms (-1 = none waiting) */
+void pages_kick(void);                 /* start a queued raw request now if the connection is free */
 
 #endif

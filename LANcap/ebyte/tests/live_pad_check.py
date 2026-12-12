@@ -48,7 +48,8 @@ out = pad(["--connect", HOST,
            "--send", "WIFI|PSK|3132@6", "--send", "WIFI|APPLY|0|0@6.5", "--send", "WIFI|NONSENSE@7",
            "--send", "NOSUCHCMD@7.5"], 14)
 ok("LANcap authenticated itself" in out, "mutual authentication with the real key", out[-400:])
-for t in ("ELEV|", "WALLPAD|", "WIFI|MODE|sta|", "ST|elev|", "ST|wifi|"):
+# no ELEV| here: a v1 line comes with the next elevator poll (every 30 s), and this pad is v2 (SUB) after 3 s
+for t in ("WALLPAD|", "WIFI|MODE|sta|", "ST|elev|", "ST|wifi|"):
     ok(re.search(r"seq \d+: " + re.escape(t), out) is not None, f"first lines include {t}")
 ok("RES|OPEN|DENY|nocall" in out, "OPEN without a call -> RES|OPEN|DENY|nocall (nothing sent on the wire)")
 ok("WIFI|ERR|nobegin" in out, "WIFI|APPLY without BEGIN -> WIFI|ERR|nobegin (no profile applied)")

@@ -21,7 +21,7 @@ my ($secs, $if) = ($arg[0] // 0, $arg[1] // 'eth0');
 my $fh;
 if ($stdin) { $fh = \*STDIN }
 else {
-    open($fh, '-|', 'tcpdump', '-l', '-n', '-nn', '-i', $if, '-xx', '-s', '256', "tcp port $port") or die "tcpdump: $!";
+    open($fh, '-|', 'tcpdump', '-l', '-n', '-nn', '-B', '256', '-i', $if, '-xx', '-s', '256', "tcp port $port") or die "tcpdump: $!";   # -B: 256 KiB buffer (the default 2 MiB stays resident; one port, little traffic)
     $SIG{ALRM} = sub { report(); exit 0 } if $secs > 0;
     alarm $secs if $secs > 0;
 }
