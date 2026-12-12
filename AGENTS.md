@@ -49,7 +49,7 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 | 명령 | 응답 |
 |---|---|
 | `SHOT` | 화면 원시 RGB565 (도구: `tools/screenshot.py`) |
-| `TAP|x|y` / `SCROLL|n` | 터치 흉내 / 설정 탭 스크롤 위치(px) |
+| `TAP|x|y` / `SCROLL|n` | 터치 흉내(엘리베이터 호출은 보내지 않음: `ELEV|debug_tap|not_sent`, `DEV`의 `debug_tap_blocked`) / 설정 탭 스크롤 위치(px) |
 | `NET` / `NET SCAN` | 연결 방식·상태·패킷 수·WiFi 끊김 이유·LANcap 링크(연결·상대·줄 수·거절 수, 마지막 거절 이유: auth/long/bad/skip/unknown+줄 앞 32바이트)·LANcap 경유 버스(`NET|rs`: 사용 여부·상태·송신 허용·마지막 실패 이유)·날씨(`NET|weather`: 상태 0 망 대기·1 위치·2 받는 중·3 준비·4 오류, 마지막 예보 경과 초, 오류 문구; 위치 값은 출력 안 함)·WiFi 보조 칩(C6) 절전·PHY·펌웨어 버전 / + 주변 WiFi 개수(8개까지)·쓰는 SSID 신호 |
 | `DEV` | 장치별 수신 상태, 마지막 명령 상태 |
 | `ASSETS` | 자원 로드 결과 |

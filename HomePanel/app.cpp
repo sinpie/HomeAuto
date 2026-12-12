@@ -683,7 +683,11 @@ void attachClips() {
 // ---------- commands (sent to bridge; state changes only on its reply) ----------
 // dir: 1 = up call, -1 = down call. Through LANcap (encrypted command "CALL|U"/"CALL|D"; the state changes only
 // on its answer: ELEV|..|1 = accepted, ELEVERR = refused or failed) or, if present, the USB bridge.
+bool debugTouch = false;   // the touch being handled came from the serial TAP command (tests), not a finger
+uint32_t elevDebugBlocked = 0;
 void callElevator(int dir) {
+  // A test touch never calls the real elevator (user 2026-12-12): the button flashes, nothing is sent.
+  if(debugTouch && !demo) { ++elevDebugBlocked; Serial.println("ELEV|debug_tap|not_sent"); return; }
   if(demo) {
     elev.callDir = dir;
     if(elev.floor==DEMO_HOME_FLOOR) elev.arrivedAt = millis();
@@ -3921,7 +3925,8 @@ void serialLine(const String& line) {
     for(int i=0; i<3; ++i) if(w.energy[i].seen) Serial.printf("DEV|energy|%d|%lu\n", i, (unsigned long)w.energy[i].value);
     Serial.printf("DEV|intercom|%d|%d|bells|%lu|opens|%lu\n", w.intercom.seen, w.intercom.phase, (unsigned long)w.doorbells, (unsigned long)w.doorOpens);
     Serial.printf("DEV|entrance|%d|gas|%d|away|%d|alloff|%d\n", w.entrance.seen, w.entrance.gasClosed, w.entrance.away, w.entrance.lightsAllOff);
-    Serial.printf("DEV|elevator|calls|%lu|arrivals|%lu|clock|%d\n", (unsigned long)w.elevatorCalls, (unsigned long)w.elevatorArrivals, w.clock.valid);
+    Serial.printf("DEV|elevator|calls|%lu|arrivals|%lu|clock|%d|debug_tap_blocked|%lu\n", (unsigned long)w.elevatorCalls,
+                  (unsigned long)w.elevatorArrivals, w.clock.valid, (unsigned long)elevDebugBlocked);
     Serial.println("DEV|done");
     return;
   }
@@ -4047,7 +4052,7 @@ void serialLine(const String& line) {
     return;
   }
   if(!frame) return;   // LCD init failed: nothing below may run (the tasks were not started)
-  if(sscanf(l, "TAP|%d|%d%c", &a, &b, &extra)==2) { if(!screenWake()) tap(a, b); return; }   // like a finger
+  if(sscanf(l, "TAP|%d|%d%c", &a, &b, &extra)==2) { if(!screenWake()) { debugTouch = true; tap(a, b); debugTouch = false; } return; }   // like a finger, no elevator
   if(sscanf(l, "SCROLL|%d%c", &a, &extra)==1) { settingsScroll = std::min(settingsMaxScroll(), std::max(0, a)); dirty = true; return; }   // the settings panel
   if(sscanf(l, "PAN|%d|%d%c", &a, &b, &extra)==2 && picker.open) {   // debug: move the map like a drag, one frame
     picker.cx -= a; picker.cy -= b; pickerNormalize(); picker.moved = true; render(); perfLoopAt = millis(); return;
