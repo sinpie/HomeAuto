@@ -3879,6 +3879,13 @@ void serialLine(const String& line) {
       weatherLocation(la, lo, place, sizeof(place));
       // The location itself is private (AGENTS.md): only whether one is set.
       Serial.printf("NET|loc|set|%d|place_set|%d|share_pending|%d\n", la != 0 || lo != 0, place[0] != 0, *pendingShare != 0);
+      // Weather: state (0 wait network, 1 locating, 2 fetching, 3 ready, 4 error), age of the last forecast, last error.
+      WeatherData* w = static_cast<WeatherData*>(heap_caps_malloc(sizeof(WeatherData), MALLOC_CAP_SPIRAM));
+      const bool have = w && weatherCopy(*w);
+      const WeatherState ws = weatherState();
+      Serial.printf("NET|weather|state|%d|valid|%d|age_s|%ld|error|%s\n", int(ws), have,
+                    have ? long((millis() - w->fetchedAt) / 1000) : -1L, ws == WX_ERROR ? weatherError() : "-");
+      heap_caps_free(w);
     }
     wallpadDiagnose(Serial, WIFI_SSID, false); return;
   }
