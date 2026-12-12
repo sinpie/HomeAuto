@@ -319,7 +319,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val host = if (videoHost.isNotEmpty()) override[0] else if (lancapStatus.connected) lancapStatus.peer else ""
         val port = if (videoHost.isNotEmpty()) override.getOrNull(1)?.toIntOrNull() ?: VideoLink.PORT else VideoLink.PORT
         if (host.isEmpty() || config.lancapKey.length != 64) return
-        recPlayer.close()   // LANcap keeps one video link per address: the call's replaces the recordings'
+        recPlayer.close(); recOpenTry = 0L   // LANcap keeps one video link per address: the call's replaces the recordings'
         // the call's first 30 s as a clip, once per call (a link made again during the call does not record again)
         val clipTo = if (!demo && config.recordOn && !recs.recording() && clipFor != e.at && e.clip.isEmpty()) calls.clipTarget(e.at)?.also { clipFor = e.at } else null
         video.start(host, port, config.lancapKey, clipTo)
@@ -960,7 +960,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val want = (recs.recording() || cctv) && activeRing < 0 && talk == Talk.NONE && !video.active() && (looking || now - recLookAt < REC_KEEP_MS) && recLookAt != 0L
         if (activeRing >= 0 && recOpen != 0L) closeRec()   // a call first: LANcap cuts the playback anyway
         if (dimmed && recOpen != 0L) closeRec()   // the screen went dark: nobody is watching
-        if (!want) { if (recPlayer.isOpen()) recPlayer.close() }
+        if (!want) { if (recPlayer.isOpen()) recPlayer.close(); recOpenTry = 0L }   // closed by us (a call, left the page): no pause before the next one
         else if (!recPlayer.isOpen() && now - recOpenTry > REC_RETRY_MS) {
             val h = recHost()
             if (h != null && config.lancapKey.length == 64) { recOpenTry = now; recPlayer.open(h, VideoLink.PORT, config.lancapKey) }
@@ -987,8 +987,8 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
     // ---------- navigation ----------
     fun navPages(): List<Page> = Page.entries.filter { (it != Page.CONTROL || controlVisible()) && (it != Page.CCTV || cctvVisible()) }
     fun go(p: Page) {
-        if (p == Page.ENERGY) { energyView = 2; dirty = true }
-        if (p == Page.CCTV && cctvCh !in cctvChannels()) cctvCh = cctvChannels().firstOrNull() ?: 0   // the energy menu always opens on the monthly view (user request 2026-12-11)
+        if (p == Page.ENERGY) { energyView = 2; dirty = true }   // the energy menu always opens on the monthly view (user request 2026-12-11)
+        if (p == Page.CCTV && cctvCh !in cctvChannels()) cctvCh = cctvChannels().firstOrNull() ?: 0
         if (p != page) { page = p; dirty = true }; if (p == Page.CALLS) seeCalls()
     }
     fun seeCalls() { if (seenRings != totalRings) { seenRings = totalRings; dirty = true } }
