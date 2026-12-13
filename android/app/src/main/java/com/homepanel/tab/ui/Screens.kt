@@ -138,6 +138,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         if (c.activeRing >= 0) { photoOpen = ""; clipOpen = ""; DrawStats.time("ring") { drawRingOverlay() } }   // a call closes the picture popup (its recording would start again after the call)
         else if (photoOpen.isNotEmpty()) drawPhoto()
         else if (c.recOpen != 0L) DrawStats.time("rec") { drawRecPlayer() }
+        if (c.activeRing < 0 && c.updates?.installing == true) { scrollRect = null; drawInstalling() }   // a call goes over it
         p.drawFlash()
     }
 
@@ -162,6 +163,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             else p.icon(pageIcons.getValue(pg), S24, 42, y + 15, if (on) ACCENT else FAINT)
             p.text(78, y + (54 - Font.BODY.height) / 2, pg.title, if (on) TEXT else MUTED)
             if (pg == Page.CALLS && c.totalRings != c.seenRings && c.page != Page.CALLS) p.circle(168, y + 27, 5, WARN)
+            if (pg == Page.SETTINGS && c.page != Page.SETTINGS && c.updates?.link?.newer() == true) p.circle(168, y + 27, 5, ACCENT)
             p.hit(0, y, 196, pitch, flash = false) { _, _ -> c.go(pg) }
         }
         p.text(36, 548, dateText(), FAINT, Font.CAPTION)
@@ -192,6 +194,7 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             p.iconCenter(pageIcons.getValue(pg), if (pg == Page.ENERGY) 40 else S24, x + iw / 2, 950f - (if (pg == Page.ENERGY) BOLT_UP else 0f), if (on) ACCENT else FAINT)
             p.centerText(x, 970, iw, if (p.textWidth(pg.title, Font.CAPTION) > iw - 4) pg.title.substringBefore(' ') else pg.title, if (on) TEXT else MUTED, Font.CAPTION)
             if (pg == Page.CALLS && c.totalRings != c.seenRings && c.page != Page.CALLS) p.circle(x + iw / 2 + 20, 940, 5, WARN)
+            if (pg == Page.SETTINGS && c.page != Page.SETTINGS && c.updates?.link?.newer() == true) p.circle(x + iw / 2 + 20, 940, 5, ACCENT)
             p.hit(x, 920, iw, 92, flash = false) { _, _ -> c.go(pg) }
         }
     }
@@ -845,6 +848,21 @@ class Screens(private val p: Painter, private val c: PanelController, private va
         val msg = if (c.demo) "체험 모드: 예시 값입니다" else if (scrollMax > 0) "장치 ${cards.size}개 · 위아래로 밀어 더 볼 수 있습니다 · 명령 결과는 장치 응답으로 확인합니다"
             else "월패드 버스에서 읽은 상태 · 명령 결과는 장치 응답으로 확인합니다"
         p.fitText(contentX, if (portrait) 880f else 548f, contentW, msg, if (c.demo) WARN else FAINT, Font.CAPTION)
+    }
+    /** While Android takes the update in (Updates.Phase): nothing else can be pressed. */
+    private fun drawInstalling() {
+        val u = c.updates ?: return
+        p.dim(); p.modal()
+        val w = 480f; val x = designW / 2 - w / 2; val y = designH / 2 - 140
+        p.shape(x, y, w, 280, 32, GLASS, 244)
+        p.shape(x, y, w, 280, 32, WHITE, 60, 1.5f)
+        p.circle(x + w / 2, y + 60, 34, ACCENT)
+        p.iconCenter(IconId.DOWN, S32, x + w / 2, y + 60, ON_ACCENT)
+        val now = u.phase == com.homepanel.tab.core.Updates.Phase.INSTALLING
+        p.centerText(x, y + 108, w, if (now) "새 버전을 설치하는 중" else "설치를 준비하는 중", TEXT, Font.TITLE)
+        for (k in 0..2) p.circle(x + w / 2 - 24 + k * 24, y + 164, 5, if (k == u.dot()) ACCENT else WHITE, if (k == u.dot()) 256 else 70)
+        p.centerText(x, y + 190, w, if (now) "Google의 앱 검사 창이 뜨면 골라 주세요 · 1분쯤 걸립니다" else "잠시 뒤 Android가 설치할지 묻습니다", MUTED, Font.CAPTION)
+        p.centerText(x, y + 222, w, "앱이 10초쯤 꺼졌다가 저절로 다시 켜집니다", MUTED, Font.CAPTION)
     }
     private fun drawGasConfirm() {
         p.dim(); p.modal()
@@ -1569,11 +1587,28 @@ class Screens(private val p: Painter, private val c: PanelController, private va
                 if (right[k].isNotEmpty()) p.rightText(x + w - 32, ly + 3, right[k], MUTED, Font.SMALL)
             }
             ry += 104; p.divider(x + 32, ry, w - 64)
-            if (lc.enabled && !c.demo) {   // give LANcap a Wi-Fi profile; stands out once LANcap has been gone 3 minutes
+            if (WifiSetup.ENABLED && lc.enabled && !c.demo) {   // give LANcap a Wi-Fi profile; stands out once LANcap has been gone 3 minutes
                 val missing = c.lancapMissingLong()
                 rowLabel(IconId.GEAR, "LANcap Wi-Fi", "LANcap이 쓸 Wi-Fi를 알려 줌")
                 p.button(x + w - 132, ry + 8, 100, 48, "설정", if (missing) ACCENT else WHITE, if (missing) 256 else 34, if (missing) ON_ACCENT else TEXT)
                 p.hitFlash(x + w - 140, ry + 2, 116, 60, x + w - 132, ry + 8, 100, 48) { _, _ -> c.wifi.begin() }
+                rowEnd()
+            }
+            // ---- the app's own update ----
+            c.updates?.let { u ->
+                section("소프트웨어")
+                val latest = u.latest(lc.connected); val label = u.button(); val strong = label.isNotEmpty() && !c.updating()
+                val cy = ry + 32
+                p.icon(if (latest) IconId.CHECK else IconId.DOWN, S24, x + 32, cy - 12, if (strong || latest) ACCENT else MUTED)
+                val right = x + w - if (label.isNotEmpty()) 148 else 32
+                p.rightText(right, cy - 25, "버전 ${u.installed}", TEXT)
+                p.rightText(right, cy + 4, "빌드 ${com.homepanel.tab.core.Updates.buildText(u.link.current)}", FAINT, Font.SMALL)
+                p.text(x + 66, cy - 25, "소프트웨어", TEXT)
+                p.fitText(x + 66, cy + 4, right - x - 66 - 170, u.text(lc.connected), if (strong || latest) ACCENT else MUTED, Font.SMALL)
+                if (label.isNotEmpty()) {
+                    p.button(x + w - 132, ry + 8, 100, 48, label, if (strong) ACCENT else WHITE, if (strong) 256 else 34, if (strong) ON_ACCENT else TEXT)
+                    p.hitFlash(x + w - 140, ry + 2, 116, 60, x + w - 132, ry + 8, 100, 48) { _, _ -> c.pressUpdate() }
+                }
                 rowEnd()
             }
             // ---- demo ----

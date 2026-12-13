@@ -3,19 +3,21 @@
 The tablet app listens on a local socket (homepanel-debug) that only adb may open; `adb forward` puts it on
 127.0.0.1:8890 of this PC.
 Nothing private is in the APK: the EW11 address, LANcap key and the configured place are read here from
-HomePanel/local_config.h (not in git) and pushed into the app's private storage; LANcap's Wi-Fi setup network
-password (SETUP_PSK) from LANcap/ebyte/local.env (not in git), when it is there.
+HomePanel/local_config.h (not in git) and pushed into the app's private storage.
 
   py -3 tools/android_panel.py config            # push local_config.h settings (EW11, LANcap, place)
   py -3 tools/android_panel.py cmd NET DEV STATE # send debug lines, print the replies
   py -3 tools/android_panel.py shot out.png      # screenshot (adb screencap)
   py -3 tools/android_panel.py tap 512 300       # touch at design coordinates (through the wake rule)
+  py -3 tools/android_panel.py publish --host ADDR   # put the built release APK on LANcap (the tablet fetches it there)
 
+publish runs LANcap/ebyte/tools/padota_put.py: ssh as root with ~/.ssh/lancap_root (--key; load it into ssh-agent first).
 Options: -s SERIAL (adb device), --port 8890.
 """
 import argparse
-import re
 import atexit
+import json
+import re
 import socket
 import subprocess
 import sys
@@ -48,21 +50,6 @@ def read_local_config(path=ROOT / 'HomePanel' / 'local_config.h'):
     return values
 
 
-def read_lancap_env(path=ROOT / 'LANcap' / 'ebyte' / 'local.env'):
-    """KEY=value lines of LANcap's local.env (quotes removed); empty when the file is not there."""
-    values = {}
-    if not path.exists():
-        return values
-    for line in path.read_text(encoding='utf-8').splitlines():
-        m = re.match(r'\s*([A-Z_][A-Z0-9_]*)=(.*)$', line)
-        if m:
-            v = m.group(2).strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'':
-                v = v[1:-1]
-            values[m.group(1)] = v
-    return values
-
-
 def config_lines(values):
     """CONFIG lines for the app (only the values that are set)."""
     lines = []
@@ -75,9 +62,6 @@ def config_lines(values):
     place = values.get('WEATHER_PLACE', '')
     if place:
         lines.append(f"CONFIG|place|{place.replace('|', ' ')}|{values.get('WEATHER_LAT', '0')}|{values.get('WEATHER_LON', '0')}")
-    setup = values.get('SETUP_PSK', '')
-    if setup:   # hex: the password may hold '|'
-        lines.append(f"CONFIG|setup|{setup.encode('ascii').hex()}")
     return lines
 
 
@@ -113,6 +97,28 @@ class Link:
         self.sock.close()
 
 
+RELEASE = ROOT / 'android' / 'app' / 'build' / 'outputs' / 'apk' / 'release'
+PADOTA_PUT = ROOT / 'LANcap' / 'ebyte' / 'tools' / 'padota_put.py'
+
+
+def release_apk(folder=RELEASE):
+    """(path, version code, version name) of the built release APK."""
+    meta = json.loads((folder / 'output-metadata.json').read_text(encoding='utf-8'))
+    e = meta['elements'][0]
+    return folder / e['outputFile'], int(e['versionCode']), e['versionName']
+
+
+def publish_command(host, key, apk, code, name):
+    """LANcap's own upload tool, for the tab app's file (it checks the name, the size and the hash)."""
+    return [sys.executable, str(PADOTA_PUT), '--host', host, '--key', key, '--target', 'tab', '--build', str(code), '--name', name, str(apk)]
+
+
+def publish(host, key):
+    apk, code, name = release_apk()
+    print(f'{apk.name}: version {name} ({code}), {apk.stat().st_size} bytes', flush=True)
+    sys.exit(subprocess.run(publish_command(host, key, apk, code, name)).returncode)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('-s', '--serial')
@@ -122,7 +128,10 @@ def main():
     c = sub.add_parser('cmd'); c.add_argument('lines', nargs='+')
     s = sub.add_parser('shot'); s.add_argument('out')
     t = sub.add_parser('tap'); t.add_argument('x'); t.add_argument('y')
+    b = sub.add_parser('publish'); b.add_argument('--host', required=True); b.add_argument('--key', default='~/.ssh/lancap_root')
     a = ap.parse_args()
+    if a.what == 'publish':
+        return publish(a.host, a.key)
     if a.what == 'shot':
         png = adb(a.serial, 'exec-out', 'screencap', '-p', capture_output=True).stdout
         Path(a.out).write_bytes(png)
@@ -131,7 +140,7 @@ def main():
     link = Link(a.serial, a.port)
     try:
         if a.what == 'config':
-            lines = config_lines({**read_local_config(), **{k: v for k, v in read_lancap_env().items() if k == 'SETUP_PSK'}})
+            lines = config_lines(read_local_config())
             if not lines:
                 sys.exit('local_config.h has no values to push')
             for line in lines:

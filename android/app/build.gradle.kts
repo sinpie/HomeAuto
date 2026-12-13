@@ -11,8 +11,12 @@ android {
         applicationId = "com.homepanel.tab"
         minSdk = 29          // Galaxy Tab A7 (SM-T500) runs Android 10
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        // The build time: every build is newer than the one before, which the wireless update needs (AppUpdate).
+        // versionCode: minutes since 1970 (far below Android's limit). The name is the project's version, the same file
+        // as the P4 panel's firmware (VERSION at the repository root, MAJOR.MINOR.PATCH).
+        versionCode = (System.currentTimeMillis() / 60_000).toInt()
+        versionName = rootProject.file("../VERSION").readText().trim()
+            .also { require(Regex("""\d+\.\d+\.\d+""").matches(it)) { "VERSION: $it" } }
         // The app's own codecs (src/main/cpp): ARM tablets only.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }

@@ -51,6 +51,7 @@ class LancapLink(private val net: NetworkInfo) {
             s.startsWith("ELOG|") || s.startsWith("EDAY|") || s.startsWith("ENERGY|") ||   // energy page (readings, day starts, months)
             s.startsWith("NOTICE|") ||   // complex notices (list, title and body pieces, NEW)
             s.startsWith("REC|") ||   // call recordings kept on LANcap (state, list, finished, deleted)
+            s.startsWith("OTA|") ||   // app and firmware files kept on LANcap (AppUpdate)
             s.startsWith("RS|")   // the RS485 bus read by LANcap (state, packet pairs, command results)
 
         // Intercom relay commands (LANcap stage 2, LANcap/ebyte/INTERCOM_RELAY.md section 9). Approved by the user

@@ -25,6 +25,42 @@ adb shell am start -n com.homepanel.tab/.MainActivity
 최적화를 거의 끄고 돌려 그리기가 약 2배 느립니다(날씨 페이지 약 40ms → 약 20ms). release 빌드는 `run-as`가 안 되므로
 앱 파일을 직접 만져야 할 때만 잠깐 `app-debug.apk`를 깔고 끝나면 release를 다시 깝니다.
 
+## 무선 업데이트 (2026-12-12, 사용자 요청)
+
+USB 없이 LANcap에서 새 버전을 받아 설치합니다. 새 버전은 저절로 받아 두고, 설치는 사용자가 누르고 Android가 한 번 더 물은 뒤에만 합니다.
+
+1. PC: `assembleRelease` 뒤 `py -3 tools\android_panel.py publish --host <LANcap 주소>` (ssh root 키를 먼저 ssh-agent에). `LANcap/ebyte/tools/padota_put.py`를 부름(거두려면 그 도구의 `--target tab --remove`).
+   APK는 LANcap의 녹화 파티션 `/run/lancap-rec/app/`에 `tab-<versionCode>.bin`, 설명은 `tab.txt`(`<versionCode>|<크기>|<SHA-256>|<이름>`).
+2. 탭: 설정 메뉴에 초록 점, 저절로 받음(약 21MB) → 설정 → **소프트웨어**의 `설치` → Android의 설치 화면에서 설치 → 앱이 다시 켜짐(`BootReceiver`).
+   처음 한 번은 Android가 이 앱의 '출처를 알 수 없는 앱' 허용을 물음(설정 화면이 바로 열림).
+
+- **표시**(P4와 같은 문구): 설정 → 소프트웨어에 `버전 1.0.0`·`빌드 <시각>`, 초록 `최신 버전 · <시각>에 설치됨`(LANcap이 알려 준 빌드보다 낮지 않을 때만), LANcap이 알려 준 것이 없으면 `업데이트 확인 불가`.
+  업데이트 뒤 처음 켜질 때 `업데이트했습니다 · 버전 …`을 약 20초 보여 줌.
+- **버전**: 이름은 저장소 루트의 `VERSION`(P4와 공통, 예 `1.0.0`), 새 빌드인지는 `versionCode`(빌드 시각, 1970년부터의 분)로 비교 → 같은 이름이라도 나중 빌드면 업데이트. 낮거나 같은 버전은 보여 주지 않고 Android도 거부.
+- **서명 키를 잃으면 끝**: 이 PC의 `%USERPROFILE%\.android\debug.keystore`로 서명. 키가 바뀌면 덮어 깔 수 없어 앱을 지우고 새로 깔아야 함(설정·기록 사라짐).
+  이 파일을 따로 백업할 것(저장소에는 넣지 말 것).
+- **통신** (`link/AppUpdate.kt`, P4 펌웨어와 같은 방식). 이벤트 링크: `OTA|H|tab|1|<해시 앞 32자>`, `OTA|H|tab|2|<뒤 32자>`, `OTA|S|tab|<빌드>|<크기>|<이름>`
+  (없으면 `0|0|-`). 줄은 63바이트까지: 더 길면 앱이 링크를 끊음. 영상 링크: `Otab|<빌드>|<오프셋>|<길이>`(한 번에 4개까지) → `K<빌드>|<오프셋>|<내용>`
+  또는 `Y<빌드>|<gone|range|busy|call|off>`. 인증·암호화는 영상 링크 그대로.
+- 확인하는 것: 크기와 SHA-256(`AppUpdate`), 패키지 이름과 버전(`AppInstaller`), 서명(Android).
+- **통화가 먼저**: 호출이 오거나 녹화·CCTV를 보면 받기를 멈추고(LANcap은 한 주소에 영상 링크 하나) 끝난 뒤 멈춘 곳부터 저절로 이어 받음.
+  연결 끊김·바쁨·통화는 30초 뒤, 파일 없음·손상·응답 없음은 10분 뒤 다시. `중지`를 누르면 다시 누를 때까지 받지 않음.
+  설치 화면이 떠 있는 동안에는 앱이 가려져 호출이 울리지 않음 → 바로 설치하거나 취소할 것.
+- 디버그: `UPDATE`(상태), `UPDATE|PRESS`(설정의 버튼을 누름).
+- 확인한 것 (SM-T500, 가짜 LANcap, adb 경유): 새 버전 표시, 받기, 호출이 오면 멈춤, 이어받기, 끊김, 바쁨 응답, 받은 뒤 설치 허용 화면이 열림.
+  단위 시험 `AppUpdateTest`(손상된 파일, 틀린 조각, 버전 교체).
+- 받은 파일로 설치도 확인: 사용자가 허용하고 설치를 눌러 새 버전(23:35)으로 바뀌고 앱이 다시 실행됨(2026-12-12).
+- 실제 LANcap에서 Wi-Fi로(2026-12-13): `publish`, 저절로 받기(21MB, 6~8초), 받는 중 Wi-Fi 끊김 → 30초 안팎 뒤 멈춘 곳부터, 받는 중 CCTV → 멈췄다가 CCTV를 떠난 뒤 60초쯤 이어받기,
+  SHA-256 확인, 같은 빌드·낮은 빌드는 받지 않음.
+- P4·시험 패드와 같은 시간대에 받기(2026-12-13): 16회 중 15회 성공. 1회는 새 빌드 알림이 오지 않음: LANcap `events/padota.c`의 `padota_viewer()`가 다른 기기의 요청 중에 바뀐 파일을
+  알아채고도 패드에 알리지 않음(14회 중 3회로 재현). LANcap을 고쳐 배포한 뒤 14회 모두 0.3~5초 안에 도착. `UPDATE`의 `heard`·`heard_ms`가 알림을 받은 횟수와 지난 시간.
+- CCTV·녹화를 닫은 뒤 영상 연결을 60초 유지하므로(`REC_KEEP_MS`) 그동안은 받지 않음.
+- **Google Play 프로텍트**: Android의 `설치`를 누른 뒤 '앱 검사 권장됨'(앱을 Google에 보내 검사) 창이 뜰 수 있음(2026-12-13 봄, 전날 설치 때는 떴는지 모름). 고르는 것은 사용자.
+  이 창도 앱을 가리므로 떠 있는 동안 방문 호출이 울리지 않음. `앱 설치 안함`이면 앱으로 돌아오고 받은 파일은 남음.
+- 실제 LANcap에서 받은 파일로 설치: 사용자가 눌러 확인(2026-12-13 01:11). `설치`부터 Google 검사 창까지 약 17초, 앱이 꺼졌다 다시 켜지기까지 약 10초.
+- **설치 중 화면**(사용자 요청 2026-12-13, `Updates.Phase`): `설치`를 누른 뒤 Android가 답할 때까지 '새 버전을 설치하는 중' 창. 앱이 꺼져 있는 약 10초는 앱이 아무것도 그릴 수 없어 태블릿 홈 화면이 보임.
+  방문 호출은 이 창 위에 뜸. 시험: `UPDATE|SHOW` / `UPDATE|HIDE`.
+
 ## 자동 시작
 
 탭이 부팅을 마치면(그리고 앱을 업데이트하면) 앱이 스스로 열립니다(`BootReceiver`). Android 10부터는 앱이 뒤에서 화면을
@@ -48,7 +84,6 @@ py -3 tools\android_panel.py config
 ```
 
 값 자체는 화면에 출력하지 않습니다(`CONFIG|show`도 EW11은 `set`/`none`으로만).
-LANcap 설정 망 비밀번호(`SETUP_PSK`)는 `LANcap/ebyte/local.env`(git 제외)에 있으면 함께 보냅니다(`CONFIG|setup|<hex>`).
 
 ## 화면 밝기 규칙 (사용자 요구 2026-12-07)
 
@@ -65,7 +100,10 @@ LANcap 설정 망 비밀번호(`SETUP_PSK`)는 `LANcap/ebyte/local.env`(git 제�
 설정 화면의 `LANcap … WiFi -54dBm`은 LANcap이 보내는 `WIFI|<dBm>` 줄로 표시합니다(모르면 `-dBm`, 링크가 끊기면 지움).
 LANcap은 연결 직후와 3 dB 이상 바뀔 때 보내고, P4도 같은 줄을 설정 화면 LANcap 칸에 표시합니다.
 
-## LANcap Wi-Fi 설정 (2026-12-09, 사용자 요청)
+## LANcap Wi-Fi 설정 (2026-12-09, 사용자 요청) — **꺼 둠(2026-12-13, 사용자 요청)**
+
+LANcap이 설정 망을 더 열지 않으므로 기능을 끄고 설정 화면의 줄도 숨김(`WifiSetup.ENABLED = false`; `WIFI|MODE`·`OK`·`ERR`·`LAST` 줄은 버리고
+`CONFIG|setup`은 받지 않음). 신호 세기 줄(`WIFI|<dBm>`)은 그대로 표시. 아래는 코드에 남아 있는 동작의 기록.
 
 LANcap에 집 Wi-Fi 이름·비밀번호를 넘김(`LANcap/ebyte/WIFI_SETUP.md` §2.1, `core/WifiSetup.kt`). 버스 송신과 무관.
 
@@ -306,9 +344,10 @@ py -3 tools\android_panel.py shot shot.png
 | `VIDEOHOST|host:port` | 시험용: 영상 접속 주소를 바꿈(빈 값 = LANcap). 앱을 다시 시작하면 사라짐 |
 | `LANCAPHOST|host:port` | 시험용: LANcap 이벤트 링크를 비콘 대신 이 주소로(가짜 LANcap + `adb reverse`), 빈 값 = 비콘. 앱을 다시 시작하면 사라짐 |
 | `WIFILOCK|on/off/auto` | 시험용: WiFi 저지연 잠금 강제 켬·끔 / 자동(기본, 앱을 다시 시작하면 자동). 답 `WIFILOCK|mode|…|held|…` |
-| `WIFISETUP`, `WIFISETUP|open/ssid|…/psk|…/submit/close/forget` | 시험용: LANcap Wi-Fi 입력 창을 손 대신 조작, 상태(`step`·`mode`·`last_fail`·`setup_psk` set/none·`msg`). `forget` = 기억한 이름 지움 |
+| `WIFISETUP`, `WIFISETUP|open/ssid|…/psk|…/submit/close/forget` | (꺼 둠: `open`이 아무 일도 안 함) 시험용: LANcap Wi-Fi 입력 창을 손 대신 조작, 상태(`step`·`mode`·`last_fail`·`setup_psk` set/none·`msg`). `forget` = 기억한 이름 지움 |
 | `PAGE|HOME` 등 | 페이지 이동 |
 | `TAP|x|y` | 설계 좌표 터치(손가락과 같이 깨우기·고스트 규칙을 거침), `TAP|done`/`TAP|ignored`. **실제 단추가 눌림**: 엘리베이터 카드는 왼쪽 글자 부분까지 아래 호출이라 2026-12-12 화면을 깨우려던 (600,20)이 엘리베이터를 실제로 여러 번 부름 → 이제 디버그 터치로는 엘리베이터 호출이 나가지 않음(`TAP|blocked|elevator`, 데모는 예외). `adb shell input tap`은 진짜 손가락과 같아 막히지 않음 |
+| `UPDATE` / `UPDATE|PRESS` | 앱 업데이트 상태(설치된 버전·LANcap의 버전·받은 %·멈춘 이유) / 설정의 업데이트 버튼을 누름 |
 | `WAKE` | 화면을 밝히고 대기 시간을 처음부터 다시 셈. 아무것도 누르지 않음 |
 | `PAN|dx|dy` | 지도 끌기 |
 | `CONFIG|ew11|host|port`, `CONFIG|lancap|<64hex>|port`, `CONFIG|place|이름|lat|lon`, `CONFIG|dim|<0..100>`, `CONFIG|setup|<hex>`(LANcap 설정 망 비밀번호), `CONFIG|show` | 설정 |

@@ -43,6 +43,8 @@ class Config(private val p: SharedPreferences) : LocationStore {
     var lancapSsid: String get() = p.getString("lancap_ssid", "") ?: ""; set(v) { if (v != lancapSsid) p.edit().putString("lancap_ssid", v).apply() }
     // when LANcap's visit history was last asked for and came whole (epoch ms), 0 = never
     var histSyncAt: Long get() = p.getLong("hist_sync_at", 0L); set(v) { p.edit().putLong("hist_sync_at", v).apply() }
+    // the app version seen at the last start (versionCode), 0 = none yet: a higher one now means it was just updated
+    var seenVersion: Long get() = p.getLong("seen_version", 0L); set(v) { p.edit().putLong("seen_version", v).apply() }
     var debugPort: Int get() = p.getInt("debug_port", 8890); set(v) { p.edit().putInt("debug_port", v).apply() }
 
     fun setConfiguredPlace(name: String, lat: Double, lon: Double) {

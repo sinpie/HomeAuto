@@ -80,6 +80,7 @@ class MainActivity : ComponentActivity(), PanelHost {
         // screen has no time for a permission dialog
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
+        installer   // its receiver is there from the start
         core.host = this; core.debugLine = { debugLine(it) }
         val config = controller.config
         config.migrateChime(); chime.customFile = ringFile; chime.tune = config.chimeTune; chime.volume = config.chimeVolume; chime.warm()
@@ -96,10 +97,10 @@ class MainActivity : ComponentActivity(), PanelHost {
     private var screens: Screens? = null
     private fun screensFor(p: Painter) = screens ?: Screens(p, controller, map).also { screens = it }
 
-    override fun onResume() { super.onResume(); controller.resumed(); loop.removeCallbacks(tick); loop.post(tick) }
-    override fun onPause() { loop.removeCallbacks(tick); chime.stop(); core.recPlayer.close(); super.onPause() }   // the tick starts it again on resume
+    override fun onResume() { super.onResume(); controller.resumed(); controller.updates?.resumed(); loop.removeCallbacks(tick); loop.post(tick) }
+    override fun onPause() { loop.removeCallbacks(tick); chime.stop(); core.recPlayer.close(); controller.updates?.link?.stop("away"); super.onPause() }   // the tick starts it again on resume
     override fun onDestroy() {
-        leaveSetupWifi(); multicast?.release(); wifiLock?.release(); super.onDestroy()
+        installer.close(); leaveSetupWifi(); multicast?.release(); wifiLock?.release(); super.onDestroy()
         if (core.host === this) { core.host = null; core.debugLine = null }
         // The links, the weather and the debug port run on threads that have no stop. Finished for good (Back on this
         // root screen): end the process. Made again by Android: the next activity goes on with the same PanelCore.
@@ -140,6 +141,23 @@ class MainActivity : ComponentActivity(), PanelHost {
     }
     override fun pickChimeFile() { try { pickRing.launch(arrayOf("audio/*")) } catch (e: Exception) { controller.notice("파일 선택 화면을 열 수 없습니다") } }
     override fun chimeSetup(tune: Int, volume: Int, preview: Boolean) { chime.tune = tune; chime.volume = volume; if (preview) chime.preview() }
+
+    // The app's own update: Android asks before it installs, and the first time also for "install unknown apps" (its
+    // settings page opens, then the install goes on).
+    private val installer by lazy { AppInstaller(this, { controller.updates?.asking() }, { controller.updates?.installEnded(it); controller.refresh() }, { controller.updates?.refused(); controller.refresh() }) }
+    private var installAfterGrant: Pair<java.io.File, Long>? = null
+    private val grantInstall = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) {
+        val (apk, version) = installAfterGrant ?: return@registerForActivityResult
+        installAfterGrant = null
+        if (packageManager.canRequestPackageInstalls()) installer.install(apk, version)
+        else { controller.updates?.installEnded("'출처를 알 수 없는 앱'을 허용해야 설치할 수 있습니다"); controller.refresh() }
+    }
+    override fun installUpdate(apk: java.io.File, version: Long) {
+        if (packageManager.canRequestPackageInstalls()) return installer.install(apk, version)
+        installAfterGrant = apk to version
+        try { grantInstall.launch(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:$packageName"))) }
+        catch (e: Exception) { installAfterGrant = null; controller.updates?.installEnded("설치 허용 화면을 열 수 없습니다") }
+    }
 
     // LANcap's Wi-Fi setup network, joined for this app alone (Android 10+: no internet, the user confirms in a system
     // dialog; the tablet leaves its home Wi-Fi meanwhile and goes back to it when this request is released). Only the

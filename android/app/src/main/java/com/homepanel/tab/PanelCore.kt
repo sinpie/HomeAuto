@@ -11,6 +11,7 @@ import com.homepanel.tab.core.Config
 import com.homepanel.tab.core.PanelController
 import com.homepanel.tab.core.PanelHost
 import com.homepanel.tab.core.SkyCache
+import com.homepanel.tab.link.AppUpdate
 import com.homepanel.tab.link.LancapLink
 import com.homepanel.tab.link.RecPlayer
 import com.homepanel.tab.link.VideoLink
@@ -43,6 +44,7 @@ class PanelCore private constructor(app: Application) {
         override fun leaveSetupWifi() { host?.leaveSetupWifi() }
         override fun pickerClosed() { tiles.release() }
         override fun lowLatency(on: Boolean) { host?.lowLatency(on) }
+        override fun installUpdate(apk: File, version: Long) { host?.installUpdate(apk, version) }
         override fun scanWifi() { host?.scanWifi() }
     }
     private val main = Handler(Looper.getMainLooper())
@@ -64,8 +66,10 @@ class PanelCore private constructor(app: Application) {
     val debug = DebugServer { line -> debugLine?.invoke(line) ?: listOf("ERROR|no screen") }
     init {
         val net = AndroidNet(app)
+        val me = app.packageManager.getPackageInfo(app.packageName, 0)
         val calls = CallLog(File(app.filesDir, "calls").apply { mkdirs() }).apply { load() }
-        controller = PanelController(WallpadLink(net), LancapLink(net), Weather(net, config), SkyCache(), config, forward, calls, video, File(app.filesDir, "energy_months.txt"), recPlayer)
+        controller = PanelController(WallpadLink(net), LancapLink(net), Weather(net, config), SkyCache(), config, forward, calls, video, File(app.filesDir, "energy_months.txt"), recPlayer,
+            AppUpdate(File(app.filesDir, "update"), me.longVersionCode) { frame() }, me.versionName ?: "", me.lastUpdateTime)
     }
     private var started = false
     /** With a screen there: the links, the weather and the debug port start once. */

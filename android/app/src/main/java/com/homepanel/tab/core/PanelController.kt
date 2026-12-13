@@ -88,13 +88,15 @@ interface PanelHost {
     fun leaveSetupWifi()
     fun pickerClosed() {}                 // the location map is off the screen: its tiles can go
     fun lowLatency(on: Boolean)           // WiFi without power save (bus timing); called every tick, acts on a change
+    fun installUpdate(apk: java.io.File, version: Long) {}   // Android's installer: answer with updates.installEnded() or refused()
     fun scanWifi()                        // nearby Wi-Fi names: answer with wifi.scanned() (maybe twice: cached, fresh)
 }
 
 class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val weatherSvc: Weather, val sky: SkyCache,
                       val config: Config, private val host: PanelHost, val calls: CallLog, val video: VideoLink,
                       private val energyFile: java.io.File? = null,
-                      val recPlayer: com.homepanel.tab.link.RecPlayer = com.homepanel.tab.link.RecPlayer({}, { _, _, _ -> })) {
+                      val recPlayer: com.homepanel.tab.link.RecPlayer = com.homepanel.tab.link.RecPlayer({}, { _, _, _ -> }),
+                      updateLink: com.homepanel.tab.link.AppUpdate? = null, installedName: String = "", installedAt: Long = 0L) {
     companion object {
         const val NOTICE_RAW_MAX = 80
         const val ENERGY_REFRESH_MS = 30 * 60_000L
@@ -104,6 +106,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         const val GHOST_MS = 3_000L
         const val DIM_SHADE = 0.88f     // black over the picture while dark
         const val GHOST_RADIUS = 40f    // design px
+        const val UPDATED_MS = 20_000L
         const val REPLY_TIMEOUT_MS = 6000L; const val NOTICE_MS = 4000L; const val RING_SHOW_MS = 60000L
         const val VIDEO_RING_SHOW_MS = 180000L   // a lobby call: LANcap ends it (DOOR|end); LANcap's own limit is 180 s
         const val AUTO_HANGUP_MS = 10000L        // after RES|OPEN|SENT (the real wallpad hangs up about 2.5 s after opening)
@@ -320,6 +323,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val port = if (videoHost.isNotEmpty()) override.getOrNull(1)?.toIntOrNull() ?: VideoLink.PORT else VideoLink.PORT
         if (host.isEmpty() || config.lancapKey.length != 64) return
         recPlayer.close(); recOpenTry = 0L   // LANcap keeps one video link per address: the call's replaces the recordings'
+        updates?.link?.stop("call")
         // the call's first 30 s as a clip, once per call (a link made again during the call does not record again)
         val clipTo = if (!demo && config.recordOn && !recs.recording() && clipFor != e.at && e.clip.isEmpty()) calls.clipTarget(e.at)?.also { clipFor = e.at } else null
         video.start(host, port, config.lancapKey, clipTo)
@@ -960,6 +964,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val want = (recs.recording() || cctv) && activeRing < 0 && talk == Talk.NONE && !video.active() && (looking || now - recLookAt < REC_KEEP_MS) && recLookAt != 0L
         if (activeRing >= 0 && recOpen != 0L) closeRec()   // a call first: LANcap cuts the playback anyway
         if (dimmed && recOpen != 0L) closeRec()   // the screen went dark: nobody is watching
+        if (want) updates?.link?.stop("page")   // one video link: what the user looks at goes first, the download goes on later
         if (!want) { if (recPlayer.isOpen()) recPlayer.close(); recOpenTry = 0L }   // closed by us (a call, left the page): no pause before the next one
         else if (!recPlayer.isOpen() && now - recOpenTry > REC_RETRY_MS) {
             val h = recHost()
@@ -982,6 +987,17 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         val sig = recPlayer.playing.hashCode() + recPlayer.ended.hashCode() + recPlayer.state.ordinal
         if (sig != recSeen || recs.changes.toLong() != recPlaySeen) { recSeen = sig; recPlaySeen = recs.changes.toLong(); dirty = true }
         if (recOpen != 0L && recPlayer.playing == recOpen) { val s = recPosition().toInt(); if (s != recSecond) { recSecond = s; dirty = true } }   // the time moves
+    }
+
+    // ---------- the app's own update (Updates) ----------
+    val updates: Updates? = updateLink?.let { Updates(it, installedName, installedAt, { f, v -> host.installUpdate(f, v) }) { dirty = true } }
+    fun updating() = updates?.link?.busy() == true
+    private fun updateFree() = !demo && activeRing < 0 && talk == Talk.NONE && !video.active()
+    fun pressUpdate() {
+        val u = updates ?: return
+        if (demo) return notice("체험 모드에서는 업데이트하지 않습니다")
+        if (updateFree()) { recPlayer.close(); recLookAt = 0L }   // its link is not kept for a return to the recordings
+        u.press(recHost(), config.lancapKey, updateFree())
     }
 
     // ---------- navigation ----------
@@ -1418,6 +1434,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
 
     // ---------- bridge lines (debug port bridge or LANcap) ----------
     fun bridgeLine(l: String, fromLancap: Boolean) {
+        if (fromLancap && l.startsWith("OTA|")) { updates?.link?.line(l); return }   // in demo too
         if (fromLancap && l.startsWith("SET|")) { applySetting(l); return }   // shared settings apply in demo too
         if (demo) return
         // Liveness: every LANcap line counts (each one is authenticated), while the bridge is live only on its PING.
@@ -1552,6 +1569,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         if (activeRing >= 0 && nowMs() - activeRingAt > (if (ringStation.isNotEmpty()) VIDEO_RING_SHOW_MS else RING_SHOW_MS)) hangUp()
         checkCallVideo()
         checkRecs()
+        updates?.tick(recHost(), config.lancapKey, updateFree(), !recPlayer.isOpen())
         checkTalk()
         ringing = activeRing >= 0 && !ringSilenced   // rings until answer / open pressed, closed or ended
         host.ringtone(ringing && config.chimeOn)
@@ -1602,7 +1620,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             if (lcSig != shareLink) shareTry()   // new link (or none): queue it again
             else if (lcSig.isNotEmpty() && lcs.lastAt - shareQueuedAt > 1000) { shares.clear(); shareLink = "" }   // LANcap spoke after it
         }
-        if (lcSig != lancapShown) { lancapShown = lcSig; wallpadAddr = ""; lancapRssi = 0; lancapCaps = null; lancapStat = ""; elogState = ""; energyAsk.clear(); energyWaiting = ""; energyBusyRetry = false; if (page == Page.SETTINGS) dirty = true }   // new or lost link: an old address no longer holds
+        if (lcSig != lancapShown) { lancapShown = lcSig; wallpadAddr = ""; lancapRssi = 0; lancapCaps = null; lancapStat = ""; updates?.link?.newSession(); elogState = ""; energyAsk.clear(); energyWaiting = ""; energyBusyRetry = false; if (page == Page.SETTINGS) dirty = true }   // new or lost link: an old address no longer holds
         // The bus through LANcap lives with the session that offered it: a new session subscribes again at its CAPS.
         wallpadLink.rsLink(lcs.connected && rsSession == lancap.sessions && lancapCaps?.contains("rs") == true)
         if (lcs.connected && lancap.linesLost) lancap.resync()   // the app stood still for long: ask for everything again
@@ -1670,7 +1688,16 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         publish()
     }
 
+    /** The first start of a newer version says so (Android starts the app again by itself after an update). */
+    private fun tellUpdated() {
+        val u = updates ?: return
+        val before = config.seenVersion
+        if (u.link.current == before) return
+        config.seenVersion = u.link.current
+        if (before in 1 until u.link.current) { notice("업데이트했습니다 · 버전 ${u.installed} (빌드 ${Updates.buildText(u.link.current)})"); noticeAt += UPDATED_MS - NOTICE_MS }   // longer than other notices
+    }
     fun start() {
+        tellUpdated()
         brightness = config.brightness
         host.setBrightness(brightness)
         lastTouchAt = nowMs()
@@ -1727,6 +1754,13 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             line.startsWith("RECLINE|") -> { recLine(line.substring(8)); out += "OK" }   // test: as if LANcap sent it
             line.startsWith("CCTVLINE|") -> { cctvLine(line.substring(9)); out += "OK" }   // test: CCTVLINE|CCTV|S|0100
             line == "CCTV" -> out += "CCTV|live|${cctvLive ?: "-"}|ch|$cctvCh|asked|${recPlayer.cctvAsked}|showing|${recPlayer.cctvCh}|frames|${recPlayer.cctvFrames}|bad|${recPlayer.cctvBad}|ended|${recPlayer.cctvEnded.ifEmpty { "-" }}|player|${recPlayer.state}"
+            line == "UPDATE" || line == "UPDATE|PRESS" -> {   // the app's update; PRESS: the settings button
+                val u = updates
+                if (line == "UPDATE|PRESS") pressUpdate()
+                out += if (u == null) "UPDATE|off" else "UPDATE|${u.link.state}|installed|${u.link.current}|offer|${u.link.offer?.version ?: 0}|told|${u.link.told}|size|${u.link.offer?.size ?: 0}|percent|${u.link.percent}|why|${u.link.why.ifEmpty { "-" }}|installing|${u.installing}|heard|${u.link.heard}|heard_ms|${if (u.link.heardAt == 0L) -1 else nowMs() - u.link.heardAt}|lancap_ms|${nowMs() - lancapStatus.lastAt}|text|${u.text(lancapStatus.connected)}"
+            }
+            line == "UPDATE|SHOW" -> { updates?.asking(); updates?.resumed(); out += "OK" }   // test: the panel shown while Android installs
+            line == "UPDATE|HIDE" -> { updates?.installEnded(""); out += "OK" }
             line.startsWith("CALLDROP|") -> {   // test cleanup: drop the visit entries of station <s> (CALLDROP|<station>)
                 val st = line.substring(9)
                 val gone = calls.entries.filter { !it.car && st.isNotEmpty() && it.station == st }
@@ -1784,12 +1818,13 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
             "ew11" -> { config.ew11Host = p.getOrElse(2) { "" }; config.ew11Port = p.getOrNull(3)?.toIntOrNull() ?: 8899 }
             "lancap" -> { config.lancapKey = p.getOrElse(2) { "" }; config.beaconPort = p.getOrNull(3)?.toIntOrNull() ?: 8892 }
             "place" -> { config.setConfiguredPlace(p.getOrElse(2) { "" }, p.getOrNull(3)?.toDoubleOrNull() ?: 0.0, p.getOrNull(4)?.toDoubleOrNull() ?: 0.0); weatherSvc.useConfigured() }
-            "setup" -> {   // CONFIG|setup|<hex of LANcap's SETUP_PSK> (hex: the password may hold '|'), empty = none
+            "setup" -> {   // not taken while WifiSetup is off. CONFIG|setup|<hex of LANcap's SETUP_PSK> (hex: the password may hold '|'), empty = none
+                if (!WifiSetup.ENABLED) return "ERROR|off"
                 val v = LancapLink.fromHex(p.getOrElse(2) { "" })?.toString(Charsets.US_ASCII) ?: return "ERROR|config"
                 config.setupPsk = v; return "OK"
             }
             "dim" -> { config.dimLevel = p.getOrNull(2)?.toIntOrNull() ?: 0; if (dimmed) host.setBrightness(config.dimLevel); return "OK" }
-            "show" -> return "CONFIG|ew11|${if (config.ew11Host.isEmpty()) "none" else "set"}|${config.ew11Port}|lancap_key|${if (config.lancapKey.length == 64) "set" else "none"}|beacon|${config.beaconPort}|dim|${config.dimLevel}|setup_psk|${if (config.setupPsk.isEmpty()) "none" else "set"}"
+            "show" -> return "CONFIG|ew11|${if (config.ew11Host.isEmpty()) "none" else "set"}|${config.ew11Port}|lancap_key|${if (config.lancapKey.length == 64) "set" else "none"}|beacon|${config.beaconPort}|dim|${config.dimLevel}"
             else -> return "ERROR|config"
         }
         applyConfig()

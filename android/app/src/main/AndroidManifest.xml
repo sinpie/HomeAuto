@@ -16,6 +16,8 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- lobby door calls: the panel's voice to the caller once this panel has the call (asked for at start) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- the app's own update, fetched from LANcap: handed to Android's installer, which asks the user -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application
         android:label="HomePanel"
         android:icon="@mipmap/ic_launcher"

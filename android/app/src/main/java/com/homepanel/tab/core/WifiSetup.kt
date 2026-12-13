@@ -11,11 +11,14 @@ import com.homepanel.tab.link.nowMs
 // WIFI|OK only means "saved, switching": success is LANcap's own WIFI|MODE|sta|<ssid> seen again from the home network.
 // The tablet cannot read its saved Wi-Fi password (Android), so the user types it; the name is filled in from what
 // LANcap last reported.
+// Switched off (ENABLED, user request 2026-12-13): LANcap no longer opens its setup network. Nothing leads here: no row in
+// the settings, begin() does nothing, LANcap's MODE/OK/ERR/LAST lines are dropped.
 class WifiSetup(private val lancap: LancapLink, private val host: PanelHost, private val config: Config,
                 private val notice: (String) -> Unit, private val changed: () -> Unit) {
     enum class Step { IDLE, EDIT, JOINING, LINKING, SENDING, CHECKING, DONE, FAILED }
     data class Seen(val ssid: String, val rssi: Int)
     companion object {
+        const val ENABLED = false
         const val SETUP_SSID = "lancap-wifi-setup"
         const val SETUP_HOST = "10.77.0.1"
         const val SETUP_PORT = 8891
@@ -105,6 +108,7 @@ class WifiSetup(private val lancap: LancapLink, private val host: PanelHost, pri
     fun hide() { if (step == Step.CHECKING) { hidden = true; changed() } }
 
     fun begin() {
+        if (!ENABLED) return
         if (hidden) { hidden = false; changed(); return }   // still checking: show it again
         if (busy || step == Step.CHECKING) return
         ssid = config.lancapSsid; psk = ""; showPsk = false; listOpen = false
@@ -158,6 +162,7 @@ class WifiSetup(private val lancap: LancapLink, private val host: PanelHost, pri
 
     /** A WIFI|MODE/OK/ERR/LAST line from LANcap. */
     fun line(f: List<String>) {
+        if (!ENABLED) return
         when (f[0]) {
             "MODE" -> {
                 lancapMode = f.getOrElse(1) { "" }
