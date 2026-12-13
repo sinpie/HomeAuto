@@ -5,6 +5,13 @@
 
 상태: **LANcap 쪽 구현·보드 배포 (2026-12-09, 사용자 "Implement it")**. 패드 쪽은 각 패드 세션. 구현 요약은 §5.
 
+**2026-12-13 꺼짐 (사용자 "setup wifi는 끄는거지? 패드쪽에도 기능 disable하고, 해당 설정도 안보이게 해줘")**: 집 Wi-Fi가 끊기면 열리던 설정 망은
+deauth로 강제로 열게 만들 수 있어 끔. `lancap.conf`의 `SETUP_NET=0`(C·Perl 둘 다, 1이면 다시 켜짐): 자동으로도, `lancap-ctl wifi setup`으로도
+열리지 않음("switched off" 한 번 기록). 탭은 설정 화면·`WIFI|BEGIN…` 송신을 숨김(`WifiSetup.ENABLED=false`), P4에는 처음부터 없음.
+패드가 집 망에서 보내는 프로필(`WIFI|…`)은 LANcap이 여전히 받지만 지금 보내는 패드는 없음. 집 Wi-Fi는 이미지(`local.env`)로, 앞으로는 §6의 SD 카드 설정 파일로.
+시험: `test-wifi-netns.sh` 58개(Perl·C·ASan), 보드에서 `wifi setup 60` 거절·`MODE=sta` 유지 확인.
+
+
 ## 1. 지금 (보드에서 확인, 2026-12-08)
 
 | 항목 | 값 |
@@ -90,3 +97,26 @@
 | 리뷰 반영 | 패드 프로필은 `id_str "lancap_pad"`로 찾아 바꿈(재시작해도 쌓이지 않음), wpa_supplicant가 잃으면 30 s 안에 다시 넣음, 패드가 붙어 있어도 한 번에 최대 900 s, 열려 있을 때 `setup`은 시간만 늘림, wrong_key는 시도 중 2 s마다 확인, 복귀 뒤 AP 종류·10.77.0.1이 남으면 정리, 명령 파일은 rename 뒤 읽음, `SETUP_PSK`는 그대로 읽음(`#`·`"` 허용), 저장 파일은 처음부터 0600 + fsync |
 
 보드 메모: `/run`이 20 MB라 `systemctl daemon-reload`가 16 MB 여유를 요구하며 거부됨(전부터). 그때만 `mount -o remount,size=40M /run`(재부팅하면 원래대로).
+
+## 6. SD 카드 설정 파일 (설계, 2026-12-13 사용자 승인 "그래"; 아직 구현 안 함)
+
+목표: 빌드 없이 공용 이미지를 굽고, PC에서 카드의 파일 하나로 집 Wi-Fi 등을 넣음(라즈베리파이 방식). 열린 설정 망 없음.
+
+- **FAT 칸** `setup`(16 MB, vfat): Windows에서 드라이브로 보이는 유일한 칸. `lancap.txt`(설명 + 빈 칸 `WIFI_SSID=`·`WIFI_PSK=`·`PAIR_CODE=`·
+  `SSH_KEY=`·`RESET_PAIR=`)와 결과 `lancap-result.txt`.
+- **켤 때마다**(`lancap-config` 다음, `lancap-wifi`·`lancap-events` 전): FAT를 `fsck.vfat` 뒤 읽기 전용으로 읽음. 값이 적힌 줄만 검사해서 ext4 설정 파티션
+  (`/var/lib/lancap`)에 반영(Wi-Fi 프로필은 `wifi.conf`, 0600). 반영한 줄은 값을 비우고(평문 암호를 카드에 남기지 않음) 결과를 `lancap-result.txt`에.
+  잘못된 값(짧은 암호 등)은 그 줄만 거절, 기존 설정 유지. 패드에도 결과 줄.
+- **비밀은 보드에서 만듦**: 패드 링크 키(`PANEL_KEY`)를 처음 켤 때 무작위로 만들어 설정 파티션에(이미지에 넣지 않음). `RESET_PAIR=1`이면 새로 만듦.
+- **패드 연결**: 패드가 집 망에서 `PAIR_CODE`로 인증(짧은 코드의 대입 공격을 막는 PAKE 방식 또는 12자 이상) → LANcap이 패드 링크 키를 줌. 패드 화면은 각 세션.
+- **ext4로 옮기는 이유**: 전원 끊김에 강함(저널), Windows에 꽂았을 때 평문이 바로 보이지 않음, 권한(0600), 기존 서비스가 그대로 읽음.
+
+보드에서 확인한 것(2026-12-13):
+- 커널에 vfat 있음(`CONFIG_VFAT_FS=y`, cp437·iso8859-1). 보드 이미지에 `mkfs.vfat`·`fsck.vfat`·`sfdisk`는 없음 → `dosfstools`·`fdisk`를 이미지에 넣어야 함.
+- 파티션 종류 GUID가 Rockchip 고유값(예: config `80690000-…`)이라 Windows가 FAT로 보지 않을 것 → 첫 부팅에 `setup` 칸의 종류를
+  Microsoft Basic Data(`EBD0A0A2-…`)로 바꾸고 포맷. 그래서 순서는 "굽기 → 한 번 켜기(준비) → 끄고 PC에서 `lancap.txt` → 다시 켜기".
+  (`parameter.txt`로 종류를 정할 수 있는지는 모름, SDK에서 확인할 것.)
+- 지금 카드: uboot·boot·rootfs·config(p4)·ota(p5, 9 GB)·rec(p6, 20 GB, 보드에서 손으로 만든 것). 이미지의 `parameter`에는 rec가 없음 →
+  새 배치(…config, ota 고정, setup, rec:grow)로 바꾸고 칸은 번호 대신 이름으로 찾게(`lancap-config`는 지금 p4·p5 번호를 씀).
+- 적용하려면 카드를 새로 구워야 함(녹화·설정 백업 후 복원). 그 시점은 사용자에게 따로 물음.
+

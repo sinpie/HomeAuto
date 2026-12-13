@@ -27,6 +27,15 @@ static int ap_fail(struct wifi *w, const char *msg)
 int ap_on(struct wifi *w, long long sec, const char *sectext, const char *why)
 {
 	const struct cfg *c = &w->c;
+	if (!c->setup_net) {   /* switched off (SETUP_NET=0): stay on the home network, say so once per program run */
+		static int said;
+		if (strcmp(why, "asked") == 0)
+			return ap_fail(w, "no setup network: switched off (SETUP_NET=0)");
+		w->bad_since = clock_now();
+		if (!said++)
+			logmsg("no setup network: switched off (SETUP_NET=0), the home network is tried on");
+		return 0;
+	}
 	if (!psk_printable(c->setup_psk, strlen(c->setup_psk)))
 		return ap_fail(w, "no setup network: SETUP_PSK (8-63 characters) is not set");
 	wpa_cleanup(c);
@@ -134,7 +143,10 @@ void sm_start(struct wifi *w)
 	char removed[64] = "";
 	if (n0)
 		snprintf(removed, sizeof removed, " (removed %d left over)", n0);
-	logmsg("start: setup network '%s' after %llds without the home network%s", w->c.setup_ssid, w->c.after, removed);
+	if (w->c.setup_net)
+		logmsg("start: setup network '%s' after %llds without the home network%s", w->c.setup_ssid, w->c.after, removed);
+	else
+		logmsg("start: setup network switched off (SETUP_NET=0), home network only%s", removed);
 	/* already on the home network (a restart of this program): the state names it at once */
 	wpa_status(&w->c, &s);
 	const char *ssid = kv_get(&s, "ssid");

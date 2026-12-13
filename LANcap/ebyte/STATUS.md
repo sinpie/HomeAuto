@@ -315,6 +315,11 @@ CPU 배치: eth0 IRQ→CPU1, eth1 IRQ→CPU2, CPU0은 Wi-Fi·캡처·SSH. 검증
   눌러 실제 호출이 나간 때(호출이 연결을 약 2초 잡고 엘리베이터가 먼저)와 같음 — 시차가 아님. 탭 세션에 알림.
   - 시험 `live_pad_check.py`의 "첫 줄에 ELEV|" 검사는 다음 엘리베이터 조회(30초)를 기다려야 해서 빠짐(시험 패드는 3초 뒤 SUB로 v2가 됨).
 
+### 설정 Wi-Fi 끔, SD 카드 설정 파일 설계 (2026-12-13)
+- 사용자 "setup wifi는 끄는거지? 패드쪽에도 기능 disable하고, 해당 설정도 안보이게 해줘": `lancap.conf` `SETUP_NET=0`(C·Perl). 집 Wi-Fi가 끊겨도,
+  `lancap-ctl wifi setup`으로도 `lancap-wifi-setup`이 열리지 않음. 탭은 설정 화면 숨김, P4는 원래 없음. 배포, 보드에서 거절 확인. WIFI_SETUP.md 첫머리.
+- 빌드 없이 카드의 FAT 파일(`lancap.txt`)로 집 Wi-Fi·패드 연결 코드를 넣는 방식: 설계만(WIFI_SETUP.md §6), 카드를 새로 구워야 해서 구현·적용 시점은 나중에.
+
 ### 패드 앱 업데이트 (2026-12-12 밤, 사용자 승인)
 - 탭 세션이 탭 앱 무선 업데이트를, P4 세션이 P4 OTA를 각각 제안 → 사용자가 "만들고 배포", "하나로 합쳐 두 패드 모두"로 정함. WALLPAD_PROXY.md §7.8.
 - 처음 형식은 `OTA|S`에 SHA-256 전체를 넣어 63바이트를 넘었음(LANcap `send_to`가 보내지 않아 패드에 닿지 않았을 것; 탭 앱은 긴 프레임이면 끊고

@@ -173,6 +173,18 @@ n=$(grep -c 'SETUP_PSK' "$T/wifi.log" || true)
 [ "$n" -ge 1 ] && [ "$n" -le 3 ] && pass "no SETUP_PSK: no setup network, said $n time(s)" || { fail "no SETUP_PSK: $n lines"; cat "$T/wifi.log"; }
 nets | grep -q 'mode=2' && fail "setup network without a password" || pass "(no setup network)"
 kill $WP; wait $WP 2>/dev/null || true
+# SETUP_NET=0 (user 2026-12-13): never a setup network, said once, an asked one refused
+: > "$T/wifi.log"
+printf 'SETUP_PSK=%s\nSETUP_NET=0\n' "$SPSK" > "$T/off.conf"
+PCONF="$T/off.conf" wstart
+sleep 8
+n=$(grep -c 'switched off (SETUP_NET=0), the home' "$T/wifi.log" || true)
+[ "$n" -eq 1 ] && pass "SETUP_NET=0: no setup network, said once" || { fail "SETUP_NET=0: said $n times"; cat "$T/wifi.log"; }
+nets | grep -q 'mode=2' && fail "a setup network while switched off" || pass "(no setup network while switched off)"
+echo 'setup 60' > "$T/run/lancap-wifi.cmd.tmp" && mv "$T/run/lancap-wifi.cmd.tmp" "$T/run/lancap-wifi.cmd"
+sleep 3
+grep -q 'no setup network: switched off (SETUP_NET=0)$' "$T/wifi.log" && ! nets | grep -q 'mode=2' && pass "SETUP_NET=0: an asked setup network is refused" || { fail "asked while off"; cat "$T/wifi.log"; }
+kill $WP; wait $WP 2>/dev/null || true
 echo 'SETUP_PSK="ab#cd"ef gh"' > "$T/hash.conf"
 PCONF="$T/hash.conf" wstart
 waitfor MODE setup 8

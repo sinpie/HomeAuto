@@ -30,6 +30,7 @@ long long cfg_num(const struct kvlist *m, const char *k, long long def, long lon
 
 struct cfg {
 	int fast;
+	int setup_net;   /* SETUP_NET: 0 = the setup network never opens (user 2026-12-13) */
 	char *wlan_if, *setup_ssid, *setup_psk, *wifi_file, *ctrl, *wpa_cli, *run_dir;
 	char *cmd_file, *new_file, *state_file;
 	long long after, ap_sec, sta_try, freq, ap_max;

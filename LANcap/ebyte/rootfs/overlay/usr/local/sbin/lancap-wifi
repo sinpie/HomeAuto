@@ -43,6 +43,8 @@ for my $f ($ENV{LANCAP_CONF} || '/etc/lancap/lancap.conf', $ENV{LANCAP_LOCAL_CON
 my $if = $cfg{WLAN_IF} // 'wlan0';
 my $setup_ssid = $cfg{SETUP_SSID} // 'lancap-wifi-setup';
 my $setup_psk = $cfg{SETUP_PSK} // '';
+my $setup_net = ($cfg{SETUP_NET} // '1') ne '0';   # SETUP_NET=0: the setup network never opens (user 2026-12-13)
+my $setup_off_said;
 my $after = num('SETUP_AFTER', 180, 30);
 my $ap_sec = num('SETUP_AP_SEC', 300, 60);
 my $sta_try = num('STA_TRY', 60, 20);
@@ -196,6 +198,12 @@ sub ap_fail {   # no setup network this time: stay a station, try again after SE
 }
 sub ap_on {   # the setup network now
 	my ($sec, $why) = @_;
+	unless ($setup_net) {
+		return ap_fail('no setup network: switched off (SETUP_NET=0)') if ($why // '') eq 'asked';
+		$bad_since = time;
+		logmsg('no setup network: switched off (SETUP_NET=0), the home network is tried on') unless $setup_off_said++;
+		return 0;
+	}
 	return ap_fail('no setup network: SETUP_PSK (8-63 characters) is not set') unless $setup_psk =~ /^[\x20-\x7e]{8,63}$/;
 	cleanup();
 	my $id = wpa('add_network');
@@ -246,7 +254,7 @@ sub fail_reason {
 # start: nothing of ours left in wpa_supplicant, the pad's profile in (again once wpa_supplicant answers, if not yet)
 unlink $cmd_file;
 my $n0 = cleanup();
-logmsg("start: setup network '$setup_ssid' after ${after}s without the home network" . ($n0 ? " (removed $n0 left over)" : ''));
+logmsg(($setup_net ? "start: setup network '$setup_ssid' after ${after}s without the home network" : 'start: setup network switched off (SETUP_NET=0), home network only') . ($n0 ? " (removed $n0 left over)" : ''));
 {   # already on the home network (a restart of this program): the state names it at once (pads get no empty name)
 	my %s = status();
 	$cur_ssid = unescape($s{ssid}) if ($s{wpa_state} // '') eq 'COMPLETED' && ($s{mode} // 'station') eq 'station' && defined $s{ssid};

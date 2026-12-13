@@ -152,6 +152,7 @@ void cfg_load(struct cfg *c)
 	c->wlan_if = dup_or(&m, "WLAN_IF", "wlan0");
 	c->setup_ssid = dup_or(&m, "SETUP_SSID", "lancap-wifi-setup");
 	c->setup_psk = dup_or(&m, "SETUP_PSK", "");
+	c->setup_net = cfg_num(&m, "SETUP_NET", 1, 0) != 0;
 	long long one = 1;
 	c->after = cfg_num(&m, "SETUP_AFTER", 180, c->fast ? one : 30);
 	c->ap_sec = cfg_num(&m, "SETUP_AP_SEC", 300, c->fast ? one : 60);
