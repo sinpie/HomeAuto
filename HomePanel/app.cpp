@@ -6,6 +6,7 @@
 #include <Preferences.h>
 #include <sys/time.h>
 #include <SD_MMC.h>
+#include "ota.h"
 #include "board_config.h"
 #include "panel.h"
 #include "gfx.h"
@@ -277,8 +278,8 @@ int64_t epochMsOfAt(uint64_t at) { return epochNowMs() - int64_t(nowMs() - at); 
 bool recent(uint32_t at, uint32_t span) { return at && millis()-at < span; }
 bool recentCall(uint64_t at, uint64_t span) { return at && nowMs()-at < span; }
 uint32_t minuteStamp() { return clockReady() ? uint32_t(time(nullptr) / 60) : millis() / 60000; }
-char noticeText[96] = ""; uint32_t noticeAt = 0;
-void notice(const char* text) { snprintf(noticeText, sizeof(noticeText), "%s", text); noticeAt = millis(); }
+char noticeText[96] = ""; uint32_t noticeAt = 0, noticeMs = 3000;
+void notice(const char* text, uint32_t ms = 3000) { snprintf(noticeText, sizeof(noticeText), "%s", text); noticeAt = millis(); noticeMs = ms; }
 void commandBusy() { notice("월패드 명령을 보낼 수 없습니다 · 연결 끊김 또는 대기 명령이 많음"); }
 void flash(int x,int y,int w,int h,int r=18) { flashX=x; flashY=y; flashW=w; flashH=h; flashR=r; flashUntil=millis()+160; }
 void formatFloor(char* out,size_t n,int floor) {
@@ -3115,7 +3116,8 @@ bool energyHomeText(char* out, size_t n) {
 // Settings: one panel of rows; only the panel scrolls (a drag inside it), the rest of the screen stays. Rows outside
 // the panel are not drawn and take no touch (gfxClip). User request 2026-12-11.
 enum SetRow : uint8_t { SR_BRIGHT, SR_DIM, SR_DIMTIME, SR_OFFTIME, SR_HOME, SR_RING, SR_TUNE, SR_VOLUME, SR_RECORD,
-                        SR_GOAL_E, SR_GOAL_G, SR_GOAL_W, SR_GOAL_H, SR_PLACE, SR_TOUCH, SR_WALLPAD, SR_BUTTONS, SR_COUNT };
+                        SR_GOAL_E, SR_GOAL_G, SR_GOAL_W, SR_GOAL_H, SR_PLACE, SR_TOUCH, SR_WALLPAD, SR_SOFTWARE, SR_BUTTONS,
+                        SR_COUNT };
 constexpr int SET_X = 224, SET_Y = 126, SET_W = 776, SET_H = 420, SET_TOP = 132, SET_BOTTOM = 540;
 constexpr int SET_MINUS_X = 716, SET_PLUS_X = 940, SET_BTN_R = 24;
 int settingsScroll = 0;
@@ -3144,6 +3146,25 @@ void setToggle(int cy, const char* label, bool on, const char* note = nullptr) {
   if(note) rightText(884, cy - FONT_CAPTION.height / 2, note, FAINT, FONT_CAPTION);
   shape(904, cy - 17, 64, 34, 17, on ? ACCENT : WHITE, on ? 256 : 40);
   circle(on ? 951 : 921, cy, 13, on ? ON_ACCENT : WHITE, on ? 256 : 200);
+}
+// The update line under the version: up to date (and when), fetching, ready, cannot check, failed.
+void otaStateText(const OtaView& v, char* out, size_t n, uint16_t& ink) {
+  char name[40];
+  if(*v.offerName && strcmp(v.offerName, otaVersion())) snprintf(name, sizeof(name), "%s", v.offerName);
+  else { char b[24]; otaBuildText(v.offer, b, sizeof(b)); snprintf(name, sizeof(name), "%s (빌드 %s)", otaVersion(), b); }
+  ink = MUTED;
+  if(v.phase == 1 || v.phase == 2 || v.phase == 3 || v.waiting) snprintf(out, n, "새 버전 %s 받는 중 %u%%", name, unsigned(v.percent));
+  else if(v.phase == 4 || v.phase == 5) { snprintf(out, n, "새 버전 %s 준비됨 · 화면이 꺼지면 자동 설치", name); ink = ACCENT; }
+  else if(v.rolledBack) { snprintf(out, n, "업데이트 실패 · 새 버전이 실행되지 않아 되돌림"); ink = WARN; }
+  else if(v.phase == 6) { snprintf(out, n, "업데이트 실패 · %s", v.why); ink = WARN; }
+  else if(!v.seen) snprintf(out, n, "업데이트 확인 불가");
+  else {
+    ink = ACCENT;
+    struct tm t;
+    const time_t at = v.installedAt;
+    if(at && localtime_r(&at, &t)) snprintf(out, n, "최신 버전 · %d월 %d일 %02d:%02d에 설치됨", t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
+    else snprintf(out, n, "최신 버전");
+  }
 }
 void drawSetRow(int r, int y0) {
   const int cy = y0 + setRowHeight(r) / 2;
@@ -3245,6 +3266,21 @@ void drawSetRow(int r, int y0) {
         text(x, y, top[k], ink[k], FONT_CAPTION);
         if(*bottom[k]) text(x, y + FONT_CAPTION.height, bottom[k], MUTED, small);
       }
+      break;
+    }
+    case SR_SOFTWARE: {   // the version and the update state (same wording as the tab app)
+      OtaView ov; otaView(ov);
+      char top[64], bottom[128], built[24];
+      otaBuildText(ov.own, built, sizeof(built));
+      snprintf(top, sizeof(top), "버전 %s · 빌드 %s", otaVersion(), built);
+      uint16_t ink = MUTED;
+      otaStateText(ov, bottom, sizeof(bottom), ink);
+      icon(ICON_GEAR, S24, 256, cy - 12, ink == ACCENT ? ACCENT : MUTED);
+      text(290, cy - FONT_BODY.height / 2, "소프트웨어", TEXT);
+      const Font& small = FONT_SMALL.count ? FONT_SMALL : FONT_CAPTION;
+      const int y = cy - (FONT_CAPTION.height + small.height) / 2;
+      rightText(968, y, top, TEXT, FONT_CAPTION);
+      rightText(968, y + FONT_CAPTION.height, bottom, ink, small);
       break;
     }
     case SR_BUTTONS:
@@ -3931,10 +3967,19 @@ void serialLine(const String& line) {
     return;
   }
   if(line=="ASSETS") { Serial.printf("ASSETS|%s\n", assetsError()); return; }
+  if(line=="OTA" || line=="OTA CHECK" || line=="OTA APPLY" || line=="OTA DROP" || line=="OTA CUT") {   // updates (ota.cpp)
+    if(line=="OTA CHECK") otaCheckNow();
+    if(line=="OTA DROP") otaDrop();        // test: forget what was fetched, fetch it again
+    if(line=="OTA CUT") videoCutTest();    // test: drop the video link once (the download resumes)
+    if(line=="OTA APPLY" && activeRing < 0) otaRequestApply();   // test: now, not at the next idle moment
+    char o[400]; otaStatus(o, sizeof(o)); Serial.println(o);
+    return;
+  }
   if(line=="ENERGY") { energyDiagnose(); return; }
   if(line.startsWith("ELINE ")) {   // test: an energy line as if LANcap had sent it (CAPS|.., ELOG|.., EDAY|.., ENERGY|..)
     const char* t = l + 6;
     if(!strncmp(t, "CCTV|", 5)) { lancapCctv(t + 5); Serial.println("CCTV|line|taken"); return; }   // CCTV|S|.. too
+    if(!strncmp(t, "OTA|", 4)) { otaAnnounce(t + 4); Serial.println("OTA|line|taken"); return; }
     if(!strncmp(t, "CAPS|", 5)) energySetCaps(t + 5); else energyOnLine(t);
     Serial.println("ENERGY|line|taken");
     return;
@@ -4132,6 +4177,7 @@ void bridgeLine(const char* l, bool fromLancap) {
   else if(fromLancap && !strncmp(l, "REC|", 4)) { lancapRec(l + 4); return; }
   else if(fromLancap && !strncmp(l, "ELEVLAST|", 9)) { lancapElevLast(l + 9); return; }
   else if(fromLancap && !strncmp(l, "CCTV|", 5)) { lancapCctv(l + 5); return; }
+  else if(fromLancap && !strncmp(l, "OTA|", 4)) { otaAnnounce(l + 4); return; }   // an update package on LANcap (7.8)
   else return;
   if(memcmp(&elevBefore, &elev, sizeof(elev)) || memcmp(&officeBefore, &office, sizeof(office))) dirty = true;
 }
@@ -4196,7 +4242,7 @@ void checkTimeouts() {
     if(s != shownVideo) { shownVideo = s; dirty = true; }
   }
   if(flashUntil && int32_t(now - flashUntil) >= 0) { flashUntil = 0; dirty = true; }
-  if(noticeAt && millis() - noticeAt > 3000) { noticeAt = 0; dirty = true; }   // not `now`: a notice set above is newer
+  if(noticeAt && millis() - noticeAt > noticeMs) { noticeAt = 0; dirty = true; }   // not `now`: a notice set above is newer
   if((bridge || lancapLive) && !online()) { bridge = lancapLive = false; clearLiveState(); dirty = true; }
   else {
     if(bridge && millis()-lastBridge >= 8000) { bridge = false; dirty = true; }        // the other source still live
@@ -4212,6 +4258,7 @@ void setup() {
   { uint32_t v, u; crumbsBefore(v, u); }   // keep what the previous run left before anything writes new ones
   Serial.begin(115200);
   incoming.reserve(128);
+  otaBootCheck();   // what the last update left (applied, or rolled back by the bootloader)
   if(!panelBegin()) { Serial.println("ERROR|LCD init failed"); return; }
   // Background, icons and fonts come from the asset partition (tools/upload_p4.py).
   if(!assetsBegin()) Serial.printf("ERROR|assets|%s\n", assetsError());
@@ -4235,6 +4282,30 @@ void setup() {
 }
 
 void loop() {
+  // An update is being written (the asset blob too): nothing draws or reads the assets until the restart.
+  if(otaApplying()) { otaUiParked(); delay(50); return; }
+  otaTick();
+  {   // the settings row follows the update state; the first start after an update says so (about 20 s)
+    static uint32_t otaSig = 0;
+    static bool toldApplied = false;
+    if(!toldApplied && millis() > 3000) {
+      toldApplied = true;
+      if(otaJustApplied()) {
+        char b[24], t[96]; otaBuildText(otaOwnBuild(), b, sizeof(b));
+        snprintf(t, sizeof(t), "업데이트했습니다 · 버전 %s (빌드 %s)", otaVersion(), b);
+        notice(t, 20000); dirty = true;
+      }
+    }
+    if(page == SETTINGS) {
+      OtaView ov; otaView(ov);
+      const uint32_t sig = uint32_t(ov.offer) * 2654435761u + ov.phase * 131u + ov.percent / 5 * 7u + ov.seen * 3u +
+                           ov.waiting * 5u + ov.rolledBack * 11u + ov.installedAt + uint32_t(ov.why[0]) * 17u;
+      if(sig != otaSig) { otaSig = sig; dirty = true; }
+    }
+  }
+  // Ready: applied at an idle moment (no call, no player or CCTV open, the screen off or untouched for 5 min).
+  if(otaReady() && !demo && activeRing < 0 && !pl.open && !cv.open &&
+     (screenPower == SCREEN_OFF || millis() - lastActivity > 300000)) otaRequestApply();
   if(perfLoopAt) perfLoopGapMaxMs = std::max(perfLoopGapMaxMs, millis() - perfLoopAt);
   perfLoopAt = millis();
   while(Serial.available()) {
@@ -4285,6 +4356,7 @@ void loop() {
           energyCaps = EnergyCaps{}; energyReq = EnergyRequests{};
           recl = RecLink{}; histWanted = true;   // REC|S says again whether LANcap records; HIST brings what was missed
           cctvLive[0] = 0;                       // CCTV|S comes again after CAPS (none: no CCTV on this LANcap)
+          otaLinkDown();                         // OTA|S comes again after CAPS too
           dirty = true;
           continue;
         }
@@ -4306,6 +4378,7 @@ void loop() {
     thumbTick(lcLive);
     if(!demo && !lcLive && lancapLive) {
       lancapLive = false; wallpadAddr[0] = 0; lancapRssi = 0; recl.state = 0; cctvLive[0] = 0;
+      otaLinkDown();
       if(!usbBridge()) {
         const bool callLost = elev.pending; const int dir = elev.callDir;
         clearLiveState();

@@ -293,7 +293,7 @@ class LancapProtoTest(unittest.TestCase):
                       ('CAPS|1|elog,eday', 1), ('ELOG|S|1|-|-|-|-|-', 1), ('ENERGY|202612|END|5', 1), ('NOTICE|END|0', 1),
                       ('STAT|5|1|-', 1), ('CALLER|8003|x', 1), ('EDAY|END|0', 1), ('PINGX', 0), ('ELEVERR', 1), ('', 0),
                       ('NOTE|x', 0), ('REC|S|ok|2|10|20000', 1), ('ELEVLAST|0|0|0', 1), ('RECX', 0),
-                      ('CCTV|S|0100', 1), ('CCTVX', 0)]:
+                      ('CCTV|S|0100', 1), ('CCTVX', 0), ('OTA|S|p4|0|0', 1), ('OTAX', 0)]:
             self.assertEqual(self.h.ask('EVENT ' + t.encode().hex()), str(ok), t)
 
 

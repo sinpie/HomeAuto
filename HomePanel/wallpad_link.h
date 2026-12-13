@@ -180,6 +180,7 @@ void lancapRedial();
 // true: queued on a live link; it goes out within about 10 ms, or is dropped if the link breaks first (never
 // delivered later). The reply comes back as an event line (ELEV|.. or ELEVERR).
 bool lancapSend(const char* text);
+void videoCutTest();   // serial test: drop the video link once (it reconnects when still wanted)
 LancapStatus lancapStatus();
 
 // LANcap video (receive only): the lobby door station's H.263 pictures while a call rings, over TCP 8893 to the

@@ -20,6 +20,7 @@
 #include <freertos/queue.h>
 #include <Preferences.h>
 #include "driver/jpeg_decode.h"
+#include "ota.h"
 
 // Samsung SDS wallpad packets (as observed on this home's bus, 9600 8E1):
 //   a packet starts with a byte >= 0x80; the last byte is the XOR of the
@@ -987,7 +988,7 @@ bool linkWanted(bool connected) {
   portENTER_CRITICAL(&videoLock);
   bool w = videoOn || playWish.want || thumbCount > 0 || (connected && thumbAsked) || cctvWish.ch != 0;
   portEXIT_CRITICAL(&videoLock);
-  if(w) return true;
+  if(w || otaWantsLink()) return true;   // ... and an update being fetched (ota.cpp)
   const uint32_t until = linkLingerUntil;
   if(until && int32_t(until - millis()) > 0) return connected;
   linkLingerUntil = 0;
@@ -1031,6 +1032,7 @@ void cctvTestStep();
 // Requests from the UI go out from here (the video task owns the socket): between records and while waiting.
 void videoPump() {
   cctvTestStep();
+  otaStep();   // an update ready and the UI parked: write and restart
   if(!vClient) return;
   portENTER_CRITICAL(&videoLock);
   const PlayWish w = playWish;
@@ -1039,6 +1041,8 @@ void videoPump() {
   const bool live = videoOn, resultWaiting = thumbDoneId != 0;
   portEXIT_CRITICAL(&videoLock);
   playTimeout();
+  // Update pieces only while nothing else uses the link (a call, a playback, a thumbnail, the CCTV come first).
+  otaPump(live || w.want || playOpen || cw.ch != 0 || next != 0 || thumbAsked != 0, videoUp);
   // CCTV: a start, change or stop at once; while LANcap sends, C<ch> again every CCTV_REPEAT_MS (not after its Q: a view
   // that ended starts again only when the UI asks).
   if(cw.serial != cctvSentSerial || (cw.ch && cctvOpen && millis() - cctvSentAt > CCTV_REPEAT_MS)) {
@@ -1082,7 +1086,9 @@ void videoError(const char* e) {
 }
 // Exactly n bytes within timeoutMs; false on timeout, close, or when this session is no longer wanted. Bytes the
 // handshake's reader already took from the socket come first.
+volatile bool videoCutWanted = false;
 bool readExact(NetworkClient& c, LineReader& r, uint8_t* buf, size_t n, uint32_t timeoutMs, uint32_t gen) {
+  if(videoCutWanted) { videoCutWanted = false; return false; }   // test: as if the link dropped
   size_t got = 0;
   if(r.pos < r.len) {
     const size_t k = std::min(size_t(r.len - r.pos), n);
@@ -1298,6 +1304,7 @@ void videoTask(void*) {
     crumbVideo(1);
     playTimeout();
     cctvTestStep();
+    otaStep();
     if(!linkWanted(false)) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); continue; }
     const uint32_t gen = videoGen;
     // Kept only for the recording (the popup was closed) and the clip is over: nothing to reconnect for.
@@ -1374,6 +1381,7 @@ void videoTask(void*) {
       cryptoUsLeft += tDone - tCrypto; video.cryptoMs += cryptoUsLeft / 1000; cryptoUsLeft %= 1000;
       portEXIT_CRITICAL(&videoLock);
       const char t = char(rec[0]);
+      if((t == 'K' || t == 'Y') && otaRecord(t, rec, n)) continue;   // update pieces (7.8)
       if(t == 'S') {   // a call rings (LANcap ends a playback first with Zcall; this is in case it did not)
         if(mode == M_PLAY) soundVoice(false);
         portENTER_CRITICAL(&videoLock);
@@ -1494,6 +1502,7 @@ void videoTask(void*) {
     }
     crumbVideo(10);
     vClient = nullptr; vKs = nullptr; vKmac = nullptr;
+    otaLinkLost();
     if(mode == M_PLAY) soundVoice(false);
     if(thumbAsked) thumbFinish(2);
     portENTER_CRITICAL(&videoLock);
@@ -1654,6 +1663,7 @@ void cctvView(int ch) {
   linkLingerUntil = (millis() + 20000) | 1;   // a C0 still goes out; a quick reopen finds the link up
   if(videoTaskHandle) xTaskNotifyGive(videoTaskHandle);
 }
+void videoCutTest() { videoCutWanted = true; }
 CctvStatus cctvStatus() {
   portENTER_CRITICAL(&videoLock);
   const CctvStatus s = cctvStat;

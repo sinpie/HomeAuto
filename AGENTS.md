@@ -32,6 +32,11 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 - 스케치 파일 추가·삭제는 전체 재빌드를 부름 → 묶어서 한 번에.
 - `--build-property`를 쓰지 말 것(코어 캐시 무효화). 설정은 생성 헤더로.
 - 업로드: `tools/upload_p4.py`(esptool 5.3.dev3, 921600bps, `--before usb-reset`). 자원 blob은 바뀌었을 때만 씀.
+- **무선 업데이트(LANcap 경유)**: `py -3 tools\ota_pack.py pack` → 출력된 `padota_put.py` 명령으로 LANcap에 올림. 패널이 받아 서명 확인 후
+  한가할 때(통화 없음, 재생기·CCTV 닫힘, 화면 꺼짐 또는 5분 무조작) 자동 적용·재시작. 60초 안에 멈추면 이전 앱으로 되돌림.
+  서명 키: `.tools/ota_key.pem`(git 제외, **따로 백업**; 잃으면 새 키 + USB로 한 번 굽기), 공개 키는 `HomePanel/ota_key.h`.
+- **버전**: 저장소 루트 `VERSION`(MAJOR.MINOR.PATCH)을 P4와 탭 앱이 같이 씀(사용자 2026-12-13). 두 쪽에 같은 기능이 들어가면 올림.
+  업데이트 비교는 빌드 시각(P4: `HPBUILD` 표식, YYYYMMDDhhmmss)으로 함. `HomePanel/app_version.h`는 build.ps1이 만듦(git 제외).
 - 큰 데이터(이미지·글꼴)를 C 배열로 넣지 말 것. `tools/assets_pack.py` → `assets/assets.bin` → `ffat` 파티션.
 
 ## 코드 규칙
@@ -62,6 +67,7 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 | `CLIP` | 방문 녹화(microSD): 카드·용량·영상/사진 수·녹화/저장 중·성공/실패·정리 삭제 수·마지막 결과, 단계별 내부 RAM, 최근 3건 |
 | `CLIP TEST <초>` / `CLIP GET <id> mp4\|jpg` / `CLIP DELETE <id>` / `CLIP FILL <MB>` | 시험 녹화(합성 그림·음성, 통화 중 금지) / 파일 꺼내기(`tools/clip_get.py`) / 녹화 지우기 / 카드 채우기(정리 규칙 시험, 0이면 지움) |
 | `CCTV` / `CCTV OPEN <채널>` / `CCTV CLOSE` / `CCTV TEST <id>` | 단지 CCTV: LANcap이 알린 채널 표시(`CCTV\|S`)·메뉴 표시 여부·보는 채널·상태·끝 이유·사진 수·크기·해독 시간 / 보기 열기·닫기 / SD 카드의 방문 사진(`/calls/c<id>.jpg`)을 CCTV 해독 경로로 띄우기(LANcap 없이 시험). `ELINE CCTV\|S\|0100`으로 채널 표시를 흉내 |
+| `OTA` / `OTA CHECK` / `OTA APPLY` / `OTA DROP` / `OTA CUT` | 무선 업데이트: 이 펌웨어의 빌드·앱 칸·롤백 상태, LANcap이 알린 빌드·크기, 단계(idle/head/app/assets/ready/apply/failed)·받은 양·실패 이유·되돌린 빌드·버전·진행률·설치 시각 / 대기 시간 무시하고 다시 확인 / 준비된 것을 지금 적용(통화 중 아님) / 받은 것을 버리고 처음부터 다시 받기(시험) / 영상 링크를 한 번 끊기(이어받기 시험). 상태 끝의 `pieces`·`gap_max_ms`·`y`·`took_ms`는 이번 받기의 조각 수·조각 사이 최대 대기·거절 수·걸린 시간. `ELINE OTA\|S\|p4\|<build>\|<크기>`로 알림 흉내 |
 | `ENERGY` / `ELINE <줄>` | 에너지 탭: LANcap 기능(CAPS)·요청 진행·보관 표본 수, 보관한 과거 달 수·묻는 달·실패 수·하루 한 번 갱신 판정, 항목별 오늘·속도·이번 달·일평균·월말 예상·지난달 / 시험: LANcap이 보낸 것처럼 `ELOG\|..`·`EDAY\|..`·`ENERGY\|..`·`CAPS\|..` 한 줄 넣기(`CAPS`를 넣으면 실제 LANcap에 요청을 보냄) |
 
 ## PC 도구
@@ -72,6 +78,7 @@ HomePanel: ESP32-P4 7인치 월패드 보조 패널(Arduino-ESP32 3.3.7). 개요
 | `tools/screenshot.py` | 화면 캡처, 터치 흉내 |
 | `tools/assets_pack.py`, `make_font.py`, `make_assets.py`, `make_moon.py` | 화면 자원 생성 (달 지도 미리보기: `make_moon.py`가 로컬에 만드는 `tools/preview/moon_map.png`, git 제외) |
 | `tools/upload_p4.py` | 업로드(자원 포함) |
+| `tools/ota_pack.py` | 무선 업데이트 패키지: `keygen`(한 번), `pack`(앱+자원, 서명), `show <파일>` |
 | `tools/fetch_media_libs.py` | 녹화용 Espressif 부품(esp_h264·esp_audio_codec, 버전·SHA-256 고정)을 `.arduino/libraries`에 배치. **처음 빌드 전에 한 번** |
 | `tools/clip_get.py` | 패널 SD 카드의 녹화(mp4·jpg)를 USB 시리얼로 꺼내기(손상된 부분은 다시 요청) |
 | `tools/ha_bridge.py` | 선택: Home Assistant ↔ 패널 USB 브리지(엘리베이터·관리실·방문 호출) |
