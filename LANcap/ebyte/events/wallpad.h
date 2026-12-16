@@ -9,6 +9,7 @@ int wallpad_known(void);
 /* how: "proven" (the wallpad's own elevator request or the saved set) | "seen" (a frame from its port) */
 void set_wallpad(const char *ip, const char *mac, const char *how);
 void not_wallpad_add(const char *ip);
+int wallpad_not_it(const char *ip, const char *mac);
 int ip_ok(const char *ip);
 
 /* source MAC => the port it last ARRIVED on */

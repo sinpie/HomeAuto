@@ -50,6 +50,8 @@ sed -e 's/^WAN_IF=.*/WAN_IF=wan0/' -e 's/^LAN_IF=.*/LAN_IF=lan0/' "$HERE/rootfs/
 cat >> "$T/lancap.conf" <<EOF
 ELEV_POLL_SEC=5
 RAS_IVAL=3
+LEARN_WAIT=3
+GUARD_WAIT=3
 LEARN_FILE=$S/learned.conf
 LEARN_REMOUNT=0
 INTERCOM_FILE=$S/intercom.conf
@@ -159,6 +161,9 @@ grep -q 'pad connected' "$T/ev.log" && pass "the pad is connected" || fail "pad 
 
 echo "== 2. the wallpad's elevator request"
 r=$(wpdo elev); [ "$r" = 2f01e00512030a120101000003ff00 ] && pass "its request gets the server's reply" || fail "elevator reply: $r"
+until_log "$T/ev.log" 'learned if it lasts 3s' 50 && pass "LEARN_WAIT: the first address waits" || fail "no wait: $(grep -i learning "$T/ev.log" | tail -3)"
+[ ! -s "$S/learned.conf" ] && pass "not learned from one request" || fail "learned at once: $(cat "$S/learned.conf")"
+sleep 3.2; r=$(wpdo elev)   # the same address 3 s later: learned
 until_log "$T/ev.log" 'proven' 50 && pass "wallpad proven" || fail "wallpad not proven: $(grep -i wallpad "$T/ev.log" | tail -3)"
 until_log "$T/ev.log" 'ports confirmed' 50 && pass "port roles confirmed" || fail "ports not confirmed"
 for i in $(seq 50); do [ -s "$S/learned.conf" ] && break; sleep 0.1; done

@@ -151,10 +151,45 @@ grep -E '10\.99\.0\.3' "$T/wp.txt" | head -8
 grep -q 'changed from 10.99.0.2 to 10.99.0.3 (proven)' "$T/b.log" && pass "change logged" || fail "change not logged"
 stop_events
 
+echo "== 6. LEARN_WAIT (user 2026-12-16): only an address that lasts is learned (4 s here, 600 on the board)"
+echo 'LEARN_WAIT=4' >> "$T/lancap.conf"
+start_events c
+from_addr 10.99.0.9 wp0     # a restarting wallpad: its default address for a moment ...
+grep -q 'learning: the wallpad port shows 10.99.0.9' "$T/c.log" && pass "another address of the wallpad MAC: waits" || fail "no wait logged: $(grep learning "$T/c.log")"
+from_addr 10.99.0.3 wp0     # ... then the learned one again
+grep -q 'learning: 10.99.0.9 .* dropped .*: the learned address came again' "$T/c.log" && pass "the learned address again: the other one dropped" || fail "not dropped: $(grep learning "$T/c.log")"
+sleep 4
+from_addr 10.99.0.9 wp0
+grep -q '^WP_IP=10.99.0.3$' "$T/learned.conf" && [ "$(shown c)" = 10.99.0.3 ] && pass "a short-lived address is not learned (saved and shown: 10.99.0.3)" || fail "learned.conf $(grep WP_IP "$T/learned.conf"), shown $(shown c)"
+# a real wallpad has one address: the fake one drops its extra addresses (its kernel would probe neighbours from them)
+ip -n wa_wp addr del 10.99.0.9/24 dev wp0; ip -n wa_wp addr del 10.99.0.3/24 dev wp0; ip -n wa_wp neigh flush dev wp0
+ip netns exec wa_wp python3 "$T/wallpad.py"   # the wallpad's request from 10.99.0.2 (same MAC): another candidate
+sleep 1
+[ "$(shown c)" = 10.99.0.3 ] && grep -q '^WP_IP=10.99.0.3$' "$T/learned.conf" && pass "a request from another address: not proven at once" || fail "proven at once: shown $(shown c), $(grep WP_IP "$T/learned.conf")"
+status | grep -q 'learning: 10.99.0.2 .* waiting for' && pass "status shows the waiting address" || fail "status: $(status | grep learning)"
+sleep 4
+ip netns exec wa_wp python3 "$T/wallpad.py"; sleep 1
+grep -q '^WP_IP=10.99.0.2$' "$T/learned.conf" && [ "$(shown c)" = 10.99.0.2 ] && pass "the address that lasted 4 s is learned and shown" || fail "learned.conf $(grep WP_IP "$T/learned.conf"), shown $(shown c)"
+grep -q 'learned values changed (10.99.0.2 .* lasted' "$T/c.log" && pass "change logged with how long it lasted" || fail "no log: $(grep 'learned values' "$T/c.log")"
+stop_events
+rm -f "$T/learned.conf"
+start_events d
+for i in 21 22 23 24 25; do ip netns exec wa_srv ping -c1 -W1 10.99.0.$i >/dev/null 2>&1 || true; done   # port roles (as in 1.)
+ip netns exec wa_wp python3 "$T/wallpad.py"; sleep 1
+[ ! -e "$T/learned.conf" ] && pass "nothing learned yet: the first request is not learned at once" || fail "learned at once: $(cat "$T/learned.conf")"
+grep -q 'learning: the wallpad port shows 10.99.0.2 .*: learned if it lasts 4s' "$T/d.log" && pass "first address waits" || fail "$(grep learning "$T/d.log")"
+sleep 4
+from_addr 10.99.0.2 wp0     # ARP and ping only: the request was seen before, so the address is learned now
+grep -q '^WP_IP=10.99.0.2$' "$T/learned.conf" 2>/dev/null && pass "first learning after it lasted (finished by an ARP of the same address)" || fail "not learned: $(grep learning "$T/d.log")"
+from_addr 10.99.0.7 mv0; sleep 4.2; from_addr 10.99.0.7 mv0   # another MAC that lasts, but never asks the server itself
+grep -q '^WP_IP=10.99.0.2$' "$T/learned.conf" && pass "another MAC that lasts without its own request is not learned" || fail "learned: $(grep WP_IP "$T/learned.conf")"
+stop_events
+sed -i '/^LEARN_WAIT=/d' "$T/lancap.conf"
+
 echo "== 5. silent port: no frame from the box on the wallpad side"
 sleep 1
 N=0; for m in $BOX_MACS; do N=$((N + $(grep -c "^[0-9:.]* $m >" "$T/wp.txt" || true))); done
 [ "$N" = 0 ] && pass "no frame with a box MAC reached the wallpad port" || fail "$N frames with a box MAC on the wallpad port"
 
-[ $RC = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; echo "--- a.log"; cat "$T/a.log"; echo "--- b.log"; cat "$T/b.log"; }
+[ $RC = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; echo "--- a.log"; cat "$T/a.log"; echo "--- b.log"; cat "$T/b.log"; for l in c d; do [ -e "$T/$l.log" ] && { echo "--- $l.log"; cat "$T/$l.log"; }; done; [ -e "$T/relay.log" ] && { echo "--- relay.log"; tail -30 "$T/relay.log"; }; }
 exit $RC

@@ -382,8 +382,10 @@ void side_frame(const char *ifn, const unsigned char *f, unsigned len)
 	} else if (et == 0x0800 && len >= 14 + 20 && (f[14] >> 4) == 4 && (f[14] & 15) >= 5) {
 		ip4s(f + 14 + 12, ip);
 	}
-	if (ip[0])
+	if (ip[0]) {
 		set_wallpad(ip, smac, "seen");
+		learn_seen(ip, smac);   /* LEARN_WAIT: the learned address again, or another one that has to last */
+	}
 }
 
 void carrier_tick(void)   /* a link went down or up: the cables may have been moved, confirm the roles again */

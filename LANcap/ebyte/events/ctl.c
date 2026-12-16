@@ -292,6 +292,11 @@ void status_text(struct buf *o)
 		buf_adds(o, ")\n");
 	} else
 		buf_adds(o, "wallpad address: not known\n");
+	{
+		char ls[200];
+		learn_status(ls, sizeof ls);
+		buf_addf(o, "%s\n", ls);
+	}
 	struct conn *list[CONN_SNAP];
 	int n = conns_snapshot(list);
 	qsort(list, (size_t)n, sizeof *list, by_since);

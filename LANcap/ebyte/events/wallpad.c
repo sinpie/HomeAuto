@@ -31,6 +31,12 @@ static int not_wp_has(const char *ip)
 	return 0;
 }
 
+/* an address that is not the wallpad's whatever its port: the wallpad side asked for it, the elevator server, the next hop */
+int wallpad_not_it(const char *ip, const char *mac)
+{
+	return not_wp_has(ip) || (SRV_IP[0] && !strcmp(ip, SRV_IP)) || (HOP_MAC[0] && mac && !strcmp(mac, HOP_MAC));
+}
+
 void not_wallpad_add(const char *ip)
 {
 	if (not_wp_has(ip) || n_not_wp >= 64)   /* bounded */

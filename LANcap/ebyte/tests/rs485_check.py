@@ -49,6 +49,7 @@ class Bus:
         self.last_w = 0.0
         self.lock = threading.Lock()
         self.th = None
+        self.wallpad = True    # False: the wallpad is off, only the devices answer (stand-in)
 
     def open(self):
         self.m, self.s = os.openpty()
@@ -116,9 +117,21 @@ class Bus:
             self.w(pkt(0xb0, 0x78, 0x01))
         elif len(d) == 6 and d[0] == 0xc2 and d[1] == 0x4f:
             self.w(pkt(0xb0, 0x4f, d[2], 0x00, 0x00))
+        elif len(d) == 8 and d[0] == 0xae and d[1] == 0x7c and d[2] in self.heat:   # the stand-in's poll
+            h = self.heat[d[2]]
+            self.w(pkt(0xb0, 0x7c, d[2], h[0], h[1], h[2], 0xff))
+        elif d == pkt(0xab, 0x41, 0x00):
+            self.w(pkt(0xb0, 0x41, 0x01))
 
     def run(self):
         while not self.stop:
+            if not self.wallpad:
+                with self.lock:
+                    extra, self.extra = self.extra, []
+                for e in extra:
+                    self.w(e)
+                self.listen(0.05)
+                continue
             for g in (1, 2, 3, 4):
                 h = self.heat[g]
                 self.w(pkt(0xae, 0x7c, g, 0, 0, 0, 0))
@@ -399,6 +412,79 @@ def check(d):
     stop()
     bus.close()
 
+    print("== 10. stand-in: the wallpad is off, LANcap polls in its place (user 2026-12-17)", flush=True)
+    rf = d + "/round.conf"
+    heat = " ".join(pkt(0xae, 0x7c, g, 0, 0, 0, 0).hex() for g in (1, 2, 3, 4))
+    open(rf, "w").write("%s\n%s\n%s\n%s\n" % (pkt(0xa3, 0x5a, 0x00).hex(), pkt(0xab, 0x41, 0x00).hex(), heat, pkt(0xac, 0x5a, 0x00).hex())
+                        + "%s %s\n" % (pkt(0xae, 0x7f, 4, 26, 0, 0, 0).hex(), pkt(0xad, 0x2f, 0x00).hex()))   # a command, an entrance switch packet
+    bus = Bus(link)
+    bus.wallpad = False
+    bus.open()
+    start("lancap-si.conf")
+    t20 = time.monotonic()
+    ok("left out" in evlog() and "the wallpad's round loaded (4 slots, 7 packets)" in evlog(), "the round file: 4 slots, 7 packets; a command and an entrance switch packet left out")
+    a = TPad("127.0.0.2")
+    a.send("RS|SUB|1")
+    time.sleep(2.5)
+    ok(not bus.taken(), "nothing sent while the quiet is shorter than RSBUS_STANDIN_QUIET (5 s)")
+    ok(a.wait(r"^RS\|P\|ae7c01", t20, 6) is not None, "then the heating pair of group 1 reaches the pad")
+    time.sleep(2.5)
+    T = bus.taken()
+    seq = [x[1] for x in T]
+    ok("polls the bus in its place" in evlog(), "the log says LANcap polls in the wallpad's place")
+    okb = all(x in (pkt(0xa3, 0x5a, 0x00), pkt(0xab, 0x41, 0x00), pkt(0xac, 0x5a, 0x00)) or (x[:2] == bytes([0xae, 0x7c]) and len(x) == 8) for x in seq)
+    ok(len(seq) >= 8 and okb, "only the round's packets, whole, each on its own (%d: %s)" % (len(seq), [x.hex() for x in seq[:6]]))
+    hs = [x[2] for x in seq if x[:2] == bytes([0xae, 0x7c])]
+    ok(len(hs) >= 2 and all(hs[i + 1] == hs[i] % 4 + 1 for i in range(len(hs) - 1)), "the heating groups take turns, one a round (%s)" % hs)
+    rounds = [x[0] for x in T if x[1] == pkt(0xa3, 0x5a, 0x00)]
+    gaps = [rounds[i + 1] - rounds[i] for i in range(len(rounds) - 1)]
+    ok(gaps and all(0.55 <= g <= 0.8 for g in gaps), "a round every RSBUS_ROUND_MS (600 ms: %s)" % ["%.2f" % g for g in gaps])
+    ok(a.wait("^RS\\|P\\|%s\\|%s$" % (pkt(0xab, 0x41, 0).hex(), pkt(0xb0, 0x41, 1).hex()), t20, 1) is not None, "the gas pair too")
+    st = ctl_status()
+    ok("stand-in POLLING" in st, "lancap-ctl status: %s" % (re.search(r"stand-in[^\n]*", st).group(0) if "stand-in" in st else st[-160:]))
+    n0 = len(bus.taken())
+    t21 = time.monotonic()
+    a.send("RS|C|90|ae7f0219000000")   # room 2 to 25 while LANcap polls
+    r = a.wait(r"^RS\|R\|90\|", t21, 5) or ""
+    ok(r == "RS|R|90|ok|" + pkt(0xb0, 0x7f, 2, 0, 25, 21, 0xff).hex(), "a command while LANcap polls: confirmed (%s)" % r)
+    C = [x for x in bus.taken()[n0:] if x[1][:2] == bytes([0xae, 0x7f])]
+    ok(len(C) == 1 and C[0][3] >= 0.09, "sent once, in the pause of our round (%.0f ms quiet)" % (C[0][3] * 1000 if C else -1))
+    print("-- the wallpad comes back", flush=True)
+    with bus.lock:
+        bus.extra.append(pkt(0xa1, 0x5a, 0x00))
+    time.sleep(0.3)
+    n0 = len(bus.taken())
+    time.sleep(3.0)
+    ok(len(bus.taken()[n0:]) == 0 and "stand-in ends (the wallpad speaks again)" in evlog(), "the wallpad's first packet ends it: nothing sent for 3 s (%d)" % len(bus.taken()[n0:]))
+    time.sleep(3.5)
+    ok(len(bus.taken()[n0:]) > 0 and evlog().count("polls the bus in its place") == 2, "after 5 s of quiet again it polls again")
+    print("-- bytes that fit no packet (a wallpad starting up runs into our round)", flush=True)
+    with bus.lock:
+        bus.extra.append(bytes([0xa1, 0x5a, 0x13, 0x77]))   # a garbled packet
+    time.sleep(0.4)
+    n0 = len(bus.taken())
+    time.sleep(3.0)
+    ok("stand-in ends (bytes that fit no packet" in evlog() and len(bus.taken()[n0:]) == 0, "stops, and does not start again before the whole quiet (%d sent in 3 s)" % len(bus.taken()[n0:]))
+    time.sleep(3.0)
+    ok(len(bus.taken()[n0:]) > 0, "then polls again")
+    print("-- the wallpad on, its round learned", flush=True)
+    bus.wallpad = True
+    os.unlink(rf)
+    a.close()
+    stop()
+    start("lancap-si.conf")
+    t23 = time.monotonic()
+    ok("not learned yet" in evlog(), "no round file: not learned yet")
+    time.sleep(14)
+    got = open(rf).read() if os.path.exists(rf) else ""
+    lines = [l for l in got.split("\n") if l]
+    ok("the wallpad's round learned" in evlog() and len(lines) >= 4, "learned after RSBUS_LEARN_S (8 s) of the wallpad's polling (%s)" % " / ".join(lines))
+    ok(bool(lines) and sorted(lines[0].split()) == sorted(pkt(0xae, 0x7c, g, 0, 0, 0, 0).hex() for g in (1, 2, 3, 4)),
+       "the heating groups in one slot (%s)" % (lines[0] if lines else ""))
+    ok(not [l for l in lines if l[:4] in ("a132", "cc01", "ae7f", "a23e")], "no event, clock or command in it")
+    ok(not [x for x in bus.taken() if x[0] > t23], "nothing sent while the wallpad polls")
+    stop()
+    bus.close()
     log = evlog()
     ok("line too long" not in log, "no line was too long")
     ok(not re.search(r"ERROR: AddressSanitizer|runtime error|LeakSanitizer", log), "no sanitizer report")

@@ -6,6 +6,9 @@
 int splice_active(void);
 void state_update(void);
 void load_learned(int force);
-void guard(const char *why);
+enum { GUARD_SELF = 1, GUARD_OTHER = 2 };
+void guard(const char *why, int kind);
+void guard_seen_good(void);
+void guard_tick(double t);
 
 #endif

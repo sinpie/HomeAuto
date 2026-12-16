@@ -42,6 +42,17 @@ int HOME_DEF;
 long HOME;
 char HOME_STR[24], HOME_SRC[48];
 char LEARN_FILE[512];
+/* LEARN_WAIT (user 2026-12-16): the wallpad's address and MAC are learned, and changed, only when a new value lasts this
+ * many seconds: seen first, seen again that long later, the learned value not seen in between (a restarting wallpad
+ * announces its default address for a second). 0: at once from the wallpad's request (as before). */
+static int LEARN_WAIT;
+static struct {
+	int on, tpl;
+	char ip[16], mac[18], sip[16], hop[18];
+	unsigned char req[13];
+	long first, last;
+	int said_short;
+} cand;
 static int arrive_streak, home_streak;
 static char last_key[32];
 static char last_odd[64];   /* last status reply logged as "not a plain floor number" */
@@ -55,6 +66,7 @@ static int is_int_str(const char *s)   /* ^-?\d+$ */
 
 void elev_init(void)
 {
+	LEARN_WAIT = cfg_int("LEARN_WAIT", 0, 0);
 	const char *h = cfg_or("HOME_FLOOR", "");
 	if (is_int_str(h)) {
 		HOME_DEF = 1;
@@ -223,13 +235,8 @@ void save_learned(void)
 	save_file(LEARN_FILE, body, strlen(body), "learned values");
 }
 
-static void learn_update(const char *ip, const char *mac, const char *sip, const char *hop, const unsigned char *req, int rl)
+static void adopt(const char *ip, const char *mac, const char *sip, const char *hop, const unsigned char *req, const char *how)
 {
-	if (!learned_valid(ip, mac, sip, hop, req, rl))
-		return;
-	if (HAVE_REQ && !strcmp(WP_IP, ip) && !strcmp(WP_MAC, mac) && !strcmp(SRV_IP, sip) && !strcmp(HOP_MAC, hop) &&
-	    !memcmp(STATUS_REQ, req, 13))
-		return;
 	int had = HAVE_REQ;
 	snprintf(WP_IP, sizeof WP_IP, "%s", ip);
 	snprintf(WP_MAC, sizeof WP_MAC, "%s", mac);
@@ -237,10 +244,110 @@ static void learn_update(const char *ip, const char *mac, const char *sip, const
 	snprintf(HOP_MAC, sizeof HOP_MAC, "%s", hop);
 	memcpy(STATUS_REQ, req, 13);
 	HAVE_REQ = 1;
-	logmsg("poll: learned values %s", had ? "changed" : "learned");
+	logmsg("poll: learned values %s%s", had ? "changed" : "learned", how);
 	poll_fresh_data();   /* "failures in a row": fresh data, try again */
 	if (POLL_ON)
 		save_learned();
+	set_wallpad(WP_IP, WP_MAC, "proven");
+}
+
+static void cand_drop(const char *why)
+{
+	if (!cand.on)
+		return;
+	logmsg("learning: %s %s dropped after %lds: %s", cand.ip, cand.mac, mono_s() - cand.first, why);
+	cand.on = 0;
+}
+
+/* a sighting of an address that is not the learned one (tpl: with the wallpad's request) */
+static void cand_see(const char *ip, const char *mac, const char *sip, const char *hop, const unsigned char *req)
+{
+	long now = mono_s();
+	if (!cand.on || strcmp(cand.ip, ip) || strcmp(cand.mac, mac)) {
+		if (cand.on)
+			cand_drop("another address came");
+		memset(&cand, 0, sizeof cand);
+		cand.on = 1;
+		snprintf(cand.ip, sizeof cand.ip, "%s", ip);
+		snprintf(cand.mac, sizeof cand.mac, "%s", mac);
+		cand.first = now;
+		if (HAVE_REQ)
+			logmsg("learning: the wallpad port shows %s %s (learned %s %s): changed only if it lasts %ds", ip, mac, WP_IP, WP_MAC,
+			       LEARN_WAIT);
+		else
+			logmsg("learning: the wallpad port shows %s %s: learned if it lasts %ds", ip, mac, LEARN_WAIT);
+	}
+	cand.last = now;
+	if (req) {
+		cand.tpl = 1;
+		snprintf(cand.sip, sizeof cand.sip, "%s", sip);
+		snprintf(cand.hop, sizeof cand.hop, "%s", hop);
+		memcpy(cand.req, req, 13);
+	}
+	if (now - cand.first < LEARN_WAIT)
+		return;
+	char how[64];
+	snprintf(how, sizeof how, " (%s %s lasted %lds)", cand.ip, cand.mac, now - cand.first);
+	if (cand.tpl)
+		adopt(cand.ip, cand.mac, cand.sip, cand.hop, cand.req, how);
+	else if (HAVE_REQ && !strcmp(cand.mac, WP_MAC)) {   /* the wallpad's own MAC moved to another IP: its request stays */
+		char sip[16], hop[18];
+		unsigned char req[13];
+		snprintf(sip, sizeof sip, "%s", SRV_IP);
+		snprintf(hop, sizeof hop, "%s", HOP_MAC);
+		memcpy(req, STATUS_REQ, 13);
+		adopt(cand.ip, cand.mac, sip, hop, req, how);
+	} else {   /* the address lasted; another MAC, or nothing learned: only its own request to the server teaches it */
+		if (!cand.said_short++)
+			logmsg("learning: %s %s lasted %lds; learned with the wallpad's next request", cand.ip, cand.mac, now - cand.first);
+		return;
+	}
+	cand.on = 0;
+}
+
+static void learn_update(const char *ip, const char *mac, const char *sip, const char *hop, const unsigned char *req, int rl)
+{
+	if (!learned_valid(ip, mac, sip, hop, req, rl))
+		return;
+	if (HAVE_REQ && !strcmp(WP_IP, ip) && !strcmp(WP_MAC, mac)) {   /* the learned address: the rest may change at once */
+		cand_drop("the learned address came again");
+		if (!strcmp(SRV_IP, sip) && !strcmp(HOP_MAC, hop) && !memcmp(STATUS_REQ, req, 13))
+			return;
+		adopt(ip, mac, sip, hop, req, "");
+		return;
+	}
+	if (LEARN_WAIT <= 0) {
+		adopt(ip, mac, sip, hop, req, "");
+		return;
+	}
+	cand_see(ip, mac, sip, hop, req);
+}
+
+void learn_seen(const char *ip, const char *mac)
+{
+	if (LEARN_WAIT <= 0 || !ip_ok(ip) || !mac || !mac[0] || wallpad_not_it(ip, mac))
+		return;
+	if (HAVE_REQ && !strcmp(WP_IP, ip) && !strcmp(WP_MAC, mac)) {
+		cand_drop("the learned address came again");
+		return;
+	}
+	cand_see(ip, mac, NULL, NULL, NULL);
+}
+
+int learn_addr_ok(const char *ip, const char *mac)
+{
+	if (LEARN_WAIT <= 0)
+		return 1;
+	return HAVE_REQ && !strcmp(WP_IP, ip) && !strcmp(WP_MAC, mac);
+}
+
+int learn_status(char *out, int n)
+{
+	if (!cand.on)
+		return snprintf(out, (size_t)n, "learning: %s, nothing waiting (a new address counts after %ds)",
+				HAVE_REQ ? "learned" : "not learned yet", LEARN_WAIT);
+	return snprintf(out, (size_t)n, "learning: %s %s waiting for %lds of %ds%s", cand.ip, cand.mac, mono_s() - cand.first, LEARN_WAIT,
+			cand.tpl ? "" : " (no request from it yet)");
 }
 
 /* ---- one TCP payload of the elevator service (either direction) ---- */
@@ -269,7 +376,10 @@ void payload(const char *src, int sport, const char *dst, int dport, const unsig
 			goto out;
 		}
 		LAST_WP_CONN = now;
-		set_wallpad(src, CUR_SMAC, "proven");   /* the request itself proves the wallpad's address */
+		if (learn_addr_ok(src, CUR_SMAC))
+			set_wallpad(src, CUR_SMAC, "proven");   /* the request itself proves the wallpad's address */
+		else
+			learn_seen(src, CUR_SMAC);   /* another address: it counts only when it lasts (LEARN_WAIT) */
 		poll_check_port(sport);
 		int k = p[12];
 		if (k == 0x01 || k == 0x02) {   /* a call made on the wallpad: it counts as waiting, a panel's CALL joins it */

@@ -37,13 +37,23 @@
  * 15 s of the pad's line. The same thing (kind and group) at most once a second and 8 times a minute. After a confirmed
  * command its pair goes to every subscribed pad.
  *
+ * Stand-in (user 2026-12-17: "월패드 없이도 동작하게 해줘", all of what the wallpad did): with RSBUS_STANDIN=1, while the
+ * wallpad has said nothing for RSBUS_STANDIN_QUIET seconds (30) LANcap sends the wallpad's own polling round in its place,
+ * byte for byte, one round every RSBUS_ROUND_MS (1200), so the devices are asked as before and the pads keep getting the
+ * pairs. The round is learned from the wallpad (packets it sends again and again, at most 15 s apart, over RSBUS_LEARN_S (600 s);
+ * never a command, an event or the clock push) and kept in RSBUS_ROUND_FILE: one line per slot, packets that take turns
+ * in one slot (the heating groups, one a round) on the same line. The first wallpad packet, or bytes that fit no packet,
+ * end it at once; it starts again only after the quiet. A pad's command goes in the pause between two of our rounds.
+ *
  * Config: RSBUS=1, RSBUS_DEV=/dev/ttyS<n> (or /dev/ttyUSB0; nothing is guessed), RSBUS_BAUD=9600, RSBUS_PARITY=E|O|N,
  * RSBUS_TX=1 (without it the port is only read), RSBUS_REFRESH=5, RSBUS_GAP_MS=100. The kill switch (/run/lancap-poll-off) stops sending.
+ * RSBUS_STANDIN=1, RSBUS_STANDIN_QUIET=30, RSBUS_ROUND_MS=1200, RSBUS_ROUND_FILE=/var/lib/lancap/rsbus-round.conf.
  */
 #include "rs485.h"
 #include "ev.h"
 #include "padlink.h"
 #include "padx.h"
+#include "persist.h"
 #include "rsbus.h"
 #include "../common/buf.h"
 #include "../common/lc_time.h"
@@ -123,9 +133,38 @@ static void trace_log(const char *how)
 	       heard_n == (int)sizeof heard ? ".." : "");
 }
 
-static unsigned char echo[12];
+static unsigned char echo[RS_PKT_MAX];
 static int echo_n, echo_pos;
 static double echo_at;
+
+/* ---- stand-in: the wallpad's polling round, sent in its place while it is silent ---- */
+#define NSLOT 24
+#define NVAR 8
+#define NLEARN 48
+struct slot {
+	unsigned char p[NVAR][RS_PKT_MAX];
+	unsigned char n[NVAR];
+	int nv, next;
+};
+static struct slot slots[NSLOT];
+static int nslot;
+static int si_cfg, si_quiet = 30, si_active, si_pos, si_replied;
+static double si_round_s = 1.2, si_sent, si_round_at, si_since, si_hold, last_wp = -1e9;
+static unsigned long si_bad0;
+static long si_rounds, si_packets, si_starts;
+static char round_file[256];
+static char round_text[1024];   /* the file as loaded or saved */
+
+struct seen_pkt {
+	unsigned char p[RS_PKT_MAX];
+	unsigned char n;
+	long count;
+	double first, last;
+	int order;
+};
+static struct seen_pkt learn[NLEARN];
+static int nlearn, learn_order;
+static double wp_run_from = -1e9, learn_check = -1e9, learn_min_s = 600;
 
 int rs485_on(void) { return on; }
 int rs485_fd(void) { return fd; }
@@ -294,6 +333,231 @@ static void cur_fail(const char *why)
 	just_sent = 0;
 }
 
+/* a wallpad packet that may be part of its round: not a command (the approved forms and the entrance switch's), not
+ * news (intercom, entrance switch, clock: a scan of them is part of the round) */
+static int round_kind(const unsigned char *p, int n)
+{
+	static const unsigned char cmds[] = { 0x7d, 0x7f, 0x78, 0x7a, 0x6e, 0x4f, 0x54, 0x2f };
+	if (n < 3 || n > RS_PKT_MAX || p[0] < 0x80 || p[0] == 0xb0 || !rsbus_sum_ok(p, n))
+		return 0;
+	if (p[1] == 0x5a)
+		return 1;
+	if (is_event(p))
+		return 0;
+	return !memchr(cmds, p[1], sizeof cmds);
+}
+
+static void slots_from_text(const char *t)
+{
+	char line[512];
+	nslot = 0;
+	while (*t && nslot < NSLOT) {
+		size_t l = strcspn(t, "\n");
+		if (l < sizeof line) {
+			memcpy(line, t, l);
+			line[l] = 0;
+			struct slot *sl = &slots[nslot];
+			char *save = NULL;
+			memset(sl, 0, sizeof *sl);
+			for (char *w = strtok_r(line, " \t\r", &save); w && sl->nv < NVAR; w = strtok_r(NULL, " \t\r", &save)) {
+				unsigned char b[RS_PKT_MAX];
+				size_t wl = strlen(w);
+				if (w[0] == '#')
+					break;
+				if (wl % 2 || wl / 2 > RS_PKT_MAX || hex_dec(w, wl, b) != (long)(wl / 2) || !round_kind(b, (int)(wl / 2))) {
+					logmsg("rs485: %s: '%.40s' is not a polling packet of the wallpad: left out", round_file, w);
+					continue;
+				}
+				memcpy(sl->p[sl->nv], b, wl / 2);
+				sl->n[sl->nv++] = (unsigned char)(wl / 2);
+			}
+			if (sl->nv)
+				nslot++;
+		}
+		t += l;
+		if (*t)
+			t++;
+	}
+}
+
+static void round_load(void)
+{
+	FILE *f = fopen(round_file, "r");
+	size_t n = 0;
+	round_text[0] = 0;
+	if (f) {
+		n = fread(round_text, 1, sizeof round_text - 1, f);
+		round_text[n] = 0;
+		fclose(f);
+	}
+	slots_from_text(round_text);
+	int np = 0;
+	for (int i = 0; i < nslot; i++)
+		np += slots[i].nv;
+	logmsg("rs485: stand-in on: the wallpad's round %s (%d slots, %d packets); LANcap polls in its place after %d s of quiet",
+	       nslot ? "loaded" : "not learned yet", nslot, np, si_quiet);
+}
+
+/* the wallpad sent this: learn its round (only while it runs on its own, not right after it came back) */
+static void learn_note(const unsigned char *p, int n, double now)
+{
+	if (!si_cfg || !round_kind(p, n))
+		return;
+	int i;
+	for (i = 0; i < nlearn; i++)
+		if (learn[i].n == n && !memcmp(learn[i].p, p, (size_t)n))
+			break;
+	if (i == nlearn) {
+		if (nlearn == NLEARN) {   /* full: a packet not sent for a minute is no part of the round any more */
+			int o = 0;
+			for (int k = 1; k < NLEARN; k++)
+				if (learn[k].last < learn[o].last)
+					o = k;
+			if (now - learn[o].last < 60)
+				return;
+			i = o;
+		} else {
+			nlearn++;
+		}
+		memcpy(learn[i].p, p, (size_t)n);
+		learn[i].n = (unsigned char)n;
+		learn[i].count = 0;
+		learn[i].first = now;
+		learn[i].order = learn_order++;
+	}
+	learn[i].count++;
+	learn[i].last = now;
+}
+
+static int by_order(const void *a, const void *b)
+{
+	return (*(const struct seen_pkt *const *)a)->order - (*(const struct seen_pkt *const *)b)->order;
+}
+
+/* every minute: after RSBUS_LEARN_S of the wallpad's own polling, its round as a text; saved when it differs */
+static void learn_tick(double now)
+{
+	if (!si_cfg || now - learn_check < (learn_min_s / 4 < 60 ? learn_min_s / 4 : 60))
+		return;
+	learn_check = now;
+	if (si_active || now - last_wp > 5 || now - wp_run_from < learn_min_s)
+		return;
+	struct seen_pkt *v[NLEARN];
+	int nv = 0;
+	for (int i = 0; i < nlearn; i++) {
+		struct seen_pkt *e = &learn[i];
+		if (e->count >= 10 && now - e->last <= 30 && (e->last - e->first) / (double)(e->count - 1) <= 15.0)
+			v[nv++] = e;
+	}
+	if (!nv)
+		return;
+	qsort(v, (size_t)nv, sizeof *v, by_order);
+	char t[sizeof round_text], h[2 * RS_PKT_MAX + 1];
+	size_t tl = 0;
+	int used[NLEARN] = { 0 }, lines = 0;
+	for (int i = 0; i < nv && lines < NSLOT; i++) {
+		if (used[i])
+			continue;
+		int k = 0;
+		for (int j = i; j < nv && k < NVAR; j++)
+			if (!used[j] && v[j]->p[0] == v[i]->p[0] && v[j]->p[1] == v[i]->p[1]) {   /* one slot: the same head and command */
+				used[j] = 1;
+				hex_enc(v[j]->p, v[j]->n, h);
+				if (tl + strlen(h) + 2 >= sizeof t)
+					break;
+				tl += (size_t)snprintf(t + tl, sizeof t - tl, "%s%s", k++ ? " " : "", h);
+			}
+		if (tl + 2 >= sizeof t)
+			break;
+		t[tl++] = '\n';
+		t[tl] = 0;
+		lines++;
+	}
+	if (!strcmp(t, round_text))
+		return;
+	snprintf(round_text, sizeof round_text, "%s", t);
+	slots_from_text(round_text);
+	save_file(round_file, round_text, strlen(round_text), "the wallpad's polling round");
+	logmsg("rs485: the wallpad's round learned (%d slots, from %.0f s of its polling)", nslot, now - wp_run_from);
+}
+
+static void si_stop(const char *why)
+{
+	if (!si_active)
+		return;
+	si_active = 0;
+	si_hold = mono_f() + si_quiet;   /* again only after the whole quiet (a collision with a wallpad that came back) */
+	logmsg("rs485: stand-in ends (%s) after %ld rounds, %ld packets in %.0f s", why, si_rounds, si_packets, mono_f() - si_since);
+}
+
+/* one step of our round: the next packet once the bus is free and the device had its time to answer */
+static void si_step(double now)
+{
+	if (!si_cfg || fd < 0 || !nslot || !tx_now()) {
+		si_stop(fd < 0 ? "no port" : !nslot ? "no round" : "sending is off");
+		return;
+	}
+	if (!si_active) {
+		if (now - last_wp < si_quiet || now - last_byte < 1.0 || now < si_hold)
+			return;
+		si_active = 1;
+		si_pos = nslot;   /* a round starts at once */
+		si_round_at = now - si_round_s;
+		si_bad0 = bus.bad;
+		si_rounds = si_packets = 0;
+		si_since = now;
+		si_starts++;
+		logmsg("rs485: the wallpad has said nothing for %.0f s: LANcap polls the bus in its place (%d slots)", now - last_wp, nslot);
+	}
+	if (bus.bad != si_bad0) {
+		si_stop("bytes that fit no packet: maybe the wallpad");
+		return;
+	}
+	if (bus.len)
+		return;   /* a packet is coming in */
+	if (cur_on && attempts && just_sent && now - sent_at < 0.2)
+		return;   /* a pad's command waits for its reply */
+	if (si_packets) {
+		if (!si_replied && now - si_sent < 0.07)
+			return;   /* the device's time to answer (35-39 ms on the real bus) */
+		if (now - last_byte < 0.01)
+			return;
+	}
+	if (si_pos >= nslot) {
+		if (now - si_round_at < si_round_s)
+			return;
+		if ((cur_on || nqueue) && now - last_byte < gap_s + LATE_S + 0.02)
+			return;   /* a pad's command goes in this pause: a long round must not take it away */
+		si_pos = 0;
+		si_round_at = now;
+		si_rounds++;
+	}
+	struct slot *sl = &slots[si_pos++];
+	const unsigned char *p = sl->p[sl->next];
+	int n = sl->n[sl->next];
+	sl->next = (sl->next + 1) % sl->nv;
+	ssize_t w = write(fd, p, (size_t)n);
+	if (w != n) {
+		logmsg("rs485: stand-in: the port took %zd of %d bytes", w, n);
+		si_stop("the port does not take bytes");
+		return;
+	}
+	si_packets++;
+	si_sent = now;
+	si_replied = 0;
+	just_sent = 0;   /* what follows answers our poll, never a pad's command */
+	q_close();
+	memcpy(q, p, (size_t)n);   /* the reply reads in our packet's context and goes to the pads as a pair */
+	qn = n;
+	q_open = 0;
+	rsbus_query(&bus, p[0], p[1]);
+	memcpy(echo, p, (size_t)n);
+	echo_n = n;
+	echo_pos = 0;
+	echo_at = now;
+	last_byte = now;
+}
+
 static void on_packet(void *ctx, const unsigned char *p, int n)
 {
 	(void)ctx;
@@ -312,6 +576,14 @@ static void on_packet(void *ctx, const unsigned char *p, int n)
 		}
 	}
 	if (p[0] != 0xb0) {   /* the wallpad speaks */
+		double now = mono_f();
+		if (now - last_wp > 5) {   /* its own polling (again): the round is learned only from a long stretch of it */
+			wp_run_from = now;
+			nlearn = 0;
+		}
+		last_wp = now;
+		si_stop("the wallpad speaks again");
+		learn_note(p, n, now);
 		just_sent = 0;   /* a later reply answers its query, not our packet */
 		q_close();
 		memcpy(q, p, (size_t)n);
@@ -321,6 +593,7 @@ static void on_packet(void *ctx, const unsigned char *p, int n)
 		return;
 	}
 	send_slot = 0;
+	si_replied = 1;
 	int ours = just_sent && cur_on && attempts > 0;
 	just_sent = 0;
 	if (ours && n >= 3 && (p[1] == cur.ci.r1 || p[1] == cur.ci.r2) && (cur.ci.grp == 0xff || p[2] == cur.ci.grp)) {
@@ -428,6 +701,12 @@ void rs485_init(void)
 	refresh = cfg_int("RSBUS_REFRESH", 5, 1);
 	gap_s = cfg_int("RSBUS_GAP_MS", 100, 30) / 1000.0;
 	parity = (*p == 'O' || *p == 'o') ? 'O' : (*p == 'N' || *p == 'n') ? 'N' : 'E';
+	si_cfg = cfg_int("RSBUS_STANDIN", 0, 0) == 1;
+	si_quiet = cfg_int("RSBUS_STANDIN_QUIET", 30, 5);
+	si_round_s = cfg_int("RSBUS_ROUND_MS", 1200, 500) / 1000.0;
+	learn_min_s = cfg_int("RSBUS_LEARN_S", 600, 5);
+	snprintf(round_file, sizeof round_file, "%s", cfg_or("RSBUS_ROUND_FILE", "/var/lib/lancap/rsbus-round.conf"));
+	last_wp = wp_run_from = mono_f();   /* the quiet counts from the start, and so does the learning */
 	bus.pkt = on_packet;
 	if (!on)
 		return;
@@ -442,6 +721,8 @@ void rs485_init(void)
 		return;
 	}
 	snprintf(dev, sizeof dev, "%s", d);
+	if (si_cfg)
+		round_load();
 	port_open();
 }
 
@@ -566,6 +847,10 @@ void rs485_tick(void)
 			n_fail++;
 			queue_drop(i--);
 		}
+	if (fd >= 0) {
+		learn_tick(now);
+		si_step(now);
+	}
 	if (!cur_on && nqueue) {
 		for (int i = 0; i < nqueue; i++)
 			if (pace_ok(&queue[i].ci, now, 0)) {
@@ -656,6 +941,25 @@ int rs485_wait_ms(void)
 			t = sent_at + REPLY_S;
 		else
 			t = last_byte + (now - last_byte > gap_s + LATE_S ? SILENT_S : gap_s);
+		if (t < due)
+			due = t;
+	}
+	if (si_cfg && nslot && tx_now()) {   /* our round's next step; or the moment the quiet is long enough */
+		if (!si_active) {
+			t = last_wp + si_quiet > last_byte + 1.0 ? last_wp + si_quiet : last_byte + 1.0;
+			if (t < si_hold)
+				t = si_hold;
+		} else if (si_pos >= nslot) {
+			t = si_round_at + si_round_s;
+			if ((cur_on || nqueue) && t < last_byte + gap_s + LATE_S + 0.02)
+				t = last_byte + gap_s + LATE_S + 0.02;
+		} else if (!si_packets) {
+			t = now;
+		} else {
+			t = si_replied ? last_byte + 0.01 : si_sent + 0.07;
+		}
+		if (t < now + 0.002)
+			t = now + 0.002;   /* never a loop of zero waits (a byte still coming in, a command waiting for its reply) */
 		if (t < due)
 			due = t;
 	}
@@ -755,9 +1059,12 @@ void rs485_status(char *o, size_t n)
 	int nc = conns_snapshot(list);
 	for (int i = 0; i < nc; i++)
 		subs += list[i]->rs_sub;
-	snprintf(o, n, "%s on %s, %d baud 8%c1; %lu packets, %lu bad bytes; %d pairs known, %ld lines to %d pad(s); commands %s: %ld sent, %ld confirmed, %ld failed, %d waiting",
-		 state_now(), dev, baud, parity, bus.packets, bus.bad, ncache, n_lines, subs,
-		 !tx_on ? "off (RSBUS_TX=0)" : kill_switch() ? "off (kill switch)" : "on", n_sent, n_ok, n_fail, nqueue + cur_on);
+	int k = snprintf(o, n, "%s on %s, %d baud 8%c1; %lu packets, %lu bad bytes; %d pairs known, %ld lines to %d pad(s); commands %s: %ld sent, %ld confirmed, %ld failed, %d waiting",
+			 state_now(), dev, baud, parity, bus.packets, bus.bad, ncache, n_lines, subs,
+			 !tx_on ? "off (RSBUS_TX=0)" : kill_switch() ? "off (kill switch)" : "on", n_sent, n_ok, n_fail, nqueue + cur_on);
+	if (si_cfg && k > 0 && (size_t)k < n)
+		snprintf(o + k, n - (size_t)k, "; stand-in %s (round: %d slots; started %ld times, this time %ld rounds; wallpad heard %.0f s ago)",
+			 si_active ? "POLLING" : nslot ? "waiting" : "no round yet", nslot, si_starts, si_active ? si_rounds : 0, mono_f() - last_wp);
 }
 
 void rs485_quit(void)

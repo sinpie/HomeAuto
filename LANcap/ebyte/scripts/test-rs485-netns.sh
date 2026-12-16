@@ -2,7 +2,8 @@
 # The wallpad's RS485 bus on a serial port of the board (events/rs485.c, rsbus.c; tests/rs485_check.py): the port is a
 # pty whose other end plays the bus. Checks the pad lines RS|SUB, RS|S, RS|P, RS|C, RS|R: status, packet pairs only to
 # pads that asked, no repeats inside RSBUS_REFRESH, events, a command sent in the bus's free moment and confirmed,
-# commands that are not on the approved list, retries, pacing, RSBUS_TX=0, RSBUS=0, the port going away.
+# commands that are not on the approved list, retries, pacing, RSBUS_TX=0, RSBUS=0, the port going away; the stand-in
+# (the wallpad off: LANcap sends its round, stops when it speaks, learns the round from it).
 #
 #   [rs_box: lancap-events (two idle veth ports), pads on 127.0.0.x, the pty]
 #
@@ -54,6 +55,7 @@ EOF
 { common; printf 'RSBUS=1\nRSBUS_TX=1\n'; } > "$T/lancap.conf"
 { common; printf 'RSBUS=1\n'; } > "$T/lancap-ro.conf"
 { common; printf 'RSBUS=0\nRSBUS_TX=1\n'; } > "$T/lancap-off.conf"
+{ common; printf 'RSBUS=1\nRSBUS_TX=1\nRSBUS_STANDIN=1\nRSBUS_STANDIN_QUIET=5\nRSBUS_ROUND_MS=600\nRSBUS_LEARN_S=8\nRSBUS_ROUND_FILE=%s\n' "$T/round.conf"; } > "$T/lancap-si.conf"
 echo 'PANEL_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff' > "$T/panel.conf"
 export LANCAP_CONF="$T/lancap.conf" LANCAP_PANEL_CONF="$T/panel.conf" LANCAP_LOCAL_CONF="$T/none.conf" LANCAP_SIDES="$T/sides" \
 	LANCAP_CTL_SOCKET="$T/ctl.sock"

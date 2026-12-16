@@ -106,17 +106,71 @@ void load_learned(int force)
 		rs.wp_port = rs.wp_guess;
 		logm("wallpad %s %s (learned set)", ip, mac);
 	}
+	rs.guard_pend = 0;
 	if (rs.guard_trip) {
 		rs.guard_trip = 0;
+		rs.guard_kind = 0;
 		logm("address guard reset (learned set changed)");
 	}
 }
 
-void guard(const char *why)
+static void guard_trip_now(const char *why, int kind)
 {
-	if (rs.guard_trip)
-		return;
 	rs.guard_trip = 1;
+	rs.guard_kind = kind;
+	rs.guard_pend = 0;
 	snprintf(rs.guard_why, sizeof rs.guard_why, "address guard: %s", why);
 	logm("%s; new connections are passed on unchanged until the learned set changes", rs.guard_why);
+}
+
+/* A frame on the wallpad's port that does not fit the learned set. With RELAY_GUARD_WAIT the broker links stay on until
+ * such frames have lasted that long (user 2026-12-16: a value counts only when it lasts 10 minutes; a restarting wallpad
+ * announces its default address for a second). The wallpad MAC with the learned IP again ends a GUARD_SELF wait; no such
+ * frame for RELAY_GUARD_WAIT ends any wait (guard_tick). */
+void guard(const char *why, int kind)
+{
+	double t = now();
+	if (rs.guard_trip) {
+		if (kind == GUARD_OTHER && rs.guard_kind != GUARD_OTHER) {
+			rs.guard_kind = GUARD_OTHER;
+			logm("address guard: %s as well", why);
+		}
+		return;
+	}
+	if (cfg.guard_wait <= 0) {
+		guard_trip_now(why, kind);
+		return;
+	}
+	if (!rs.guard_pend) {
+		rs.guard_pend = kind;
+		rs.guard_first = t;
+		snprintf(rs.guard_pwhy, sizeof rs.guard_pwhy, "%s", why);
+		logm("address guard: %s; the broker links stay on unless it lasts %gs", why, cfg.guard_wait);
+	} else if (kind == GUARD_OTHER && rs.guard_pend != GUARD_OTHER) {
+		rs.guard_pend = GUARD_OTHER;   /* the stricter kind: the wallpad's own address no longer ends the wait */
+		snprintf(rs.guard_pwhy, sizeof rs.guard_pwhy, "%s", why);
+	}
+	rs.guard_last = t;
+	if (t - rs.guard_first >= cfg.guard_wait) {
+		char w[200];
+		snprintf(w, sizeof w, "%s (for %.0fs)", rs.guard_pwhy, t - rs.guard_first);
+		guard_trip_now(w, rs.guard_pend);
+	}
+}
+
+/* a well-formed frame from the wallpad MAC with the learned IP */
+void guard_seen_good(void)
+{
+	if (rs.guard_pend != GUARD_SELF)
+		return;
+	logm("address guard: the wallpad MAC shows the learned address again after %.0fs: nothing changed", now() - rs.guard_first);
+	rs.guard_pend = 0;
+}
+
+void guard_tick(double t)
+{
+	if (rs.guard_pend && t - rs.guard_last > cfg.guard_wait) {
+		logm("address guard: not seen again for %.0fs: nothing changed", t - rs.guard_last);
+		rs.guard_pend = 0;
+	}
 }

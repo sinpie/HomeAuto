@@ -23,6 +23,9 @@ void call_tick(void);
 void home_from_wallpad(const char *ip);
 void load_learned(void);
 void save_learned(void);
+void learn_seen(const char *ip, const char *mac);   /* a frame of the wallpad (its port) shows this address */
+int learn_addr_ok(const char *ip, const char *mac);  /* the wallpad's request may prove this address now */
+int learn_status(char *out, int n);                 /* lancap-ctl: the address waiting to be learned */
 int wp_viewing(void);
 int elev_last_move(long long *epoch, int *floor, int *dir);   /* when the car last moved, where and which way (-1/0/1); 0 = not seen since the start */
 

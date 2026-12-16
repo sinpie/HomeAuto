@@ -104,6 +104,8 @@ int main(int argc, char **argv)
 			cfg.rb_port = mp;
 	}
 	cfg.arp_answer = getenv("RELAY_ARP") && !strcmp(getenv("RELAY_ARP"), "1");
+	if (getenv("RELAY_GUARD_WAIT") && atof(getenv("RELAY_GUARD_WAIT")) > 0)
+		cfg.guard_wait = atof(getenv("RELAY_GUARD_WAIT"));
 	cfg.poll_base = getenv("RELAY_POLL_BASE") ? atoi(getenv("RELAY_POLL_BASE")) : 0;
 	if (getenv("RELAY_CCTV_HOSTS")) {   /* the camera servers of the wallpad's CCTV screen, channel order */
 		char cb[200], *save = NULL;
@@ -235,8 +237,10 @@ int main(int argc, char **argv)
 				logm("no port in a bridge: forwarding again");
 			rs.link_fwd = !br;
 		}
-		if (cfg.learned_path)
+		if (cfg.learned_path) {
+			guard_tick(t);
 			state_update();   /* every loop: an address guard trip or a new wallpad port shows at once (cheap when nothing changed) */
+		}
 		if (cfg.learned_path && t - ltick >= 5) {
 			ltick = t;
 			load_learned(0);

@@ -33,6 +33,8 @@ if [ "${BROKER_LINKS:-1}" = 1 ]; then
 	# The broker as the wallpad toward the apartment network (WALLPAD_PROXY.md §6): it answers ARP for the wallpad's
 	# address and accepts the car-arrival link (7001) at once, whatever the wallpad does.
 	export RELAY_ARP="${WALLPAD_ARP:-1}" RELAY_ACCEPT="${ACCEPT_PORTS-7001}"
+	# another address on the wallpad's port switches the broker links off only when it lasts this long (lancap.conf: 600)
+	export RELAY_GUARD_WAIT="${GUARD_WAIT:-0}"
 	# replies to lancap-events' poll ports never go to the wallpad (lancap-bridge's tc filter, done earlier by the relay)
 	export RELAY_POLL_BASE="${POLL_PORT_BASE:-40000}"
 	# the camera servers of the wallpad's CCTV screen (events/cctv.c, relay/cctv.c; private: local.conf): the wallpad's

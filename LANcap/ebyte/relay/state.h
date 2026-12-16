@@ -23,6 +23,8 @@ struct relay_cfg {                  /* from the environment (main.c), not change
 	const char *ras_save, *ras_load_path;   /* written here (tmpfs); read from here too, else the flash copy */
 	int call_port;               /* RELAY_CALL_PORT: lobby calls that lancap-events may take over (0: none) */
 	int arp_answer;              /* RELAY_ARP=1: the broker answers ARP for the wallpad's address (§6) */
+	double guard_wait;           /* RELAY_GUARD_WAIT: another address on the wallpad's port turns the broker links off only
+	                              * when it lasts this long (user 2026-12-16: 600 s); 0: at once */
 	const char *ctl_path;           /* RELAY_CTL */
 	int poll_base;               /* RELAY_POLL_BASE: lancap-events' poll ports (multiple of 64), 0: none */
 	int ep_on;                 /* RELAY_CALL_EP=1 */
@@ -44,7 +46,11 @@ struct relay_state {
 	uint32_t wp_ip;       /* network order */
 	unsigned char wp_mac[6];
 	int guard_trip;       /* the wallpad's port showed another address: no new broker links */
-	char guard_why[160];
+	char guard_why[240];
+	int guard_kind;       /* GUARD_SELF: the wallpad MAC with another IP; GUARD_OTHER: another MAC with the wallpad's IP */
+	int guard_pend;       /* a kind seen but not lasted RELAY_GUARD_WAIT yet (0: none) */
+	double guard_first, guard_last;   /* the pending kind's first and last frame */
+	char guard_pwhy[160];
 	int ctl_fd;             /* RELAY_CTL: datagram socket for lancap-events */
 	uint32_t media_ip;           /* a taken call's caller: its UDP to/from the wallpad is not passed on */
 	const char *finish_why;         /* the next flow_finish's reason for lancap-events ("closed" again after it) */

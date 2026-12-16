@@ -73,6 +73,49 @@ static void t_state(void)
 	cfg.state_path = NULL;
 }
 
+/* the address guard with RELAY_GUARD_WAIT (user 2026-12-16: only a value that lasts 10 minutes counts) */
+static void t_guard(void)
+{
+	rs.have_wp = 1;
+	rs.link_fwd = 1;
+	rs.wp_port = 0;
+	rs.guard_trip = rs.guard_pend = 0;
+	cfg.guard_wait = 0;
+	guard("the wallpad MAC announces 10.99.1.10 (learned 10.99.0.4)", GUARD_SELF);
+	CHECK(rs.guard_trip && !splice_active(), "RELAY_GUARD_WAIT=0: trips at once (as before)");
+	rs.guard_trip = 0;
+	cfg.guard_wait = 0.3;
+	guard("the wallpad MAC announces 10.99.1.10 (learned 10.99.0.4)", GUARD_SELF);
+	CHECK(!rs.guard_trip && rs.guard_pend == GUARD_SELF && splice_active(), "another IP of the wallpad MAC: waits, links stay on");
+	guard_seen_good();
+	CHECK(!rs.guard_pend && !rs.guard_trip, "the learned IP again: the wait ends, nothing changed");
+	guard("the wallpad MAC announces 10.99.1.10 (learned 10.99.0.4)", GUARD_SELF);
+	usleep(350000);
+	guard("the wallpad MAC sends from 10.99.1.10 (learned 10.99.0.4)", GUARD_SELF);
+	CHECK(rs.guard_trip && rs.guard_kind == GUARD_SELF && !splice_active(), "still there after RELAY_GUARD_WAIT: tripped");
+	CHECK(strstr(rs.guard_why, "10.99.1.10") && strstr(rs.guard_why, "(for "), "reason says what and how long: %s", rs.guard_why);
+	guard_seen_good();
+	CHECK(rs.guard_trip, "tripped: only a new learned set clears it");
+	rs.guard_trip = 0; rs.guard_kind = 0;
+	guard("another MAC announces the wallpad address 10.99.0.4", GUARD_OTHER);
+	guard_seen_good();
+	CHECK(rs.guard_pend == GUARD_OTHER, "another MAC with the wallpad's IP: the wallpad's own frame does not end the wait");
+	guard_tick(now() + 0.1);
+	CHECK(rs.guard_pend == GUARD_OTHER, "seen 0.1 s ago: still waiting");
+	guard_tick(now() + 1);
+	CHECK(!rs.guard_pend && !rs.guard_trip, "not seen again for RELAY_GUARD_WAIT: the wait ends");
+	guard("the wallpad MAC announces 10.99.1.10 (learned 10.99.0.4)", GUARD_SELF);
+	guard("another MAC announces the wallpad address 10.99.0.4", GUARD_OTHER);
+	guard_seen_good();
+	CHECK(rs.guard_pend == GUARD_OTHER, "both kinds: the stricter one is kept");
+	usleep(350000);
+	guard("another MAC announces the wallpad address 10.99.0.4", GUARD_OTHER);
+	CHECK(rs.guard_trip && rs.guard_kind == GUARD_OTHER, "another MAC that lasted: tripped");
+	rs.guard_trip = rs.guard_pend = rs.guard_kind = 0;
+	cfg.guard_wait = 0;
+	rs.have_wp = 0;
+}
+
 static int sock_at(const char *name, int abstract)
 {
 	struct sockaddr_un a = { .sun_family = AF_UNIX };
@@ -308,6 +351,7 @@ int main(void)
 	t_unhex();
 	t_tmp_path();
 	t_state();
+	t_guard();
 	t_ctl_take();
 	t_tpl();
 	rmdir(dir);

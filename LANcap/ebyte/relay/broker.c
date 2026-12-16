@@ -83,8 +83,9 @@ int broker_frame(int pi, const unsigned char *f, size_t len)
 					flow_finish(&flows[i]);
 		}
 	}
-	/* address guard: on the wallpad's port, the learned MAC with another IP, or the learned IP from another MAC */
-	if (pi == rs.wp_port && !rs.guard_trip) {
+	/* address guard: on the wallpad's port, the learned MAC with another IP, or the learned IP from another MAC (learned.c:
+	 * with RELAY_GUARD_WAIT only when it lasts; the wallpad MAC with the learned IP ends the wait) */
+	if (pi == rs.wp_port && rs.have_wp) {
 		char a[16], b[16], why[120];
 		/* only well-formed headers count: one malformed frame must not switch the broker off (found by fuzzing) */
 		if (et == 0x0806 && len >= 42 && !memcmp(f + 14, "\x00\x01\x08\x00\x06\x04", 6)) {
@@ -93,12 +94,13 @@ int broker_frame(int pi, const unsigned char *f, size_t len)
 			if (!memcmp(f + 22, rs.wp_mac, 6) && spa && spa != rs.wp_ip) {
 				ip_str(spa, a); ip_str(rs.wp_ip, b);
 				snprintf(why, sizeof why, "the wallpad MAC announces %s (learned %s)", a, b);
-				guard(why);
+				guard(why, GUARD_SELF);
 			} else if (spa == rs.wp_ip && memcmp(f + 22, rs.wp_mac, 6)) {
 				ip_str(spa, a);
 				snprintf(why, sizeof why, "another MAC announces the wallpad address %s", a);
-				guard(why);
-			}
+				guard(why, GUARD_OTHER);
+			} else if (spa == rs.wp_ip)
+				guard_seen_good();
 		} else if (et == 0x0800 && len >= 34 && f[14] >> 4 == 4 && (f[14] & 15) >= 5 && len >= 14 + (size_t)(f[14] & 15) * 4
 		           && csum16(f + 14, (size_t)(f[14] & 15) * 4, 0) == 0) {
 			uint32_t sip;
@@ -106,12 +108,13 @@ int broker_frame(int pi, const unsigned char *f, size_t len)
 			if (from_wp && sip && sip != rs.wp_ip) {
 				ip_str(sip, a); ip_str(rs.wp_ip, b);
 				snprintf(why, sizeof why, "the wallpad MAC sends from %s (learned %s)", a, b);
-				guard(why);
+				guard(why, GUARD_SELF);
 			} else if (!from_wp && sip == rs.wp_ip) {
 				ip_str(sip, a);
 				snprintf(why, sizeof why, "another MAC sends from the wallpad address %s", a);
-				guard(why);
-			}
+				guard(why, GUARD_OTHER);
+			} else if (from_wp && sip == rs.wp_ip)
+				guard_seen_good();
 		}
 	}
 	if (cfg.ras_port && et == 0x0800 && rs.wp_port >= 0 && ras_frame(pi, f, len, from_wp))
