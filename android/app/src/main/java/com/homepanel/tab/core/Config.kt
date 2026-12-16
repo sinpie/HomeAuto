@@ -19,7 +19,6 @@ class Config(private val p: SharedPreferences) : LocationStore {
     var idleSec: Int get() = p.getInt("idle_sec", 60).coerceIn(15, 3600); set(v) { p.edit().putInt("idle_sec", v.coerceIn(15, 3600)).apply() }
     var homeOnIdle: Boolean get() = p.getBoolean("home_on_idle", false); set(v) { p.edit().putBoolean("home_on_idle", v).apply() }
     var chimeOn: Boolean get() = p.getBoolean("chime_on", true); set(v) { p.edit().putBoolean("chime_on", v).apply() }
-    var recordOn: Boolean get() = p.getBoolean("record_on", true); set(v) { p.edit().putBoolean("record_on", v).apply() }
     // Ringtone (index of Chime.NAMES), its level and the caller's voice level in percent of the tablet's own volume
     var chimeTune: Int get() = p.getInt("chime_tune", 0); set(v) { p.edit().putInt("chime_tune", v).apply() }
     /** Once: the list lost its second entry (ding dong, 2026-12-11), so a saved choice after it moves up one. */

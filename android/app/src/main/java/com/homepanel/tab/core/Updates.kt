@@ -31,8 +31,14 @@ class Updates(val link: AppUpdate, val installed: String, private val installedA
             "gone", "range", "off", "hash", "silent", "refused", "not LANcap", "hello" -> GIVE_UP_MS
             else -> RETRY_MS
         }
-        /** The build time from a versionCode (minutes since 1970, build.gradle.kts). */
-        fun buildText(code: Long): String = SimpleDateFormat("yyyy.MM.dd HH:mm", Locale.ROOT).format(Date(code * 60_000))
+        // Build and install times are shown in Korean time whatever the tablet's time zone (the P4's build mark is KST too).
+        // The versionCode itself has no zone: minutes since 1970 UTC.
+        private val KST = java.util.TimeZone.getTimeZone("Asia/Seoul")
+        private fun kst(pattern: String, ms: Long) = SimpleDateFormat(pattern, Locale.KOREA).apply { timeZone = KST }.format(Date(ms))
+        /** The build time from a versionCode (minutes since 1970, build.gradle.kts), in KST. */
+        fun buildText(code: Long): String = kst("yyyy.MM.dd HH:mm", code * 60_000)
+        /** The install time, in KST. */
+        fun installText(ms: Long): String = kst("M월 d일 HH:mm", ms)
     }
     private var wanted = false                 // install as soon as the file is there (the user pressed the button)
     private var stoppedAt = 0L                 // when the last download ended without a file
@@ -108,7 +114,7 @@ class Updates(val link: AppUpdate, val installed: String, private val installedA
         if (message.isNotEmpty()) return message
         val o = link.offer
         if (o == null || !link.newer()) return if (!latest(connected)) "업데이트 확인 불가"
-            else "최신 버전 · " + SimpleDateFormat("M월 d일 HH:mm", Locale.KOREA).format(Date(installedAt)) + "에 설치됨"
+            else "최신 버전 · " + installText(installedAt) + "에 설치됨"
         // the same version built again: its build time tells them apart
         val name = if (o.name.isEmpty() || o.name == installed) "${o.name} (빌드 ${buildText(o.version)})".trim() else o.name
         return when (link.state) {

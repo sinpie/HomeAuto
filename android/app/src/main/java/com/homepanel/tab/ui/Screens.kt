@@ -1549,9 +1549,6 @@ class Screens(private val p: Painter, private val c: PanelController, private va
             rowLabel(IconId.HEADSET, "통화 볼륨", "방문자 목소리의 크기")
             stepper("${cfg.talkVolume}%", TEXT, { c.setTalkVolume(cfg.talkVolume - 10) }, { c.setTalkVolume(cfg.talkVolume + 10) })
             rowEnd()
-            rowLabel(IconId.DOOR, "방문 녹화", "공동현관 호출의 영상을 태블릿에 저장")
-            toggle(cfg.recordOn) { cfg.recordOn = !cfg.recordOn }
-            rowEnd()
             // ---- energy ----
             section("에너지 월 목표 · 요약 화면의 예상과 비교 (0 = 없음)")
             for (k in 0..3) {

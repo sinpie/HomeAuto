@@ -14,6 +14,14 @@ class UpdatesTest {
     private fun offer(build: Long, name: String) {
         link.line("OTA|H|tab|1|${"a".repeat(32)}"); link.line("OTA|H|tab|2|${"b".repeat(32)}"); link.line("OTA|S|tab|$build|1000|$name")
     }
+    @Test fun timesAreKoreanWhateverTheZone() {
+        val was = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"))
+            assertEquals("2026.12.13 09:34", Updates.buildText(29952034))   // 00:34 UTC
+            assertEquals("12월 13일 09:34", Updates.installText(29952034L * 60_000))
+        } finally { java.util.TimeZone.setDefault(was) }
+    }
     @Test fun whatTheRowSays() {
         assertEquals("업데이트 확인 불가", u.text(true))
         offer(29951440, "1.0.0")

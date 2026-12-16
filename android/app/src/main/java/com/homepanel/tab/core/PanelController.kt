@@ -324,8 +324,9 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
         if (host.isEmpty() || config.lancapKey.length != 64) return
         recPlayer.close(); recOpenTry = 0L   // LANcap keeps one video link per address: the call's replaces the recordings'
         updates?.link?.stop("call")
-        // the call's first 30 s as a clip, once per call (a link made again during the call does not record again)
-        val clipTo = if (!demo && config.recordOn && !recs.recording() && clipFor != e.at && e.clip.isEmpty()) calls.clipTarget(e.at)?.also { clipFor = e.at } else null
+        // the call's first 30 s as a clip, once per call (a link made again during the call does not record again), only while
+        // LANcap is not recording. Always on: no setting (user 2026-12-16; LANcap records every call itself)
+        val clipTo = if (!demo && !recs.recording() && clipFor != e.at && e.clip.isEmpty()) calls.clipTarget(e.at)?.also { clipFor = e.at } else null
         video.start(host, port, config.lancapKey, clipTo)
         videoEntry = e; videoStartedAt = nowMs(); seenCapture = video.captureSerial; ringVideo = true; dirty = true
     }
@@ -1747,7 +1748,7 @@ class PanelController(val wallpadLink: WallpadLink, val lancap: LancapLink, val 
                 out += "EMONTHS|held|${energyHistory().first}|asking|${energyAsk.size}|waiting|${energyWaiting.ifEmpty { "-" }}"
             }
             line == "REC" -> {   // recordings on LANcap: state, listed, the player
-                out += "REC|state|${recs.state.ifEmpty { "-" }}|count|${recs.count}|used_mb|${recs.usedMb}|total_mb|${recs.totalMb}|listed|${recs.items.size}|more|${recs.more}|asking|${recs.asking}|self_record|${config.recordOn && !recs.recording()}"
+                out += "REC|state|${recs.state.ifEmpty { "-" }}|count|${recs.count}|used_mb|${recs.usedMb}|total_mb|${recs.totalMb}|listed|${recs.items.size}|more|${recs.more}|asking|${recs.asking}|self_record|${!recs.recording()}"
                 out += "REC|player|${recPlayer.state}|why|${recPlayer.why.ifEmpty { "-" }}|open|$recOpen|playing|${recPlayer.playing}|pos_ms|${recPlayer.positionMs()}|len_s|${recPlayer.lengthS}|frames|${recPlayer.frames}|voice|${recPlayer.voiceFrames}|ended|${recPlayer.ended.ifEmpty { "-" }}|records|${recPlayer.records}|thumbs_tried|${recTried.size}|none|${recNoThumb.size}"
                 for (it in recs.items.take(10)) out += "REC|item|${it.id}|${it.sec}|${it.station.ifEmpty { "-" }}|${it.kb}|${it.flags.ifEmpty { "-" }}|thumb|${calls.hasRecThumb(it.id)}"
             }
